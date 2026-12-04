@@ -1,60 +1,52 @@
-// src/hooks/useTheme.ts
-//
-// Theme is one of the user preferences stored in `chart_settings.settings`
-// for signed-in users. Anonymous users get an in-memory value (default
-// 'light') that resets on refresh. See useUserPref for the persistence
-// model.
-//
-// Side-effects this hook owns:
-//   - Toggles the 'dark'/'light' classes on document.documentElement.
-//     Several visualisation components (GaussianProcess, GARCH,
-//     AttentionHeatmap) use a MutationObserver on this class as their
-//     theme source, so the DOM mutation must keep happening.
-//   - Sets the data-theme attribute (used by CSS variable theming).
-//   - Dispatches a 'theme-change' CustomEvent so listeners that opted into
-//     it can react. Previously this event was listened-for but never
-//     dispatched anywhere; this fixes that latent dead code.
-//
-// Removed localStorage('theme') writes/reads. Persistence is
-// now the DB row; anonymous users get an in-session value that resets on
-// refresh. The two direct localStorage readers (Datasets, DatasetsDev) have
-// been migrated to read the DOM class instead.
-
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { useUserPref } from './useUserPref';
 
 type Theme = 'dark' | 'light';
 
-export function useTheme(): [Theme, () => void] {
-  // TERMINAL PORT: the default is the CURRENT html class, not 'light'. The
-  // shell owns the theme (header toggle + localStorage 'lset-theme', replayed
-  // by index.html's boot script); with the site's hardcoded 'light' default,
-  // merely mounting a useTheme consumer (RightToolbar inside the manual
-  // backtester) would strip the dark class and flash the whole shell white.
-  const domTheme: Theme = typeof document !== 'undefined' &&
-    document.documentElement.classList.contains('dark') ? 'dark' : 'light';
-  const [theme, setTheme] = useUserPref<Theme>('preferences.theme', domTheme);
+function readBaseTheme(): Theme {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+}
+
+function readThemeIdentity(): string {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.dataset.terminalTheme || readBaseTheme();
+}
+
+function subscribeToTheme(notify: () => void) {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-terminal-theme', 'class'],
+  });
+  return () => observer.disconnect();
+}
+
+export function useThemeIdentity(): string {
+  return useSyncExternalStore(subscribeToTheme, readThemeIdentity, () => 'dark');
+}
+
+export function useTheme(): [Theme, () => void, boolean] {
+  const shell = typeof window === 'undefined' ? undefined : (
+    window as Window & { LSETerminalTheme?: { openPicker(): void } }
+  ).LSETerminalTheme;
+  useThemeIdentity();
+  const [theme, setTheme] = useUserPref<Theme>('preferences.theme', readBaseTheme());
 
   useEffect(() => {
+    // The shell owns the palette in the terminal. A chart can mount while
+    // a preview is active and must leave the saved choice alone.
+    if (shell) return;
     const root = document.documentElement;
     root.setAttribute('data-theme', theme);
-    // Keep the shell's persisted choice in sync when a ported in-page toggle
-    // (RightToolbar's sun/moon) flips the theme, so the next launch agrees.
     try { localStorage.setItem('lset-theme', theme); } catch { /* storage off */ }
-
-    if (theme === 'dark') {
-      root.classList.add('dark');
-      root.classList.remove('light');
-    } else {
-      root.classList.add('light');
-      root.classList.remove('dark');
-    }
-
+    root.classList.toggle('dark', theme === 'dark');
+    root.classList.toggle('light', theme === 'light');
     window.dispatchEvent(new CustomEvent('theme-change', { detail: theme }));
-  }, [theme]);
+  }, [shell, theme]);
 
-  // Programmatic theme overrides via window.dispatchEvent('theme-change').
   useEffect(() => {
+    if (shell) return;
     const handle = (e: Event) => {
       const next = (e as CustomEvent).detail as Theme;
       if ((next === 'dark' || next === 'light') && next !== theme) {
@@ -63,9 +55,11 @@ export function useTheme(): [Theme, () => void] {
     };
     window.addEventListener('theme-change', handle);
     return () => window.removeEventListener('theme-change', handle);
-  }, [theme, setTheme]);
+  }, [shell, theme, setTheme]);
 
-  const toggleTheme = () => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
-
-  return [theme, toggleTheme];
+  const toggle = () => {
+    if (shell) shell.openPicker();
+    else setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+  };
+  return [shell ? readBaseTheme() : theme, toggle, !!shell];
 }

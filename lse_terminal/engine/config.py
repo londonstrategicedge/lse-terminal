@@ -36,8 +36,12 @@ def get_lse_api_key() -> str | None:
     return os.environ.get("LSE_API_KEY") or load().get("lse_api_key") or None
 
 
-def set_lse_api_key(key: str) -> None:
+def set_lse_api_key(key: str, *, verified: bool = True) -> None:
     cfg = load()
     cfg["lse_api_key"] = key.strip()
+    if verified:
+        cfg.pop("lse_key_verified", None)
+    else:
+        cfg["lse_key_verified"] = False
     save(cfg)
 

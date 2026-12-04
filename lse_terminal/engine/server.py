@@ -6,27 +6,34 @@ happens through these routes, so the terminal stays fully headless-drivable.
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
+import hashlib
 import math
 import os
+import re
 import sys
 import types
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from threading import Lock
+from typing import Literal
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from lse_terminal import __version__
 from lse_terminal.contracts import NotSupported, all_specs, compute
 from lse_terminal.engine import config as cfg
 from lse_terminal.engine.registry import Registry, load_builtins, load_plugins
-from lse_terminal.engine.user_indicators import TEMPLATE, UserIndicators
+from lse_terminal.engine.user_indicators import TEMPLATE, UserIndicators, pine_spec
 from lse_terminal.engine import notebooks as nbstore
-from lse_terminal.engine import workspace
+from lse_terminal.engine import chart_links, workspace
+from lse_terminal.engine.chart_python import ChartPython, chart_output, read_study
+from lse_terminal.engine.cli_workspace import CliWorkspaceChanges, workspace_source
 from lse_terminal.engine.streaming import bridge
 
 _STATIC = Path(__file__).resolve().parent.parent / "ui" / "static"
@@ -147,13 +154,6 @@ def guide_section(query: str = "") -> str:
             + "\n".join(f"{i + 1}. {t}" for i, (t, _) in enumerate(secs)))
 
 
-# The hosted LSE assistant the in-app chat proxies to (see /api/assistant).
-# Env override is for LSE-side development against a staging endpoint.
-ASSISTANT_URL = os.environ.get(
-    "LSE_ASSISTANT_URL",
-    "https://api.londonstrategicedge.com/brue-cloud/terminal-assistant")
-
-
 def _mask_account(account_id) -> str:
     """An account id as a sentence names it, the form the card shows: an
     ellipsis and its last dash-part ("101-004-7240139-001" -> "…-001"), or
@@ -183,21 +183,14 @@ class KeyIn(BaseModel):
     key: str
 
 
-class AssistantIn(BaseModel):
-    # Chat turns in OpenAI shape ({role, content}); the cloud endpoint owns
-    # the system prompt, caps and validation, so this stays a thin envelope.
-    messages: list[dict]
-    max_tokens: int = 8192
-
-
 class SourceIn(BaseModel):
     source: str
 
 
 class PreviewIn(BaseModel):
-    # Draft indicator source for the editor's live preview. filename only
-    # decides the language (.brue compiles; anything else execs as Python);
-    # nothing is written to disk.
+    # Draft indicator source for the editor's live preview: Python, which is
+    # run here. (A .pine draft is previewed in the page and never sent.)
+    # Nothing is written to disk.
     source: str
     filename: str = "preview.py"
     provider: str
@@ -210,6 +203,14 @@ class WsFileIn(BaseModel):
     path: str
     content: str = ""
     to: str = ""
+
+
+class ChatFileIn(BaseModel):
+    chat_id: str
+    path: str
+    content: str
+    previous_digest: str | None = None
+    save_copy: bool = False
 
 
 class QuantFitIn(BaseModel):
@@ -280,16 +281,6 @@ class WalkForwardIn(BacktestIn):
     train: float = 0.7
     metric: str = "netProfit"
 
-
-class AlgoStartIn(BaseModel):
-    # /api/algo/start: attach the editor's strategy to a live paper run.
-    # Module-level (not inside create_app): postponed annotations mean
-    # FastAPI can't resolve function-local model classes.
-    script: str
-    symbol: str = "EURUSD"
-    timeframe: str = "1m"
-    warmup: int = 100
-    bars: int = 100000  # effectively "until stopped"
 
 
 class AiWorkspaceIn(BaseModel):
@@ -405,16 +396,40 @@ class FolderIn(BaseModel):
     new_path: str | None = None
 
 
+DatabankSource = Literal["lse", "cme", "nasdaq", "databento", "massive", "polymarket"]
+
+
 class LseBankImportIn(BaseModel):
     # Module level like every request model: `from __future__ import
     # annotations` makes closure-local models unresolvable to FastAPI (it
     # reads them as query params).
     dataset: str
+    source: DatabankSource = "lse"
+    product: str = "candles"
+    pair_id: str = Field("", max_length=20)
+    archive_schema: str = Field("", alias="schema", max_length=40)
+    quote_id: str = ""
+    approve_amount: str = ""
+    region: str = ""
+    event: str = ""
     symbol: str = ""      # one market instrument or series
     timeframe: str = "1h"
     start: str = ""
     end: str = ""
     folder: str = ""
+
+
+# What a chat may hand to an agent CLI's command line from the page or from a
+# saved chat: a model's name and a session id, each of a shape that cannot be
+# read as an option.
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,99}")
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,127}")
+
+
+# What a route that belongs to the terminal's own window answers a page of
+# another origin with; the engine-wide guard says the same to a request the
+# browser itself marks as coming from another site.
+_WINDOW_ONLY = "this action is only available from the terminal's own window"
 
 
 class _LocalOnlyGuard:
@@ -454,6 +469,16 @@ class _LocalOnlyGuard:
             return netloc[1:].split("]", 1)[0]
         return netloc.rsplit(":", 1)[0] if ":" in netloc else netloc
 
+    @staticmethod
+    def _from_another_site(hdrs) -> bool:
+        """The browser's own word that another website's page made this
+        request, and that it is not a top-level visit to the terminal."""
+        if hdrs.get(b"sec-fetch-site", b"").decode("latin1").strip().lower() != "cross-site":
+            return False
+        mode = hdrs.get(b"sec-fetch-mode", b"").decode("latin1").strip().lower()
+        dest = hdrs.get(b"sec-fetch-dest", b"").decode("latin1").strip().lower()
+        return not (mode == "navigate" and dest == "document")
+
     @classmethod
     def _allowed(cls, scope) -> bool:
         hdrs = {}
@@ -461,6 +486,12 @@ class _LocalOnlyGuard:
             hdrs.setdefault(k, v)
         host = cls._hostname(hdrs.get(b"host", b"").decode("latin1"))
         if host not in cls._LOOPBACK:
+            return False
+        # Another website's page (the browser says so itself) is served a
+        # top-level visit to the terminal's address and nothing else: not a
+        # request made from its own page, which would be sent with this
+        # user's key, and not a frame of the terminal.
+        if cls._from_another_site(hdrs):
             return False
         origin = hdrs.get(b"origin", b"").decode("latin1").strip().lower()
         if not origin:
@@ -472,12 +503,40 @@ class _LocalOnlyGuard:
             return False
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and self._allowed(scope):
+            # No other site may hold the terminal in a frame and borrow the
+            # user's clicks (the order ticket is one click).
+            async def unframed(message):
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers") or [])
+                    named = {name.lower() for name, _ in headers}
+                    if b"x-frame-options" not in named:
+                        headers.append((b"x-frame-options", b"SAMEORIGIN"))
+                    if b"content-security-policy" not in named:
+                        headers.append((b"content-security-policy", b"frame-ancestors 'self'"))
+                    message = {**message, "headers": headers}
+                await send(message)
+            await self.app(scope, receive, unframed)
+            return
         if scope["type"] not in ("http", "websocket") or self._allowed(scope):
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":
             # Refuse the handshake; uvicorn turns this into an HTTP 403.
             await send({"type": "websocket.close", "code": 4403})
+            return
+        hdrs = {}
+        for k, v in scope.get("headers") or []:
+            hdrs.setdefault(k, v)
+        if (self._hostname(hdrs.get(b"host", b"").decode("latin1")) in self._LOOPBACK
+                and self._from_another_site(hdrs)):
+            # In the words, and the shape, of the window-only routes: most
+            # of what such a page would ask for is one of them.
+            import json as _j
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body",
+                        "body": _j.dumps({"detail": _WINDOW_ONLY}).encode()})
             return
         await send({"type": "http.response.start", "status": 403,
                     "headers": [(b"content-type", b"text/plain")]})
@@ -581,11 +640,12 @@ def create_app() -> FastAPI:
     reg = Registry()
     load_builtins(reg)
     load_plugins(reg)
-    # Bundled Brue indicators registered at lse_terminal.indicators import
+    # The bundled Pine Script indicators are read by user_indicators; a file
     # time (deterministic registry content); surface any load errors here.
-    from lse_terminal.indicators import _BRUE_BUNDLED_ERRORS
-    for _f, _err in _BRUE_BUNDLED_ERRORS.items():
-        reg.plugin_errors.append(f"bundled brue indicator {_f}: {_err}")
+    from lse_terminal.engine.user_indicators import bundled_pine_errors
+    for _f, _err in bundled_pine_errors().items():
+        reg.plugin_errors.append(f"bundled pine indicator {_f}: {_err}")
+    chart_python = ChartPython(cfg.config_dir() / "chart-python", _write_whole)
     user_indicators = UserIndicators()
     user_indicators.load_all()
     # First run on a fresh machine: preload the bundled Gold/Apple 30m
@@ -647,7 +707,7 @@ def create_app() -> FastAPI:
     # own tools (urllib) and any MCP client that is not a web page. Hosted
     # mode never reaches this: every route that uses it refuses hosted first,
     # and there the public domain is the legitimate origin anyway.
-    _OWN_WINDOW = "this action is only available from the terminal's own window"
+    _OWN_WINDOW = _WINDOW_ONLY
 
     def _from_own_window(headers) -> bool:
         host = (headers.get("host") or "").strip().lower()
@@ -774,7 +834,10 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "the request body must be a JSON object")
         return body
 
-    app = FastAPI(title="LSE Terminal", version=__version__)
+    # No /docs, /redoc or /openapi.json: nothing of the terminal reads them,
+    # and the first two load scripts from a CDN onto the engine's own origin.
+    app = FastAPI(title="LSE Terminal", version=__version__,
+                  docs_url=None, redoc_url=None, openapi_url=None)
     if not hosted:
         app.add_middleware(_LocalOnlyGuard)
     else:
@@ -788,7 +851,17 @@ def create_app() -> FastAPI:
         # creates "old UI after update" bugs (seen in the wild on the
         # desktop app). Cost of no-store on localhost is zero.
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
+        # Listing redirects contain public, theme-specific artwork only.
+        if request.url.path != "/api/logos/listing" or response.status_code not in (307, 404):
+            response.headers["Cache-Control"] = "no-store"
+        # The Pine worker runs scripts the user opened, pasted or was handed
+        # by the assistant. A worker takes its policy from its own script's
+        # answer: this one may load its engine from here and nothing else,
+        # and may not connect anywhere or start a worker of its own, so code
+        # that got past PineTS cannot call this engine as the page.
+        if request.url.path == "/pine/pine-worker.js":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src 'none'")
         return response
     app.state.registry = reg
     app.state.user_indicators = user_indicators
@@ -875,6 +948,29 @@ def create_app() -> FastAPI:
                 "brokers": d.get("brokers", []),
                 "providers": d.get("providers", [])}
 
+    if not hosted:
+        @app.get("/api/market-preview/candles")
+        def guest_candles(symbol: str, interval: str = "1h", count: int = 180):
+            import httpx
+            from . import market_directory
+            try:
+                return market_directory.guest_candles(symbol, interval, count)
+            except ValueError as err:
+                raise HTTPException(400, str(err)) from err
+            except httpx.HTTPStatusError as err:
+                code = 429 if err.response.status_code == 429 else 503
+                raise HTTPException(code, "Guest chart history is temporarily unavailable.") from err
+            except httpx.RequestError as err:
+                raise HTTPException(503, "The guest chart service could not be reached.") from err
+
+        @app.get("/api/market-preview/{symbol}")
+        def market_preview(symbol: str):
+            from . import market_directory
+            data = market_directory.preview(symbol)
+            if data is None:
+                raise HTTPException(404, "This historical sample is unavailable.")
+            return data
+
     @app.get("/api/instruments")
     def instruments(provider: str, query: str = "", limit: int = 50,
                     all_current: bool = False):
@@ -882,6 +978,9 @@ def create_app() -> FastAPI:
         # and other providers keep their existing bounded request contract.
         if all_current and (provider != "lse" or query.strip()):
             raise HTTPException(400, "all_current requires LSE and an empty query")
+        if provider == "lse" and not cfg.get_lse_api_key() and not hosted:
+            from . import market_directory
+            return market_directory.search(query, None if all_current else min(limit, 5000))
         try:
             source = reg.get(provider)
             items = source.search(
@@ -901,6 +1000,10 @@ def create_app() -> FastAPI:
         # prints that source's prices from it. Sources that declare none keep
         # the four keys every client already reads.
         for row, i in zip(rows, items):
+            if i.meta.get("listing_market"):
+                row["listing_market"] = i.meta["listing_market"]
+                if i.meta.get("photo"):
+                    row["photo"] = i.meta["photo"]
             digits = i.meta.get("digits")
             if isinstance(digits, int) and not isinstance(digits, bool) \
                     and 0 <= digits <= 20:
@@ -923,11 +1026,13 @@ def create_app() -> FastAPI:
 
     @app.get("/api/indicators")
     def indicators():
-        return [
+        # A Pine Script indicator (kind "pine") is listed with its script: the
+        # page runs it beside the chart; the engine never computes it.
+        return sorted([
             {"name": s.name, "title": s.title, "overlay": s.overlay,
              "params": s.params, "styles": s.styles}
             for s in all_specs()
-        ]
+        ] + user_indicators.pine_specs() + ([] if hosted else chart_python.specs()), key=lambda s: s["name"])
 
     def _prices_terms(provider: str, request: Request):
         # A broker whose terms keep its prices on this computer answers its
@@ -937,10 +1042,9 @@ def create_app() -> FastAPI:
         local_data_only(request, _source_broker(provider), "Prices")
 
     @app.get("/api/prices", dependencies=[Depends(_prices_terms)])
-    def prices(provider: str, symbols: str):
-        """Latest price/bid/ask for up to 50 symbols from the platform price
-        board (/v1/prices). The watchlist uses a shared three-second budget instead of
-        holding websocket subscriptions per row (plan cap: 16 concurrent)."""
+    async def prices(request: Request, provider: str, symbols: str):
+        """Budgeted watchlist board. Exchange symbols use their own licensed Level 1 snapshots."""
+        from lse_terminal.providers.personal.base import MarketError
         try:
             p = reg.get(provider)
         except ValueError as e:
@@ -951,8 +1055,39 @@ def create_app() -> FastAPI:
         syms = [s for s in symbols.split(",") if s.strip()][:50]
         if not syms:
             return []
+        from lse_terminal.providers.exchange_markets import contract
+        groups, ordinary, european = {}, [], []
+        for symbol in syms:
+            venue = contract(symbol) if provider == "lse" else None
+            if venue:
+                market, name = venue
+                groups.setdefault(market, {})[name] = symbol
+            elif provider == "lse" and symbol.endswith(".EU"):
+                european.append(symbol)
+            else:
+                ordinary.append(symbol)
+        if groups:
+            own_window_only(request, False)
+        # A venue-only primary cannot serve Global Markets. Those requests
+        # would otherwise fail the batch and hide its authorised exchange quotes.
+        if provider == "lse" and not hosted and market_account.primary_market(cfg.get_lse_api_key()):
+            ordinary = []
+            european = []
+
         try:
-            return fn(syms)
+            requests = []
+            if european:
+                from lse_terminal.providers.site_stream import european_prices
+                requests.append(european_prices(p, european))
+            if ordinary:
+                requests.append(asyncio.to_thread(fn, ordinary))
+            if groups:
+                requests.append(venue_feeds.prices(cfg.get_lse_api_key(), groups))
+            return [row for batch in await asyncio.gather(*requests) for row in batch]
+        except HTTPException:
+            raise
+        except MarketError as e:
+            raise HTTPException(e.status, str(e)) from None
         except Exception as e:
             import urllib.error
             if isinstance(e, urllib.error.HTTPError) and e.code == 429:
@@ -967,6 +1102,8 @@ def create_app() -> FastAPI:
                 except (TypeError, ValueError, OverflowError):
                     retry = 60
                 raise HTTPException(429, "Price request limit reached", headers={"Retry-After": str(retry)})
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             raise HTTPException(502, f"prices failed: {e}")
 
     @app.get("/api/screener")
@@ -982,13 +1119,13 @@ def create_app() -> FastAPI:
         fn = getattr(p, "screener", None)
         if fn is None:
             raise HTTPException(404, f"{provider} has no screener feed")
+        if provider == "lse" and not p.configured():
+            raise HTTPException(409, "Enter your LSE API key to use the screener.")
         try:
             return fn()
-        except RuntimeError as e:
-            # Unconfigured key: same 409 contract as the options routes so
-            # the page renders the connect hint instead of an error.
-            raise HTTPException(409, str(e))
         except Exception as e:
+            if provider == "lse":
+                raise _lse_data_error(e, "the screener") from None
             raise HTTPException(502, f"screener failed: {e}")
 
     @app.get("/api/logos")
@@ -1023,6 +1160,7 @@ def create_app() -> FastAPI:
         # names (the manual-backtest replay needs "history up to the session
         # start" and windowed scrollback, not just "latest N"). Anything else
         # is a 400 that names the forms taken.
+        from lse_terminal.providers.personal.base import MarketError
         from .broker_hub import window_iso, window_seconds  # noqa: PLC0415
         try:
             start = window_iso(window_seconds(start, "start"))
@@ -1033,6 +1171,8 @@ def create_app() -> FastAPI:
             p = reg.get(provider)
             df = p.candles(symbol, timeframe, limit=min(int(limit), 5000),
                            start=start, end=end)
+        except MarketError as e:
+            raise HTTPException(e.status, str(e)) from None
         except ValueError as e:
             raise HTTPException(404, str(e))
         except Exception as e:
@@ -1059,27 +1199,24 @@ def create_app() -> FastAPI:
                         for r in df.itertuples(index=False)],
             "indicators": {},
         }
+        pine_names = user_indicators.pine_names()
         for name, params in _parse_indicators(indicators):
+            if name in pine_names:
+                continue   # run in the page, not here (user_indicators.PINE_EXTS)
             try:
-                frame = compute(name, df, **params)
+                study = chart_python.get(name)
+                if study:
+                    frame = study.run(df)
+                    overlay, styles = study.overlay, {}
+                else:
+                    frame = compute(name, df, **params)
+                    spec = next(s for s in all_specs() if s.name == name)
+                    overlay, styles = spec.overlay, spec.styles
             except (KeyError, ValueError, TypeError) as e:
                 raise HTTPException(400, str(e))
             label = name if not params else \
                 name + "(" + ";".join(f"{k}={v}" for k, v in params.items()) + ")"
-            spec = next(s for s in all_specs() if s.name == name)
-            series_out = {}
-            for col in frame.columns:
-                pts = [
-                    [int(t), float(v)]
-                    for t, v in zip(df["ts"], frame[col])
-                    if v is not None and not (isinstance(v, float) and math.isnan(v))
-                ]
-                series_out[col] = {
-                    "kind": spec.styles.get(col, {}).get("kind", "line"),
-                    "points": pts,
-                }
-            out["indicators"][label] = {"overlay": spec.overlay,
-                                        "series": series_out}
+            out["indicators"][label] = chart_output(df["ts"], frame, overlay, styles)
         return out
 
     @app.get("/api/user-indicators")
@@ -1088,9 +1225,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/user-indicators/template")
     def user_ind_template(lang: str = "python"):
-        if lang == "brue":
-            from lse_terminal.engine.brue_indicators import BRUE_TEMPLATE
-            return {"source": BRUE_TEMPLATE}
+        if lang == "pine":
+            from lse_terminal.engine.user_indicators import PINE_TEMPLATE
+            return {"source": PINE_TEMPLATE}
         return {"source": TEMPLATE}
 
     @app.post("/api/user-indicators/preview")
@@ -1123,16 +1260,19 @@ def create_app() -> FastAPI:
             return {"error": "no candles for this symbol", "candles": [],
                     "indicators": {}}
 
+        # Neither script language is run by the engine: said in words, in-band.
+        from lse_terminal.engine.user_indicators import BRUE_EXTS, BRUE_GONE, PINE_EXTS
+        if body.filename.endswith(PINE_EXTS):
+            return {"error": "A Pine Script indicator is previewed in the page, beside the chart; the engine does not run it.",
+                    "candles": [], "indicators": {}}
+        if body.filename.endswith(BRUE_EXTS):
+            return {"error": BRUE_GONE, "candles": [], "indicators": {}}
+
         from lse_terminal.contracts.indicator import REGISTRY
         before = dict(REGISTRY)
         try:
-            from lse_terminal.engine.user_indicators import BRUE_EXTS
-            if body.filename.endswith(BRUE_EXTS):
-                from lse_terminal.engine import brue_indicators
-                brue_indicators.register_brue_source("_preview", body.source)
-            else:
-                module = types.ModuleType("lse_terminal_user._preview")
-                exec(compile(body.source, "<preview>", "exec"), module.__dict__)
+            module = types.ModuleType("lse_terminal_user._preview")
+            exec(compile(body.source, "<preview>", "exec"), module.__dict__)
             specs = [REGISTRY[n] for n in set(REGISTRY) - set(before)]
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}", "candles": [],
@@ -1188,6 +1328,71 @@ def create_app() -> FastAPI:
         if source is None:
             raise HTTPException(404, f"no such indicator file: {filename}")
         return {"file": filename, "source": source}
+
+    @app.post("/api/ai/chart-links")
+    async def save_chart_link(request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        try:
+            key = chart_links.save(cfg.config_dir() / "chart-links", await request.json(), indicators())
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"id": key}
+
+    @app.get("/api/ai/chart-links/{key}")
+    def read_chart_link(key: str, request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        try:
+            return chart_links.read(cfg.config_dir() / "chart-links", key)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "This chart link has no saved chart on this device.") from exc
+
+    @app.post("/api/ai/chart-links/{key}/restore")
+    def restore_chart_link(key: str, request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        try:
+            return chart_links.restore(cfg.config_dir() / "chart-links", key, indicators(), user_indicators.keep_chart_script,
+                                       keep_python=lambda source: chart_python.keep(read_study(source)))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "This chart link has no saved chart on this device.") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ai/chart-python")
+    async def verify_chart_python(request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HTTPException(400, "Supply Python chart studies and their candles.")
+        try:
+            if "names" in data:
+                return await asyncio.to_thread(chart_python.redraw, data["names"], data.get("bars"))
+            return await asyncio.to_thread(chart_python.verify, data.get("scripts"), data.get("bars"),
+                                           data.get("save", False), data.get("preview", False))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ai/chart-indicators")
+    async def keep_chart_indicators(request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        data = await request.json()
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        if not isinstance(scripts, list) or not 1 <= len(scripts) <= 16:
+            raise HTTPException(400, "A chart accepts one to 16 Pine indicators.")
+        try:
+            for source in scripts:
+                if not isinstance(source, str) or not 1 <= len(source) <= 32000:
+                    raise ValueError("Each chart indicator accepts up to 32,000 characters.")
+                if not re.search(r"(?m)^[ \t]*indicator\s*\(", source):
+                    raise ValueError("Use a Pine indicator declaration for a chart study.")
+                pine_spec("Chart indicator", source)
+            return {"items": [user_indicators.keep_chart_script(source) for source in scripts]}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/user-indicators/{filename}")
     def user_ind_save(filename: str, body: SourceIn, request: Request):
@@ -1357,6 +1562,38 @@ def create_app() -> FastAPI:
         return _quant_mode(body, "walkforward", params=body.params,
                            folds=body.folds, train=body.train, metric=body.metric)
 
+    def _lse_for_data(action: str):
+        try:
+            provider = reg.get("lse")
+        except ValueError:
+            raise HTTPException(503, "The LSE data connection is unavailable. Restart the terminal and try again.") from None
+        if not provider.configured():
+            raise HTTPException(409, f"Enter your LSE API key to {action}.", headers={"X-LSE-Access": "key_missing"})
+        return provider
+
+    def _lse_data_error(exc: Exception, resource: str) -> HTTPException:
+        # Both the SDK and the screener's urllib client carry the upstream status.
+        status = getattr(exc, "status", None) or getattr(exc, "code", None)
+        messages = {
+            401: "LSE did not recognise the saved key. Check that it is active in your LSE account.",
+            403: f"Your LSE key does not have access to {resource}. Check your plan and key permissions.",
+            429: f"LSE reached a request or download limit for {resource}. Check your allowance before retrying.",
+        }
+        if status in messages:
+            return HTTPException(status, messages[status])
+        if isinstance(status, int) and 400 <= status < 500:
+            message = getattr(exc, "message", "")
+            try:
+                body = json.loads(message)
+            except (TypeError, ValueError):
+                body = None
+            if isinstance(body, dict):
+                message = body.get("detail") or body.get("message")
+            if not isinstance(message, str) or not message.strip() or message.lstrip().startswith(("<", "{", "[")):
+                message = f"LSE could not return {resource} for this request."
+            return HTTPException(status, message[:400])
+        return HTTPException(502, f"LSE could not load {resource}. Try again.")
+
     # ── Economic calendar: LSE macro-event feed ───────────────────────
 
     # Filter flips in the calendar UI re-request the same windows over and
@@ -1370,17 +1607,8 @@ def create_app() -> FastAPI:
                           start: str | None = None, end: str | None = None,
                           released: int = 0, order: str = "asc",
                           limit: int = 5000):
-        try:
-            p = reg.get("lse")
-        except ValueError:
-            raise HTTPException(404, "LSE provider not available")
-        if not p.configured():
-            # 409 (not 502): the terminal works, the user just hasn't linked
-            # a key. The calendar page shows its "connect a key" state on this.
-            raise HTTPException(409, "LSE API key not set. Add your free key "
-                                     "to load the economic calendar.")
-        key = (region, event, start, end, bool(released), order,
-               min(int(limit), 5000))
+        p = _lse_for_data("view the economic calendar")
+        key = (p, region, event, start, end, bool(released), order, min(int(limit), 5000))
         hit = econ_cache.get(key)
         if hit and time.time() - hit[0] < 60:
             return hit[1]
@@ -1391,7 +1619,7 @@ def create_app() -> FastAPI:
                                        end=end, released_only=bool(released),
                                        order=order, limit=min(int(limit), 5000))
         except Exception as e:
-            raise HTTPException(502, f"economic calendar failed: {e}")
+            raise _lse_data_error(e, "the economic calendar") from None
         if len(econ_cache) >= 64:
             del econ_cache[min(econ_cache, key=lambda k: econ_cache[k][0])]
         econ_cache[key] = (time.time(), rows)
@@ -1406,39 +1634,30 @@ def create_app() -> FastAPI:
     # The catalog is a snapshot the vault rebuilds on its own schedule, not a
     # live quote, so it caches for an hour; without that every view switch
     # re-pulls ~15k rows from the API for an answer that cannot have changed.
-    macro_cat_cache: dict[str, tuple[float, list]] = {}
+    macro_cat_cache: dict = {}
     macro_series_cache: dict[tuple, tuple[float, list]] = {}
-
-    def _lse_for_macro():
-        try:
-            p = reg.get("lse")
-        except ValueError:
-            raise HTTPException(404, "LSE provider not available")
-        if not p.configured():
-            raise HTTPException(409, "LSE API key not set. Add your free key "
-                                     "to load macro data.")
-        return p
 
     @app.get("/api/macro/catalog")
     def macro_catalog():
-        p = _lse_for_macro()
-        hit = macro_cat_cache.get("all")
+        p = _lse_for_data("view economic indicators and bond yields")
+        hit = macro_cat_cache.get(p)
         # 60s, not an hour: a dataset added on the fleet shows on next open.
         if hit and time.time() - hit[0] < 60:
             return hit[1]
         try:
             rows = p.macro_catalog()
         except Exception as e:
-            raise HTTPException(502, f"macro catalog failed: {e}")
-        macro_cat_cache["all"] = (time.time(), rows)
+            raise _lse_data_error(e, "the economic series catalogue") from None
+        macro_cat_cache.clear()
+        macro_cat_cache[p] = (time.time(), rows)
         return rows
 
     @app.get("/api/macro/series")
     def macro_series(symbol: str, dataset: str = "", start: str | None = None,
                      end: str | None = None, order: str = "asc",
                      limit: int = 5000):
-        p = _lse_for_macro()
-        key = (symbol, dataset, start, end, order, min(int(limit), 5000))
+        p = _lse_for_data("view economic indicators and bond yields")
+        key = (p, symbol, dataset, start, end, order, min(int(limit), 5000))
         hit = macro_series_cache.get(key)
         # 10 min: macro series print daily at best (most are monthly), and the
         # yield-curve view re-requests the same tenors every time a country is
@@ -1450,7 +1669,7 @@ def create_app() -> FastAPI:
                                   end=end, order=order,
                                   limit=min(int(limit), 5000))
         except Exception as e:
-            raise HTTPException(502, f"macro series failed: {e}")
+            raise _lse_data_error(e, "this economic series") from None
         # Bounded like econ_cache, but wider: one country's yield curve alone
         # opens ~15 entries and a browse walks through many indicators.
         if len(macro_series_cache) >= 256:
@@ -1466,16 +1685,6 @@ def create_app() -> FastAPI:
     #    per-click fetch would hammer the API for identical rows.
     opt_cache: dict[tuple, tuple[float, list]] = {}
 
-    def _lse_for_options():
-        try:
-            p = reg.get("lse")
-        except ValueError:
-            raise HTTPException(404, "LSE provider not available")
-        if not p.configured():
-            raise HTTPException(409, "LSE API key not set. Add your free key "
-                                     "under MARKETS to load options data.")
-        return p
-
     def _opt_cached(key: tuple, ttl: float, fetch):
         hit = opt_cache.get(key)
         if hit and time.time() - hit[0] < ttl:
@@ -1483,7 +1692,7 @@ def create_app() -> FastAPI:
         try:
             rows = fetch()
         except Exception as e:
-            raise HTTPException(502, f"options request failed: {e}")
+            raise _lse_data_error(e, "options data") from None
         if len(opt_cache) >= 64:
             del opt_cache[min(opt_cache, key=lambda k: opt_cache[k][0])]
         opt_cache[key] = (time.time(), rows)
@@ -1491,20 +1700,20 @@ def create_app() -> FastAPI:
 
     @app.get("/api/options/underlyings")
     def options_underlyings():
-        p = _lse_for_options()
+        p = _lse_for_data("view options data")
         # 1h TTL: the optionable-name list moves on listings, not on ticks.
         # 60s, not an hour: a newly optionable symbol shows on next open.
-        return _opt_cached(("und",), 60, p.options_underlyings)
+        return _opt_cached((p, "und"), 60, p.options_underlyings)
 
     @app.get("/api/options/chain")
     def options_chain(underlying: str, type: str = "", expiry: str = "",
                       limit: int = 5000):
-        p = _lse_for_options()
+        p = _lse_for_data("view options data")
         lim = min(int(limit), 5000)
         # 15s, matching the flow tape: the vault refreshes the chain every
         # minute, but a 30s cache on top of the client's 30s poll made the
         # board feel dead next to the ticking trade dock.
-        key = ("chain", underlying.strip().upper(), type, expiry, lim)
+        key = (p, "chain", underlying.strip().upper(), type, expiry, lim)
         return _opt_cached(key, 15, lambda: p.option_chain(
             underlying.strip(), type=type or None, expiry=expiry or None,
             limit=lim))
@@ -1512,9 +1721,9 @@ def create_app() -> FastAPI:
     @app.get("/api/options/flow")
     def options_flow(underlying: str = "", type: str = "",
                      min_premium: float = 0, limit: int = 300):
-        p = _lse_for_options()
+        p = _lse_for_data("view options data")
         lim = min(int(limit), 1000)
-        key = ("flow", underlying.strip().upper(), type, float(min_premium), lim)
+        key = (p, "flow", underlying.strip().upper(), type, float(min_premium), lim)
         return _opt_cached(key, 15, lambda: p.options_flow(
             underlying=underlying.strip() or None, type=type or None,
             min_premium=min_premium or None, limit=lim))
@@ -2027,9 +2236,10 @@ def create_app() -> FastAPI:
             "  provider=\"userdata\", symbol=<dataset name>, script=<file text>.\n"
             "- Research scripts: any .py in the workspace can be executed via\n"
             "  the run_ml_blueprint tool (it streams arbitrary local Python).\n"
-            "- Brue is an EXECUTION language (log in with one key, place\n"
-            "  trades). It is not a strategy or backtest language and has no\n"
-            "  indicators. Never write Brue for a backtest.\n\n"
+            "- Pine Script is for CHART INDICATORS only: a .pine file in the\n"
+            "  indicator editor, which the chart itself runs. It is not a\n"
+            "  strategy or backtest language here. Never write Pine Script for\n"
+            "  a backtest, and never write Brue: the terminal no longer runs it.\n\n"
             "## Research papers (RESEARCH tab)\n"
             "- list_research is the terminal's live feed of new quant\n"
             "  papers; read_research_paper returns a paper's FULL TEXT from\n"
@@ -2283,7 +2493,11 @@ def create_app() -> FastAPI:
         "claude": {
             "label": "Claude", "binary": "claude",
             "install": "npm install -g @anthropic-ai/claude-code",
-            "install_argv": ["npm", "install", "-g", "@anthropic-ai/claude-code"],
+            # @latest by name: without it npm picks the newest release whose
+            # `engines` accept the machine's Node, which on Node 18 or 20 is
+            # 2.1.197 (later ones ask for Node 22, though the program npm
+            # installs is a native one that needs no Node at all).
+            "install_argv": ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"],
             "chat": "claude-json",
             "first": lambda m: ["claude", "-p", *_mf(m, "--model"),
                                 "--output-format", "stream-json",
@@ -2296,7 +2510,7 @@ def create_app() -> FastAPI:
         "codex": {
             "label": "ChatGPT", "binary": "codex",
             "install": "npm install -g @openai/codex",
-            "install_argv": ["npm", "install", "-g", "@openai/codex"],
+            "install_argv": ["npm", "install", "-g", "@openai/codex@latest"],
             "chat": "codex-json",
             "first": lambda m: ["codex", "exec", *_mf(m), "--json",
                                 "--skip-git-repo-check"],
@@ -2305,6 +2519,13 @@ def create_app() -> FastAPI:
                                       "--skip-git-repo-check"],
         },
     }
+
+    # ~/.local/bin is where the vendors' own installers, and the Install
+    # button when npm's machine-wide folder is not writable, put the CLIs. A
+    # desktop launch has no login shell's PATH, so look there as well (last).
+    _own_bin = Path.home() / ".local" / "bin"
+    if _own_bin.is_dir() and str(_own_bin) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(_own_bin)
 
     # How each CLI starts its interactive sign-in, used by the terminal
     # view's ?login=1 launch (the chat panel's "Sign in" button). Providers
@@ -2341,38 +2562,91 @@ def create_app() -> FastAPI:
         import subprocess
         tool = shutil.which(argv[0])
         if not tool:
-            await websocket.send_json({"type": "error",
-                                       "message": f"{argv[0]} is not installed on this machine; "
-                                                  f"install Node.js first, or run: {spec['install']}"})
+            await websocket.send_json({"type": "error", "message":
+                "Node.js is needed to install this and was not found on this machine. "
+                "Install it from https://nodejs.org (the LTS installer), close and "
+                "reopen the Terminal, then press Install again."})
             await websocket.close()
             return
-        run_argv = [tool] + argv[1:]
+        npm = [tool]
         if tool.lower().endswith((".cmd", ".bat")):
-            run_argv = ["cmd.exe", "/c"] + run_argv
-        try:
+            npm = ["cmd.exe", "/c"] + npm
+        own_bin = Path.home() / ".local" / "bin"
+
+        def on_path(folder):
+            # Make a folder that holds the CLI findable by this engine, for
+            # the life of this process (every later launch looks on PATH).
+            if str(folder) not in os.environ.get("PATH", "").split(os.pathsep):
+                os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+
+        started = []
+
+        async def run_npm(args):
             proc = await asyncio.create_subprocess_exec(
-                *run_argv, cwd=str(Path.home()),
+                *npm, *args, cwd=str(Path.home()),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env={**os.environ, "NO_COLOR": "1"},
                 start_new_session=(os.name == "posix"))
-        except OSError as e:
-            await websocket.send_json({"type": "error", "message": str(e)})
-            await websocket.close()
-            return
-        tail = ""
-        try:
+            started.append(proc)
+            tail = ""
             while True:
                 chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=600)
                 if not chunk:
                     break
-                tail = (tail + _ANSI_RE.sub("", chunk.decode("utf-8", "replace")))[-2000:]
+                tail = (tail + _ANSI_RE.sub("", chunk.decode("utf-8", "replace")))[-4000:]
                 line = tail.strip().rsplit("\n", 1)[-1][-160:]
                 try:
                     await websocket.send_json({"type": "progress", "line": line})
                 except Exception:
                     break
-            rc = await proc.wait()
+            return await proc.wait(), tail
+
+        def why(tail):
+            # npm's reason in one sentence; its last 400 characters began
+            # mid-word and named no cause a person could act on.
+            low = tail.lower()
+            if "eacces" in low or "eperm" in low:
+                return ("npm has no permission to install programs on this machine. Run this in a "
+                        f"terminal as an administrator, then press Try again: {spec['install']}")
+            if any(word in low for word in ("enotfound", "etimedout", "econnrefused",
+                                            "econnreset", "eai_again", "network")):
+                return ("the download could not be reached. Check the internet connection (or the "
+                        "proxy npm is set to use), then press Try again.")
+            lines = [line.strip() for line in tail.splitlines() if line.strip()]
+            errors = [line for line in lines if line.lower().startswith("npm error")]
+            return " ".join((errors or lines)[:4])[:400]
+
+        tail = ""
+        try:
+            rc, tail = await run_npm(argv[1:])
+            if (rc != 0 and os.name == "posix"
+                    and ("eacces" in tail.lower() or "eperm" in tail.lower())):
+                # A Node installed for the whole machine keeps its programs
+                # where only root writes (/usr, /usr/local). Install for this
+                # user instead, where the vendors' own installers put them.
+                await websocket.send_json({"type": "progress", "line":
+                    "no permission for the machine-wide folder; installing for your user…"})
+                rc, tail = await run_npm(argv[1:] + ["--prefix", str(own_bin.parent)])
+                if rc == 0:
+                    on_path(own_bin)
+            if rc == 0 and not shutil.which(spec["binary"]):
+                # Installed where this process does not look: a prefix from
+                # ~/.npmrc, a PATH set in a shell profile the app was not
+                # started from. Ask npm where, and look there too.
+                found = await asyncio.create_subprocess_exec(
+                    *npm, "prefix", "-g", cwd=str(Path.home()),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, env={**os.environ, "NO_COLOR": "1"})
+                prefix = (await found.communicate())[0].decode("utf-8", "replace").strip()
+                for folder in ([Path(prefix) / "bin", Path(prefix)] if prefix else []):
+                    if shutil.which(spec["binary"], path=str(folder)):
+                        on_path(folder)
+                        break
+                if not shutil.which(spec["binary"]):
+                    rc, tail = 1, ("npm error it installed, but the program is not in a folder this "
+                                   f"app looks in ({prefix or 'unknown'}). Add npm's folder to PATH "
+                                   "and reopen the Terminal.")
             _authed_cache.clear()
             if rc == 0:
                 # What the terminal installed for the user, it keeps current,
@@ -2383,14 +2657,15 @@ def create_app() -> FastAPI:
                     await websocket.send_json({"type": "ok"})
                 else:
                     await websocket.send_json({"type": "error",
-                                               "message": (tail.strip()[-400:] or f"install exited with code {rc}")})
+                                               "message": (why(tail) or f"install exited with code {rc}")})
             except Exception:
                 pass
         except (asyncio.TimeoutError, Exception):
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            for proc in started:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             try:
                 await websocket.send_json({"type": "error", "message": "install timed out or was interrupted"})
             except Exception:
@@ -2414,6 +2689,9 @@ def create_app() -> FastAPI:
     import re as _re
 
     _AI_LOGIN_URL_RE = _re.compile(r"https://[^\s\x1b\"']+")
+    # A terminal's answer to "what are you" (ESC [ c): VT500 class, nothing
+    # more claimed. Any well-formed answer releases the console host.
+    _DA1_REPLY = "\x1b[?61c"
 
     @app.websocket("/api/ai/login")
     async def ai_login(websocket: WebSocket):
@@ -2435,13 +2713,24 @@ def create_app() -> FastAPI:
                                        "hint": AI_AGENTS[agent]["install"]})
             await websocket.close()
             return
-        argv = [agent_bin] + AI_LOGIN[agent][1:]
+        prefix = [agent_bin]
         if agent_bin.lower().endswith((".cmd", ".bat")):
-            argv = ["cmd.exe", "/c"] + argv
+            prefix = ["cmd.exe", "/c"] + prefix
+        argv = prefix + AI_LOGIN[agent][1:]
         cred_path = Path.home() / ".claude" / ".credentials.json"
         start_mtime = cred_path.stat().st_mtime if cred_path.exists() else 0
         loop = asyncio.get_running_loop()
         env = {**os.environ, "TERM": "xterm-256color"}
+        if agent == "claude":
+            # Claude Code's own sign-in command where it has one: the browser
+            # is asked for about 0.3 s after the start and the link printed
+            # with it, with no full-screen app, no trust screen and no method
+            # picker to answer (agent_models.claude_auth_login; the status
+            # route has usually asked already). Older releases keep /login.
+            from . import agent_models
+            if await loop.run_in_executor(None, lambda: agent_models.claude_auth_login(
+                    prefix, env=env, cwd=str(Path.home()))):
+                argv = prefix + ["auth", "login", "--claudeai"]
 
         if os.name == "posix":
             import fcntl
@@ -2497,9 +2786,16 @@ def create_app() -> FastAPI:
             async def read_chunk():
                 try:
                     s = await loop.run_in_executor(None, proc.read, 65536)
-                    return s.encode()
                 except (EOFError, OSError):
                     return b""
+                # The console host behind this hidden terminal first asks the
+                # terminal what it is (ESC [ c). Under pywinpty 3.0.5 it then
+                # holds every byte for about 3 s waiting for the answer, which
+                # nobody gave: the link came at 3.37 s, answered at 0.34 s
+                # (Windows 11, 2026-12-04). A terminal answers; so does this.
+                if "\x1b[c" in s or "\x1b[0c" in s:
+                    write_str(_DA1_REPLY)
+                return s.encode()
 
             def write_str(s):
                 try:
@@ -2520,11 +2816,22 @@ def create_app() -> FastAPI:
                     pass
 
         done = asyncio.Event()
-        state = {"url_sent": False, "code_asked": False, "fired": set()}
-        # Screens claude shows before/around the login picker, each answered
-        # with one Enter (the wanted option is always preselected). Matching
-        # runs on whitespace-squashed text: the TUI positions words with
-        # cursor moves, so ANSI-stripped output has no spaces left.
+        state = {"url_sent": False, "code_asked": False, "fired": set(),
+                 "said": ""}
+
+        def last_words():
+            # What the CLI itself printed before it ended, so that "it ended"
+            # comes with its reason (a launcher that cannot find its program,
+            # a refused start): the link is left out, it is no reason.
+            lines = [" ".join(line.split()) for line in state["said"].splitlines()]
+            lines = [line for line in lines if line and "https://" not in line]
+            return " / ".join(lines[-3:])[-300:]
+        # Screens `claude /login` shows before/around the login picker (only
+        # a Claude Code without `auth login` is started that way), each
+        # answered with one Enter on the preselected option, except a trust
+        # screen that preselects "No, exit" (see pump). Matching runs on
+        # whitespace-squashed text: the TUI positions words with cursor
+        # moves, so ANSI-stripped output has no spaces left.
         AUTO_ENTER = ["itrustthisfolder", "choosethetextstyle",
                       "selectloginmethod", "pressentertocontinue"]
 
@@ -2555,7 +2862,15 @@ def create_app() -> FastAPI:
                 if cred_path.stat().st_mtime <= start_mtime:
                     return False
                 return _claude_cred_fresh()
-            return exit_ok()  # codex: the login helper exits after callback
+            # codex: its login helper ends after the browser's callback. An
+            # ended helper is not a sign-in: it also ends when it could not
+            # start or the browser refused, and on Windows the PTY gives no
+            # exit code at all, so "ended" used to read as "signed in" there.
+            # Ask Codex itself, past the 15 s the answer is otherwise kept.
+            if alive():
+                return False
+            _authed_cache.pop("codex", None)
+            return _agent_authed("codex") is True
 
         async def pump():
             buf = ""
@@ -2564,10 +2879,19 @@ def create_app() -> FastAPI:
                 if not chunk:
                     break
                 buf = (buf + _ANSI_RE.sub("", chunk.decode("utf-8", "replace")))[-16000:]
+                state["said"] = buf[-2000:]
                 squashed = _re.sub(r"\s+", "", buf.lower())
                 for marker in AUTO_ENTER:
                     if marker not in state["fired"] and marker in squashed:
                         state["fired"].add(marker)
+                        # The first answer is the selected one. Claude Code
+                        # 2.1.336 lists "No, exit" first on the trust screen
+                        # of the home folder (2.1.241: "Yes, I trust this
+                        # folder" first): step down to "Yes" before Enter.
+                        if (marker == "itrustthisfolder" and "no,exit" in squashed
+                                and squashed.index("no,exit") < squashed.index(marker)):
+                            write_str("\x1b[B")
+                            await asyncio.sleep(0.1)
                         write_str("\r")
                         await asyncio.sleep(0.3)
                 if not state["url_sent"]:
@@ -2589,18 +2913,26 @@ def create_app() -> FastAPI:
             # (verified in its own login path), so by the time we detect
             # the login the profile on disk is already the new one; the
             # client no longer waits on a status round trip to name it.
-            for _ in range(1200):  # 5 minutes
+            # Half an hour, not five minutes: a person making an account, or
+            # finding a second factor, was cut off mid-way, and the browser
+            # then came back to a helper that was no longer listening.
+            for _ in range(7200):
                 if done.is_set():
                     return
-                if logged_in_now():
+                ended = not alive()
+                if await loop.run_in_executor(None, logged_in_now):
                     _authed_cache.clear()  # fresh answer on the next status
                     await emit({"type": "ok",
                                 "identity": _agent_identity(agent)})
                     done.set()
                     return
-                if not alive() and not logged_in_now():
+                if ended:
+                    await asyncio.sleep(0.4)  # let its last lines be read
+                    said = last_words()
                     await emit({"type": "error",
-                                "message": "the sign-in flow ended without completing"})
+                                "message": "the sign-in program ended before a sign-in"
+                                           + (f". It said: {said}" if said else
+                                              " and said nothing")})
                     done.set()
                     return
                 await asyncio.sleep(0.25)
@@ -2638,6 +2970,10 @@ def create_app() -> FastAPI:
         for t in tasks:
             t.cancel()
         kill()
+        # Whatever happened, the next status is asked afresh: `codex login`
+        # signs the machine out the moment it starts, and a status kept from
+        # before the flow went on saying "signed in" for 15 s after a cancel.
+        _authed_cache.clear()
         if (agent == "claude" and cred_backup is not None
                 and not logged_in_now()):
             # No new login completed; if the flow consumed the old one,
@@ -2785,16 +3121,18 @@ def create_app() -> FastAPI:
         return ["--settings", _json.dumps({"apiKeyHelper": str(helper)})]
 
     @app.post("/api/ai/settings")
-    def ai_settings_set(body: AiSettingsIn):
+    def ai_settings_set(body: AiSettingsIn, request: Request):
         deny_hosted()
+        own_origin_only(request)
         conf = cfg.load()
         conf["ai_codex_full_access"] = bool(body.codex_full_access)
         cfg.save(conf)
         return {"ok": True}
 
     @app.post("/api/ai/key")
-    def ai_key_set(body: AiKeyIn):
+    def ai_key_set(body: AiKeyIn, request: Request):
         deny_hosted()
+        own_origin_only(request)
         agent = body.agent
         key = body.key.strip()
         mode = body.mode.strip() or "api-key"
@@ -2944,12 +3282,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/ai/logout")
     def ai_logout(body: AiAgentIn):
-        """Sign the CLI out of its account, from the panel. claude has no
-        headless logout subcommand, so its /logout slash is driven on a
-        hidden PTY exactly like the GUI sign-in flow; success is the CLI's
-        own credential file disappearing (verified in a sandboxed HOME:
-        removed in ~1.2s with no interactive screens). codex
-        has a real `codex logout` subcommand."""
+        """Sign the CLI out of its account, from the panel. A Claude Code
+        with `claude auth logout` is signed out by it; an older one has its
+        /logout slash driven on a hidden PTY like the GUI sign-in flow.
+        Either way success is the CLI's own credential file disappearing.
+        codex has a real `codex logout` subcommand."""
         deny_hosted()
         agent = body.agent
         if agent not in AI_AGENTS:
@@ -2974,10 +3311,26 @@ def create_app() -> FastAPI:
         if not cred.exists():
             _authed_cache.clear()
             return {"ok": True, "signed_out": True, "detail": "already signed out"}
-        argv = [agent_bin, "/logout"]
+        prefix = [agent_bin]
         if agent_bin.lower().endswith((".cmd", ".bat")):
-            argv = ["cmd.exe", "/c"] + argv
+            prefix = ["cmd.exe", "/c"] + prefix
+        argv = prefix + ["/logout"]
         env = {**os.environ, "TERM": "xterm-256color"}
+        from . import agent_models
+        if agent_models.claude_auth_login(prefix, env=env, cwd=str(Path.home())):
+            # The releases with `auth login --claudeai` also have `claude auth
+            # logout`: no terminal and no screens. /logout starts the whole
+            # app in the home folder, and 2.1.336 opens it on a trust screen
+            # whose preselected answer is "No, exit": it waited there until
+            # the 30 s limit below. If the file is still there, the old way.
+            try:
+                agent_models._run(prefix + ["auth", "logout"], "", env,
+                                  str(Path.home()), 30)
+            except (OSError, _sp.SubprocessError, ValueError):
+                pass
+            _authed_cache.clear()
+            if not cred.exists():
+                return {"ok": True, "signed_out": True, "detail": ""}
         if os.name == "posix":
             import pty as _pty
             import signal as _signal
@@ -3031,11 +3384,45 @@ def create_app() -> FastAPI:
                 last = now
         asyncio.create_task(_loop())
 
+    _auth_probe_started = set()
+
+    def _claude_program(agent_bin):
+        """The command a turn's Claude Code is started with, as the probes
+        key it: an npm .cmd shim as node and its script, else cmd.exe /c."""
+        program = _direct_argv([agent_bin])
+        if program[0].lower().endswith((".cmd", ".bat")):
+            program = ["cmd.exe", "/c"] + program
+        return program
+
+    def _warm_claude_sign_in(agent_bin):
+        """Ask Claude Code which sign-in it has (agent_models.claude_auth_login)
+        and whether it streams its thinking (claude_streams_thinking), in the
+        background, so a click on Log in or a first message waits for neither."""
+        from . import agent_models
+        prefix = [agent_bin]
+        if agent_bin.lower().endswith((".cmd", ".bat")):
+            prefix = ["cmd.exe", "/c"] + prefix
+        program = _claude_program(agent_bin)
+        key = agent_models._program_key(prefix) + agent_models._program_key(program)
+        if not key or key in _auth_probe_started:
+            return
+        _auth_probe_started.add(key)
+        env = {**os.environ, "TERM": "xterm-256color"}
+
+        def ask():
+            agent_models.claude_auth_login(prefix, env=env, cwd=str(Path.home()))
+            agent_models.claude_streams_thinking(program, env={**env, "TERM": "dumb", "NO_COLOR": "1"},
+                                                 cwd=str(Path.home()))
+        import threading as _th
+        _th.Thread(target=ask, daemon=True).start()
+
     @app.get("/api/ai/status")
     def ai_status():
         import shutil
         agents = {name: bool(shutil.which(spec["binary"]))
                   for name, spec in AI_AGENTS.items()}
+        if agents.get("claude") and not hosted:
+            _warm_claude_sign_in(shutil.which(AI_AGENTS["claude"]["binary"]))
         return {"agents": agents, "posix": os.name == "posix", "hosted": hosted,
                 "meta": {name: {"label": spec["label"],
                                 "install": spec["install"],
@@ -3097,6 +3484,11 @@ def create_app() -> FastAPI:
             out = agent_models.list_models(
                 agent, argv, env=env, cwd=str(Path.home()),
                 account_args=_claude_key_args() if agent == "claude" else ())
+            if agent == "claude":
+                # The version just read decides the turn's thinking options
+                # (agent_models.claude_thinking_known): no second start.
+                agent_models.remember_claude_version(
+                    argv, str((out.get("cli") or {}).get("installed") or ""))
         out["fetched_at"] = int(time.time())
         _authed_cache["models:" + agent] = (time.time(), out)
         return _with_update_state(agent, out)
@@ -3108,10 +3500,9 @@ def create_app() -> FastAPI:
     # - asked: the user's click on the menu row, or /update. It also turns
     #   on keeping that CLI current (ai_auto_update in config.json).
     # - not asked: the page's automatic update when the CLI is behind,
-    #   allowed only where that is on. The Install button turns it on for
-    #   what it installs; otherwise the user's first update does.
-    # The program is the user's own and is used outside this app too, so
-    # nothing here runs before one of those two.
+    #   between replies. On unless the user turned it off (/autoupdate off,
+    #   the menu's row, the settings row): a setting never chosen reads as
+    #   on.
     # Never while that provider is answering (the turn would be running the
     # program being replaced), one update at a time, and a failed or
     # unmoved update is remembered for this launch so the page does not
@@ -3125,7 +3516,7 @@ def create_app() -> FastAPI:
 
     def _auto_update(agent):
         value = (cfg.load().get("ai_auto_update") or {}).get(agent)
-        return value if isinstance(value, bool) else None
+        return value if isinstance(value, bool) else True
 
     def _set_auto_update(agent, value, only_if_unset=False):
         conf = cfg.load()
@@ -3137,6 +3528,32 @@ def create_app() -> FastAPI:
         conf["ai_auto_update"] = chosen
         cfg.save(conf)
 
+    def _tried(agent):
+        """The newest version an update did not reach, kept across launches
+        (ai_update_tried): with updates on by default, a Claude Code that
+        winget, Homebrew or an administrator manages, which its own updater
+        cannot move, was otherwise tried again at every launch and said
+        "already the newest" each time."""
+        return _cli_tried.get(agent) or str(
+            (cfg.load().get("ai_update_tried") or {}).get(agent) or "")
+
+    def _set_tried(agent, version):
+        if version:
+            _cli_tried[agent] = version
+        else:
+            _cli_tried.pop(agent, None)
+        conf = cfg.load()
+        kept = conf.get("ai_update_tried")
+        kept = dict(kept) if isinstance(kept, dict) else {}
+        if (kept.get(agent) or "") == version:
+            return
+        if version:
+            kept[agent] = version
+        else:
+            kept.pop(agent, None)
+        conf["ai_update_tried"] = kept
+        cfg.save(conf)
+
     def _with_update_state(agent, out):
         # Added per request, not kept with the list: the setting and the
         # last attempt can change while the list is still fresh.
@@ -3144,7 +3561,7 @@ def create_app() -> FastAPI:
             return out
         return {**out, "cli": {**out["cli"],
                                "auto": _auto_update(agent),
-                               "tried": _cli_tried.get(agent, ""),
+                               "tried": _tried(agent),
                                "updating": bool(_cli_updating.get(agent))}}
 
     @app.post("/api/ai/auto-update")
@@ -3190,13 +3607,22 @@ def create_app() -> FastAPI:
         _authed_cache.clear()  # the list belonged to the old version
         state = agent_models.cli_state(agent, argv, env=env, cwd=str(Path.home()))
         if state.get("outdated") or not result["ok"]:
-            _cli_tried[agent] = state.get("latest") or result["after"] or "?"
+            _set_tried(agent, state.get("latest") or result["after"] or "?")
         else:
-            _cli_tried.pop(agent, None)
+            _set_tried(agent, "")
         if body.asked and result["ok"]:
             _set_auto_update(agent, True)
         return {**result, "agent": agent,
                 "cli": _with_update_state(agent, {"cli": state})["cli"]}
+
+    async def requested_cli(websocket):
+        agent = websocket.query_params.get("agent", "claude")
+        if agent in AI_AGENTS:
+            return agent
+        await websocket.send_json({"type": "error", "message":
+            "This provider has no terminal CLI adapter. Choose its connection in Agent accounts."})
+        await websocket.close(code=1008)
+        return None
 
     @app.websocket("/api/ai/pty")
     async def ai_pty(websocket: WebSocket):
@@ -3205,9 +3631,9 @@ def create_app() -> FastAPI:
             return
         if await deny_other_origin_ws(websocket):
             return
-        agent = websocket.query_params.get("agent", "claude")
-        if agent not in AI_AGENTS:
-            agent = "claude"
+        agent = await requested_cli(websocket)
+        if agent is None:
+            return
         agent_binary = AI_AGENTS[agent]["binary"]
         agent_hint = AI_AGENTS[agent]["install"]
         login_mode = websocket.query_params.get("login") == "1"
@@ -3387,10 +3813,11 @@ def create_app() -> FastAPI:
         # that only restored ai-workspace scratch files was cosmetic: the
         # user's .py strategies kept the unwanted change. Snapshot them too,
         # under ws/ so flat ai-dir files and the tree cannot collide.
-        for f in ws_dir().rglob("*"):
-            if (f.is_file() and f.suffix.lower() in WS_EXTS
+        workspace_root = ws_dir().resolve()
+        for f in workspace_root.rglob("*"):
+            if (not f.is_symlink() and f.is_file() and f.suffix.lower() in WS_EXTS
                     and f.stat().st_size <= 1024 * 1024):
-                rel = f.relative_to(ws_dir())
+                rel = f.relative_to(workspace_root)
                 (dst / "ws" / rel).parent.mkdir(parents=True, exist_ok=True)
                 _sh.copy2(f, dst / "ws" / rel)
         keep = sorted(root.iterdir(), key=lambda p: p.stat().st_mtime)
@@ -3578,8 +4005,39 @@ def create_app() -> FastAPI:
         own_origin_only(request)
         if body.token not in approve_channels:
             raise HTTPException(403, "no active chat session for this token")
+        _code_tool_consent(body.name, body.args or {}, _self_url(request),
+                           body.token)
         return _plain(_tool_dispatch(body.name, body.args or {},
                                      _self_url(request), body.token))
+
+    # Tools that run code the agent wrote, as the user and outside any
+    # sandbox. Claude Code asks before each of them through its approver
+    # (the Allow/Deny card); Codex has no approver under `exec`, and its own
+    # approval of this server's tools is given ahead (run_turn), so for a
+    # Codex chat the same card is asked for here unless the level is "full".
+    _CODE_TOOLS = ("run_python", "run_backtest", "run_montecarlo",
+                   "run_walkforward", "run_ml_blueprint")
+
+    def _code_tool_consent(name, args, engine_url, token):
+        ch = approve_channels.get(token) or {}
+        if name not in _CODE_TOOLS or ch.get("agent") != "codex":
+            return
+        if (ch.get("state") or {}).get("autonomy", "ask") == "full":
+            return
+        import urllib.request as _rq
+        what = str(args.get("file") or args.get("script") or args.get("code")
+                   or "").strip()
+        req = _rq.Request(engine_url + "/api/ai/approve-request",
+                          _json.dumps({"token": token, "tool_name": name,
+                                       "input": {"command": what[:400]}}).encode(),
+                          {"Content-Type": "application/json"})
+        try:
+            decision = _json.loads(_rq.urlopen(req, timeout=300).read())
+        except Exception as e:
+            raise HTTPException(502, f"approval unavailable: {e}")
+        if decision.get("behavior") != "allow":
+            raise HTTPException(403, decision.get("message")
+                                or "the user declined this action")
 
     def _pdf_text(data: bytes, pages: str = "") -> str:
         """Extract a paper's text for the assistant. pypdf is pure Python so
@@ -3741,8 +4199,13 @@ def create_app() -> FastAPI:
             pth.parent.mkdir(parents=True, exist_ok=True)
             # Self-write note: this tool pushes its own event immediately;
             # without the note the watcher would push a duplicate ~2s later.
+            observed = ch.get("workspace_change")
+            new_file = bool(observed and not pth.exists())
+            before = ("" if new_file else workspace_source(pth)) if observed else None
             _ws_note_self_write(rel)
             pth.write_text(content, encoding="utf-8")
+            if observed:
+                observed(pth, before, workspace_source(pth), new_file)
             ui_event_push({"type": "workspace_changed", "path": rel})
             return f"wrote {rel} ({len(content)} chars)"
         if name == "get_fills":
@@ -4250,52 +4713,79 @@ def create_app() -> FastAPI:
                                     + ((detail or b"").decode("utf-8", "replace")[:300]
                                        or str(e)))
         if name == "import_lse_data":
-            # The databank import modal as a tool: submit the paged import,
-            # then wait a bounded while. Long histories outlive the wait;
-            # the job_id comes back so a later call can finish the check.
+            import urllib.parse as _up
             import urllib.request as _rq
+
             port = ctx.get("engine_url", "http://127.0.0.1:7799")
+            action = args.get("action", "import")
             job_id = str(args.get("job_id") or "")
-            if not job_id:
-                body = {"dataset": str(args.get("dataset") or ""),
-                        "symbol": str(args.get("symbol") or ""),
-                        "timeframe": str(args.get("timeframe") or "1h"),
-                        "start": str(args.get("from") or ""),
-                        "end": str(args.get("to") or ""),
-                        "folder": str(args.get("folder") or "LSE")}
-                if not body["dataset"]:
-                    raise HTTPException(400, "dataset required, e.g. fx, "
-                                        "stocks, crypto, etf, index, commodity")
-                req = _rq.Request(port + "/api/lse/databank/import",
-                                  _json.dumps(body).encode(),
+            source = str(args.get("source") or "lse")
+            dataset = str(args.get("dataset") or "")
+            api = port + "/api/lse/databank"
+
+            def request(path="", query=None, body=None):
+                url = api + path + ("?" + _up.urlencode(query) if query else "")
+                req = _rq.Request(url, _json.dumps(body).encode() if body is not None else None,
                                   {"Content-Type": "application/json"})
                 try:
-                    job_id = _json.loads(_rq.urlopen(req, timeout=30).read())["job_id"]
+                    with _rq.urlopen(req, timeout=30) as result:
+                        return _json.loads(result.read())
                 except Exception as e:
                     raw = (getattr(e, "read", lambda: b"")() or b"").decode("utf-8", "replace")
                     try:
-                        msg = _json.loads(raw).get("detail") or raw
-                    except Exception:
-                        msg = raw or str(e)
+                        detail = _json.loads(raw).get("detail") or raw
+                    except (ValueError, AttributeError):
+                        detail = raw or "The import service could not be reached."
                     code = getattr(e, "code", None)
+                    if code == 402 and isinstance(detail, dict):
+                        message = detail.get("message") or "Databento requires payment approval."
+                        raise HTTPException(402, str(message)[:350] + " Open the import review in the Terminal to confirm.") from None
                     raise HTTPException(code if isinstance(code, int) and 400 <= code < 500 else 502,
-                                        f"databank submit failed: {str(msg)[:300]}")
-            deadline = time.time() + 90
-            job: dict = {}
-            while time.time() < deadline:
-                try:
-                    job = _json.loads(_rq.urlopen(
-                        port + f"/api/lse/databank/import/{job_id}",
-                        timeout=15).read())
-                except Exception as e:
-                    raise HTTPException(502, f"job poll failed: {e}")
-                if job.get("status") in ("done", "saved", "failed"):
-                    break
-                time.sleep(2)
+                                        str(detail)[:500]) from None
+
+            if action == "discover" and not job_id:
+                return _json.dumps(request(query={"source": source, "dataset": dataset}))
+            if action == "search" and not job_id:
+                if not dataset:
+                    raise HTTPException(400, "Choose a dataset from discover.")
+                directory = {"source": source, "dataset": dataset, "limit": 30,
+                             "query": str(args.get("query") or "")}
+                if args.get("cursor"):
+                    directory["cursor"] = str(args["cursor"])
+                if args.get("offset"):
+                    directory["offset"] = str(args["offset"])
+                if source == "polymarket":
+                    directory["status"] = str(args.get("status") or "all")
+                return _json.dumps(request("/catalog", directory))
+            if action != "import" and not job_id:
+                raise HTTPException(400, "Choose discover, search, or import.")
+            if not job_id:
+                body = {"source": source, "dataset": dataset,
+                        "symbol": str(args.get("symbol") or ""),
+                        "product": str(args.get("product") or ("series" if dataset.startswith("macro:") else "candles")),
+                        "timeframe": str(args.get("timeframe") or ("auto" if source == "polymarket" else "1h")),
+                        "start": str(args.get("from") or ""), "end": str(args.get("to") or ""),
+                        "folder": str(args.get("folder") or {"polymarket": "Polymarket", "massive": "Massive",
+                                                            "databento": "Databento"}.get(source, "LSE"))}
+                if args.get("pair_id"):
+                    body["pair_id"] = str(args["pair_id"])
+                if args.get("schema"):
+                    body["schema"] = str(args["schema"])
+                if source == "lse" and dataset == "economic_calendar":
+                    body.update(product="events", region=str(args.get("region") or ""),
+                                event=str(args.get("event") or ""))
+                if not all(body[field] for field in ("dataset", "start", "end")) or (
+                        dataset != "economic_calendar" and not body["symbol"]):
+                    raise HTTPException(400, "Choose a dataset, exact symbol, and both inclusive dates.")
+                job_id = str(request("/import", body=body)["job_id"])
+            job = request("/import/" + _up.quote(job_id, safe=""))
             job["job_id"] = job_id
             if job.get("status") not in ("done", "saved", "failed"):
-                job["note"] = ("still running; call import_lse_data again "
-                               f"with job_id=\"{job_id}\" to check")
+                job["note"] = "Still running. Check this job_id to see progress."
+            entry = job.get("entry") or {}
+            if entry.get("file"):
+                from lse_terminal.providers import userdata
+                job["path"] = str(userdata.data_dir() / entry["file"])
             return _json.dumps(job)
         # ── the web ──
         # THIS machine fetches, on the user's own connection, exactly like the
@@ -4669,7 +5159,6 @@ def create_app() -> FastAPI:
     @app.put("/api/ai/chats/{cid}")
     def ai_chat_put(cid: str, body: dict):
         deny_hosted()
-        chats_dir.mkdir(parents=True, exist_ok=True)
         p = _chat_path(cid)
         doc = {"id": cid,
                "agent": str(body.get("agent") or "")[:32],
@@ -4679,12 +5168,7 @@ def create_app() -> FastAPI:
                "model": str(body.get("model") or "")[:100],
                "effort": str(body.get("effort") or "")[:16],
                "msgs": body.get("msgs") or []}
-        # Atomic write: the UI saves on every turn boundary, and a crash
-        # mid-write would otherwise leave a truncated file that reads as a
-        # lost conversation, which is the exact complaint this fixes.
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(doc, indent=1))
-        tmp.replace(p)
+        _write_whole(p, json.dumps(doc, indent=1))
         return {"ok": True, "path": str(p)}
 
     @app.delete("/api/ai/chats/{cid}")
@@ -4706,9 +5190,9 @@ def create_app() -> FastAPI:
             return
         if await deny_other_origin_ws(websocket):
             return
-        agent = websocket.query_params.get("agent", "claude")
-        if agent not in AI_AGENTS:
-            agent = "claude"
+        agent = await requested_cli(websocket)
+        if agent is None:
+            return
         spec = AI_AGENTS[agent]
         if hosted:
             await websocket.send_json({"type": "error",
@@ -4730,7 +5214,8 @@ def create_app() -> FastAPI:
         # autonomy: "ask" (every risky action prompts in-chat), "edits"
         # (file edits auto-approved, commands still prompt), "full"
         # (claude --dangerously-skip-permissions; UI consent-gated).
-        state = {"sid": None, "proc": None, "task": None, "autonomy": "ask"}
+        state = {"sid": None, "proc": None, "task": None, "autonomy": "ask",
+                 "turns": 0, "streamed": set(), "confirmed": set()}
 
         async def emit(payload):
             try:
@@ -4748,7 +5233,15 @@ def create_app() -> FastAPI:
         # write-approval card) are agent-agnostic; only the transport of the
         # MCP config differs (claude: --mcp-config file; codex: -c overrides).
         approve_channels[approve_token] = {"emit": emit, "pending": {},
-                                           "state": state}
+                                           "state": state, "agent": agent}
+        pending_edits = {}
+        changes = None
+
+        async def emit_native_changes(paths):
+            if changes is not None:
+                for change in changes.native(paths):
+                    await emit(change)
+
         port = (websocket.scope.get("server") or ("127.0.0.1", 7799))[1]
         if getattr(_sys, "frozen", False):
             bridge_cmd, bridge_pre = _sys.executable, []
@@ -4785,10 +5278,54 @@ def create_app() -> FastAPI:
                 # with it, "resume" below hands the CLI back its own thread.
                 await emit({"type": "meta", "model": d.get("model", ""),
                             "sid": state["sid"] if isinstance(state["sid"], str) else ""})
+            elif t == "stream_event":
+                # Claude Code's partial messages (CLAUDE_THINKING_ARGS): only
+                # its thinking is taken from them, chunk by chunk. Its words
+                # still come from the whole assistant lines: Claude Code
+                # cleans those (citation tags, display hooks) and not the raw
+                # chunks, and a stream it abandons and sends again (a dropped
+                # connection, its fall-back to a whole message) would leave
+                # the first try's words in the chat. A subagent's own stream
+                # is not the conversation's.
+                if d.get("parent_tool_use_id"):
+                    return
+                e = d.get("event") or {}
+                et = e.get("type")
+                if et == "message_start":
+                    new_id = (e.get("message") or {}).get("id") or ""
+                    await retract_abandoned(new_id)
+                    state["live_msg"] = new_id
+                elif et == "content_block_start":
+                    state["live_block"] = (e.get("content_block") or {}).get("type")
+                elif et == "content_block_delta":
+                    delta = e.get("delta") or {}
+                    if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                        state["streamed"].add(state.get("live_msg") or "")
+                        await emit({"type": "thinking", "text": delta["thinking"], "stream": True,
+                                    "mid": state.get("live_msg") or ""})
+                elif et == "content_block_stop":
+                    if state.get("live_block") == "thinking":
+                        await emit({"type": "thinking_end"})
+                    state["live_block"] = None
+            elif t == "system" and d.get("subtype") == "api_retry":
+                # Claude Code drops the try it was streaming and starts again.
+                await retract_abandoned(None)
             elif t == "assistant":
+                # A thinking block that already came as chunks is not shown
+                # twice; words and tool calls are read from here as before. A
+                # line under another id than the message that was streaming
+                # means that stream was dropped (Claude Code's fall-back to a
+                # whole message): its thinking is taken back first.
+                mid = (d.get("message") or {}).get("id") or ""
+                if mid and mid != state.get("live_msg"):
+                    await retract_abandoned(mid)
+                state["confirmed"].add(mid)
+                streamed = mid in state["streamed"]
                 for block in (d.get("message") or {}).get("content", []):
                     if block.get("type") == "text" and block.get("text"):
                         await emit({"type": "text", "text": block["text"]})
+                    elif block.get("type") == "thinking" and block.get("thinking") and not streamed:
+                        await emit({"type": "thinking", "text": str(block["thinking"])[:8000]})
                     elif block.get("type") == "tool_use":
                         # Tool card open: ship enough of the input for the
                         # UI to show the command, or a real diff for edits.
@@ -4808,6 +5345,8 @@ def create_app() -> FastAPI:
                             # Whole scripts must survive the card; the user
                             # wants to see the code it ran.
                             payload["new"] = str(inp.get("content", ""))[:8000]
+                        if name in ("Write", "Edit", "MultiEdit") and payload["id"] and payload.get("file"):
+                            pending_edits[payload["id"]] = payload["file"]
                         await emit(payload)
             elif t == "user":
                 # Tool results echo back as user-role tool_result blocks.
@@ -4825,10 +5364,33 @@ def create_app() -> FastAPI:
                                 "id": block.get("tool_use_id", ""),
                                 "output": out[:4000],
                                 "is_error": bool(block.get("is_error"))})
+                    edited = pending_edits.pop(block.get("tool_use_id"), None)
+                    if edited and not block.get("is_error"):
+                        await emit_native_changes([edited])
             elif t == "result":
                 if d.get("is_error"):
-                    await emit({"type": "error",
-                                "message": str(d.get("result", ""))[:500]})
+                    # Its own words; an error result can carry them in
+                    # `errors` alone ("No conversation found with session
+                    # ID", a resumed chat Claude Code no longer keeps). With
+                    # none, the exit report below says what stderr said.
+                    words = str(d.get("result") or "").strip() or "; ".join(
+                        str(x) for x in (d.get("errors") or []) if str(x).strip())
+                    if words:
+                        state["said_error"] = True
+                        await emit({"type": "error", "message": words[:500]})
+
+        def codex_card_id(item):
+            # Codex numbers a turn's items from item_0 again, and the page
+            # finds a card by its id: without the turn in it, a later turn's
+            # card took the place of an earlier turn's.
+            return f"t{state['turns']}-{item.get('id', '')}"
+
+        def codex_tool_card(item):
+            name = str(item.get("tool") or "tool")
+            if item.get("server") not in (None, "", "lse_terminal"):
+                name = f"{item.get('server')}.{name}"
+            return {"type": "tool_start", "id": codex_card_id(item), "name": name[:80],
+                    "detail": _ai_tool_detail(name, item.get("arguments"))}
 
         async def parse_codex_json(line):
             try:
@@ -4846,32 +5408,55 @@ def create_app() -> FastAPI:
                 item = d.get("item") or {}
                 if item.get("type") == "command_execution":
                     await emit({"type": "tool_start",
-                                "id": str(item.get("id", "")), "name": "shell",
+                                "id": codex_card_id(item), "name": "shell",
                                 "detail": str(item.get("command", ""))[:200],
                                 "command": str(item.get("command", ""))[:2000]})
+                elif item.get("type") == "mcp_tool_call":
+                    await emit(codex_tool_card(item))
             elif t == "item.completed":
                 item = d.get("item") or {}
                 it = item.get("type")
                 if it == "agent_message" and item.get("text"):
                     await emit({"type": "text", "text": item["text"]})
+                elif it == "reasoning" and isinstance(item.get("text"), str) and item["text"].strip():
+                    # What Codex says of its own reasoning, where it came in the turn.
+                    await emit({"type": "thinking", "text": item["text"][:8000]})
+                elif it == "web_search" and isinstance(item.get("query"), str) and item["query"].strip():
+                    await emit({"type": "tool", "name": "search", "detail": item["query"].strip()[:200]})
                 elif it == "command_execution":
                     # Card may or may not exist (item.started coverage varies
                     # by codex version); the UI upserts by id either way.
                     await emit({"type": "tool_start",
-                                "id": str(item.get("id", "")), "name": "shell",
+                                "id": codex_card_id(item), "name": "shell",
                                 "detail": str(item.get("command", ""))[:200],
                                 "command": str(item.get("command", ""))[:2000]})
                     await emit({"type": "tool_result",
-                                "id": str(item.get("id", "")),
+                                "id": codex_card_id(item),
                                 "output": str(item.get("aggregated_output", ""))[:4000],
                                 "is_error": item.get("exit_code") not in (0, None)})
+                elif it == "mcp_tool_call":
+                    # A call of one of the Terminal's own tools (or of a
+                    # server the user gave Codex): shown like any other tool
+                    # card, with what it returned or why it was refused.
+                    await emit(codex_tool_card(item))
+                    result = item.get("result") if isinstance(item.get("result"), dict) else {}
+                    words = "\n".join(str(c.get("text", "")) for c in (result.get("content") or [])
+                                      if isinstance(c, dict))
+                    error = item.get("error") if isinstance(item.get("error"), dict) else {}
+                    failed = item.get("status") == "failed" or bool(result.get("isError")) or bool(error)
+                    await emit({"type": "tool_result", "id": codex_card_id(item),
+                                "output": (str(error.get("message", "")) or words)[:4000],
+                                "is_error": failed})
                 elif it == "file_change":
-                    changes = item.get("changes") or []
-                    paths = ", ".join(str(c.get("path", "")) for c in changes[:3])
-                    await emit({"type": "tool_start", "id": str(item.get("id", "")),
+                    edits = [change for change in (item.get("changes") or []) if isinstance(change, dict)]
+                    paths = ", ".join(str(c.get("path", "")) for c in edits[:3])
+                    ok = item.get("status") in ("completed", None)
+                    await emit({"type": "tool_start", "id": codex_card_id(item),
                                 "name": "edit", "detail": paths[:200]})
-                    await emit({"type": "tool_result", "id": str(item.get("id", "")),
-                                "output": "", "is_error": False})
+                    await emit({"type": "tool_result", "id": codex_card_id(item),
+                                "output": "", "is_error": not ok})
+                    if ok:
+                        await emit_native_changes([c.get("path") for c in edits if c.get("kind") != "delete"])
             elif t == "turn.failed":
                 err = (d.get("error") or {}).get("message", "turn failed")
                 await emit({"type": "error", "message": str(err)[:500]})
@@ -4912,7 +5497,62 @@ def create_app() -> FastAPI:
                 return ""
             return "[Screen: " + "; ".join(parts) + ".]\n\n"
 
+        async def retract_abandoned(next_id):
+            """The message that was streaming its thinking, if Claude Code
+            never wrote it whole and something else now comes (its retry, a
+            new message, its fall-back line): the page takes that thinking
+            back. Claude Code 2.1.x drops such a try with made-up block and
+            message stops and a system api_retry line, or falls back to one
+            whole message under a new id (read in its own code, 2026-12-04)."""
+            prev = state.get("live_msg") or ""
+            if (prev and prev != next_id and prev in state["streamed"]
+                    and prev not in state["confirmed"]):
+                state["streamed"].discard(prev)
+                await emit({"type": "thinking_retract", "mid": prev})
+
+        def end_tree(proc, sig):
+            """End a CLI and everything it started. POSIX: its process group.
+            Windows: its process tree (taskkill /T): a CLI run through
+            cmd.exe (an npm .cmd launcher) or node otherwise kept answering,
+            and running its commands, after the launcher alone was ended.
+            Only a process still running: once asyncio has seen it exit its
+            handle is closed and its id may belong to another program."""
+            if proc.returncode is not None:
+                return
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, sig)
+                except Exception:
+                    try:
+                        proc.kill() if sig == signal.SIGKILL else proc.terminate()
+                    except Exception:
+                        pass
+                return
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                               timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception:
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        async def stop_cli():
+            """The user's Stop: end the turn's CLI if it is still running (a
+            CLI that has already ended by itself keeps its own words)."""
+            proc = state["proc"]
+            if not proc or proc.returncode is not None:
+                return
+            state["stopped"] = True
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: end_tree(proc, signal.SIGTERM))
+
         async def run_turn(text, model="", effort=""):
+            nonlocal changes
+            pending_edits.clear()
+            state["turns"] += 1
             if state["sid"] is None:
                 # The full brief rides INSIDE the first turn so setup is
                 # effortless for the user: a pointer-only
@@ -4966,12 +5606,24 @@ def create_app() -> FastAPI:
             argv = (spec["resume"](state["sid"], model) if state["sid"]
                     else spec["first"](model))
             argv = [agent_bin] + argv[1:]
-            # Effort tier, claude only (its --effort takes low..max; other
-            # CLIs have no equivalent flag).
+            # Effort tier. Claude's --effort takes low..max. Codex takes the
+            # level as a config override (its own catalogue names each
+            # model's levels: low up to ultra).
             if effort and agent == "claude" and effort in (
                     "low", "medium", "high", "xhigh", "max"):
                 argv += ["--effort", effort]
+            if agent == "codex":
+                from .agent_models import CODEX_REASONING_ARGS, codex_level_args
+                argv += CODEX_REASONING_ARGS + codex_level_args(effort)
             if agent == "claude":
+                # Its thinking and its words as they come, where its version
+                # is known to take the options (Claude Code 2.1.100 and
+                # later; learnt from the model menu's version read and the
+                # status route's background probe, never by starting the CLI
+                # inside the turn). Unknown: the turn runs as before.
+                from .agent_models import CLAUDE_THINKING_ARGS, claude_thinking_known
+                if claude_thinking_known(_claude_program(agent_bin)) is True:
+                    argv += CLAUDE_THINKING_ARGS
                 key_args = _claude_key_args()
                 if key_args:
                     argv += key_args
@@ -5013,24 +5665,61 @@ def create_app() -> FastAPI:
                          # both accept. codex also has our web_search tool via
                          # the MCP server above; this just lets it use its
                          # native one when that suits it better.
-                         "-c", "features.web_search=true"]
+                         "-c", "features.web_search=true",
+                         # The Terminal's own tools, approved ahead: `codex
+                         # exec` runs with approval policy "never", and a call
+                         # that "requires approval" is then refused outright
+                         # ("MCP tool call requires approval, but approval
+                         # policy is never"), so with Codex's defaults none of
+                         # these tools could be called. This names our server
+                         # only: Codex's sandbox and its approvals of shell
+                         # commands and file edits stay as they were.
+                         "-c", 'mcp_servers.lse_terminal.'
+                               'default_tools_approval_mode="approve"']
                 argv += extra
-            # Windows: OpenAI's sandbox runner can hang at process creation
-            # (seen live). With the user's explicit consent we skip it via
-            # the config override, which unlike -s is valid on exec AND
-            # exec resume (both verified on the affected machine).
-            if (agent == "codex" and os.name != "posix"
-                    and cfg.load().get("ai_codex_full_access")):
-                argv += ["-c", 'sandbox_mode="danger-full-access"']
+            # The level, for Codex's own commands and edits: a sandbox for
+            # each (agent_models.codex_sandbox_args). On Windows OpenAI's
+            # sandbox runner can hang at process creation (seen live); with
+            # the user's explicit consent it is left out at every level. The
+            # config override, unlike -s, is valid on exec AND exec resume
+            # (both verified on the affected machine).
+            if agent == "codex":
+                from .agent_models import codex_sandbox_args
+                argv += codex_sandbox_args(
+                    state["autonomy"],
+                    os.name != "posix" and bool(cfg.load().get("ai_codex_full_access")))
             argv = _direct_argv(argv)
             mode = spec["chat"]
             await emit({"type": "turn_start"})
             # Checkpoint BEFORE the agent can touch anything; the UI pins
             # the id to this turn's user message as its revert point.
+            checkpoint = None
+            existing = _ws_snapshot()
             try:
-                await emit({"type": "checkpoint", "id": _checkpoint_make()})
+                checkpoint_id = _checkpoint_make()
+                checkpoint = ai_dir / ".checkpoints" / checkpoint_id / "ws"
+                await emit({"type": "checkpoint", "id": checkpoint_id})
             except OSError:
                 pass  # snapshot is best effort, never blocks the turn
+            edits = CliWorkspaceChanges(ws_dir(), WS_EXTS, checkpoint, existing)
+            changes = edits
+            loop = asyncio.get_running_loop()
+            mcp_changes = asyncio.Queue()
+
+            def confirmed_mcp_write(target, before, after, new):
+                rel = edits.relative_path(str(target))
+                if rel:
+                    loop.call_soon_threadsafe(mcp_changes.put_nowait, (rel, before, after, new))
+
+            approve_channels[approve_token]["workspace_change"] = confirmed_mcp_write
+
+            async def flush_mcp_changes():
+                while not mcp_changes.empty():
+                    rel, before, after, new = mcp_changes.get_nowait()
+                    change = edits.confirm(rel, before, after, new=new)
+                    if change:
+                        await emit(change)
+
             # NO_COLOR + dumb TERM: the text-mode CLIs then skip most of
             # their spinner/ANSI dressing; whatever remains is stripped.
             env = {**os.environ, "TERM": "dumb", "NO_COLOR": "1",
@@ -5040,8 +5729,18 @@ def create_app() -> FastAPI:
             # start a half-replaced program.
             waited = 0.0
             while _cli_updating.get(agent) and waited < 320:
+                if state.get("stop_pending"):
+                    break
                 await asyncio.sleep(0.25)
                 waited += 0.25
+            if state.pop("stop_pending", False):
+                # Stopped before its CLI was started (during that wait, its
+                # checkpoint or its screen note): nothing is started.
+                approve_channels[approve_token].pop("workspace_change", None)
+                changes = None
+                await emit({"type": "stopped"})
+                await emit({"type": "turn_end"})
+                return
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *argv, cwd=str(Path.home()),
@@ -5050,10 +5749,19 @@ def create_app() -> FastAPI:
                     start_new_session=(os.name == "posix"),
                     limit=10 * 1024 * 1024)
             except OSError as e:
+                approve_channels[approve_token].pop("workspace_change", None)
+                changes = None
                 await emit({"type": "error", "message": f"could not start {agent}: {e}"})
                 await emit({"type": "turn_end"})
                 return
             state["proc"] = proc
+            state["stopped"] = False   # set by the user's Stop, below
+            if state.pop("stop_pending", False):
+                await stop_cli()
+            state["said_error"] = False  # the CLI's own error, already shown
+            state["streamed"] = set()  # messages whose thinking came as chunks
+            state["confirmed"] = set()  # messages Claude Code wrote whole
+            state["live_msg"], state["live_block"] = "", None
             # The turn's text rides stdin (see AI_AGENTS): no length cap, no
             # shell quoting, no cmd.exe %VAR% expansion inside the user's own
             # words. Closing the pipe is what tells both CLIs the prompt is
@@ -5088,6 +5796,7 @@ def create_app() -> FastAPI:
                         line = await proc.stdout.readline()
                         if not line:
                             break
+                        await flush_mcp_changes()
                         await parse(line.decode("utf-8", "replace"))
                 else:
                     first_turn = state["sid"] is None
@@ -5106,13 +5815,27 @@ def create_app() -> FastAPI:
                         state["sid"] = True  # resume-by-recency from now on
                 rc = await proc.wait()
                 await err_task
-                if rc not in (0, None) and rc >= 0:
+                # A turn the user stopped ended because the engine ended it:
+                # no failure to report. On Windows the stopped CLI exits with
+                # code 1 (POSIX: a signal, never reported), and that read as
+                # "claude exited with code 1" with the sign-in hint under it.
+                # Nor is a CLI that has already said its own error ("You've
+                # hit your 5-hour limit") reported again as an exit code.
+                if (rc not in (0, None) and rc >= 0
+                        and not state.get("stopped") and not state.get("said_error")):
                     tail = "".join(stderr_tail)[-500:].strip()
                     await emit({"type": "error",
                                 "message": tail or f"{agent} exited with code {rc}"})
             finally:
                 err_task.cancel()
                 state["proc"] = None
+                approve_channels[approve_token].pop("workspace_change", None)
+                await flush_mcp_changes()
+                changes = None
+                # Said only when the engine did stop it: the page writes
+                # "Stopped." on this, after the CLI's last words.
+                if state.get("stopped"):
+                    await emit({"type": "stopped"})
                 await emit({"type": "turn_end"})
 
         try:
@@ -5127,10 +5850,15 @@ def create_app() -> FastAPI:
                                     "message": "a turn is already running"})
                         continue
                     model = str(msg.get("model", "")).strip()[:100]
+                    if model and not _MODEL_NAME.fullmatch(model):
+                        await emit({"type": "error",
+                                    "message": "That is not a model name."})
+                        continue
                     effort = str(msg.get("effort", "")).strip()[:10]
                     level = str(msg.get("autonomy", "")).strip()
                     if level in ("ask", "edits", "full"):
                         state["autonomy"] = level
+                    state["stop_pending"] = False
                     # Counted from here, so ai_update refuses to replace
                     # the CLI under a turn that is about to start it.
                     _cli_turns[agent] = _cli_turns.get(agent, 0) + 1
@@ -5161,20 +5889,21 @@ def create_app() -> FastAPI:
                     # the conversation genuinely continues.
                     if not (state["task"] and not state["task"].done()):
                         sid = str(msg.get("sid") or "").strip()[:128]
+                        # A saved chat's session id goes onto the CLI's
+                        # command line: an id, never an option.
+                        if not _SESSION_ID.fullmatch(sid):
+                            sid = ""
                         state["sid"] = sid or None
                         await emit({"type": "resumed", "sid": sid,
                                     "ok": bool(sid)})
                 elif msg.get("type") == "stop":
                     if state["proc"]:
-                        try:
-                            os.killpg(state["proc"].pid, signal.SIGTERM)
-                        except Exception:
-                            # killpg is POSIX-only; on Windows fall back to
-                            # killing just the CLI process itself.
-                            try:
-                                state["proc"].terminate()
-                            except Exception:
-                                pass
+                        await stop_cli()
+                    elif state["task"] and not state["task"].done():
+                        # The turn has not started its CLI yet (its
+                        # checkpoint, its screen note): ended the moment it
+                        # does, so a quick Stop is never lost.
+                        state["stop_pending"] = True
         except Exception:
             pass  # disconnect or malformed frame: tear down either way
         finally:
@@ -5191,13 +5920,15 @@ def create_app() -> FastAPI:
             if state["task"]:
                 state["task"].cancel()
             if state["proc"]:
+                # The window went (closed, reloaded): the turn's CLI and what
+                # it started end with it, on Windows too, at whatever
+                # autonomy it was running.
+                proc = state["proc"]
                 try:
-                    os.killpg(state["proc"].pid, signal.SIGKILL)
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, lambda: end_tree(proc, signal.SIGKILL))
                 except Exception:
-                    try:
-                        state["proc"].kill()
-                    except Exception:
-                        pass
+                    pass
 
     # ── My Data: the user's own imported datasets ─────────────────────
 
@@ -5383,7 +6114,8 @@ def create_app() -> FastAPI:
             (ws_dir() / "strategies" / "starter.py").write_text(template)
 
     @app.post("/api/reveal")
-    def reveal_library():
+    def reveal_library(request: Request):
+        own_origin_only(request)
         # The "Saved in ..." sidebar line: open the terminal's storage folder
         # in the OS file manager. Fixed path, no client input, so this can
         # never be turned into an arbitrary-open; hosted mode has no desktop
@@ -5403,6 +6135,30 @@ def create_app() -> FastAPI:
         except Exception as e:
             raise HTTPException(500, f"could not open the folder: {e}")
         return {"ok": True, "path": str(d)}
+
+    @app.post("/api/data/{symbol}/reveal")
+    def reveal_dataset(symbol: str, request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        import subprocess
+        import sys
+        from lse_terminal.providers import userdata
+        path = userdata.dataset_path(symbol)
+        if path is None or not path.is_file():
+            raise HTTPException(404, "No library file for this dataset.")
+        path = path.resolve()
+        if not path.is_relative_to(userdata.data_dir().resolve()):
+            raise HTTPException(404, "No library file for this dataset.")
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer.exe", "/select," + str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except OSError as e:
+            raise HTTPException(500, "Could not open the dataset folder.") from e
+        return {"ok": True}
 
     @app.get("/api/ws-files")
     def ws_files():
@@ -5429,6 +6185,51 @@ def create_app() -> FastAPI:
             raise HTTPException(413, "file too large for the editor")
         return {"path": path, "content": p.read_text(errors="replace")}
 
+    ws_write_lock = Lock()
+
+    @app.post("/api/ws-files/assistant", dependencies=[Depends(own_origin_only)])
+    def ws_assistant_file(body: ChatFileIn):
+        """Commit one complete chat revision, preserving independent editor changes."""
+        deny_hosted()
+        parts = body.path.split("/")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", body.chat_id)
+                or len(body.path) > 240 or len(parts) > 12
+                or any(not 1 <= len(part) <= 100 or re.search(r'[<>:"|?*\\\x00-\x1f]', part)
+                       or part.startswith(".") or part.endswith((".", " "))
+                       or PureWindowsPath(part).is_reserved() for part in parts)):
+            raise HTTPException(400, "Choose a relative workspace filename.")
+        root = ws_dir().resolve()
+        directory = root / "strategies" / ("chat-" + body.chat_id)
+        target = directory.joinpath(*parts)
+        if target.resolve() != target or target.suffix.lower() not in WS_EXTS:
+            raise HTTPException(400, "This file cannot be saved in the strategy workspace.")
+        content = body.content.replace("\r\n", "\n").replace("\r", "\n")
+        raw = content.encode("utf-8")
+        if len(raw) > 2_000_000:
+            raise HTTPException(413, "This file exceeds the 2 MB workspace editor limit.")
+        digest = hashlib.sha256(raw).hexdigest()
+        if body.save_copy:
+            target = target.with_name(f"{target.stem}-copy-{digest[:10]}{target.suffix}")
+        with ws_write_lock:
+            if target.resolve() != target:
+                raise HTTPException(400, "This workspace file is a link.")
+            present = target.is_file()
+            existing = None
+            if present and target.stat().st_size <= 4_000_000:
+                try:
+                    existing = hashlib.sha256(target.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+                except UnicodeDecodeError:
+                    pass
+            if existing != digest:
+                if (present and (not body.previous_digest or body.save_copy or existing != body.previous_digest)
+                        or not present and body.previous_digest and not body.save_copy):
+                    raise HTTPException(409, "The local file changed. Save this revision as a copy to keep both.")
+                _write_whole(target, content)
+        rel = target.relative_to(root).as_posix()
+        _ws_note_self_write(rel)
+        ui_event_push({"type": "workspace_changed", "path": rel})
+        return {"path": rel, "digest": digest}
+
     @app.post("/api/ws-files/write")
     def ws_write(body: WsFileIn):
         deny_hosted()
@@ -5438,7 +6239,8 @@ def create_app() -> FastAPI:
         p.parent.mkdir(parents=True, exist_ok=True)
         # The editor saving its own buffer must not bounce back as a reload.
         _ws_note_self_write(body.path)
-        p.write_text(body.content, encoding="utf-8")
+        with ws_write_lock:
+            _write_whole(p, body.content)
         return {"ok": True, "path": body.path}
 
     @app.post("/api/ws-files/rename")
@@ -5704,7 +6506,8 @@ def create_app() -> FastAPI:
         return rec
 
     @app.post("/api/ml/jobs/{job_id}/cancel")
-    def ml_job_cancel(job_id: str):
+    def ml_job_cancel(job_id: str, request: Request):
+        own_origin_only(request)
         if not ml_jobs.cancel(job_id):
             raise HTTPException(404, "no running job with that id")
         return {"ok": True}
@@ -5884,9 +6687,10 @@ def create_app() -> FastAPI:
             raise HTTPException(400, str(e))
 
     @app.post("/api/data/upload")
-    async def data_upload(file: UploadFile = File(...), folder: str = Form("")):
+    async def data_upload(request: Request, file: UploadFile = File(...), folder: str = Form("")):
         """Any-format import: decoders turn the bytes into a table, then the
         same normalize/import brain as CSV runs. This is the UI's path."""
+        own_origin_only(request)
         deny_hosted()
         from lse_terminal.providers import decoders, userdata
         data = await file.read()
@@ -5897,7 +6701,10 @@ def create_app() -> FastAPI:
         symbol = "".join(c if c.isalnum() or c in ":_-" else "_" for c in symbol) or "DATASET"
         try:
             raw = decoders.decode(filename, data)
-            ext = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ".csv"
+            # The extension is shown beside the dataset's name: a file's name
+            # is the sender's to choose, so only letters and digits are kept.
+            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "csv"
+            ext = "." + ext if re.fullmatch(r"[a-z0-9]{1,12}", ext) else ".csv"
             return userdata.import_table(symbol, raw, folder=folder, source_ext=ext)
         except decoders.DecodeError as e:
             raise HTTPException(400, str(e))
@@ -5918,7 +6725,8 @@ def create_app() -> FastAPI:
         return {"path": str(userdata.data_dir())}
 
     @app.post("/api/data/open-location")
-    def data_open_location():
+    def data_open_location(request: Request):
+        own_origin_only(request)
         # Opens the storage folder in the OS file manager. Local app only:
         # the engine runs on the user's own machine.
         deny_hosted()
@@ -5994,86 +6802,205 @@ def create_app() -> FastAPI:
     lsebank_jobs: dict[str, dict] = {}
 
     def _lse_bank():
-        p = _lse_for_options()  # same guard: provider present + key set
-        return p._lse()
+        return _lse_for_data("import Global Markets data")._lse()
 
-    def _databank_http_error(e: Exception) -> HTTPException:
-        # The SDK raises LSEError(status, message) for any non-2xx from the
-        # data service. A 4xx is the service answering (bad key, plan, quota,
-        # rate limit), so its status and words pass straight through; only a
-        # transport failure (no HTTP status) is "unreachable". Before this,
-        # a quota hit read as an outage.
-        st = getattr(e, "status", None)
-        msg = getattr(e, "message", None) or str(e)
-        # Some SDK paths hand back the service's raw JSON body as the message.
+    def _import_client(source):
+        from lse_terminal.engine import exchange_import, lse_global_import, market_account, polymarket_import
+        if source == "polymarket":
+            return polymarket_import.Polymarket()
+        production, demo = exchange_import.ARCHIVE_ORIGINS
+        origin = demo if os.environ.get("LSE_TERMINAL_KEY_ISSUER") == "demo" else production
+        if source == "lse":
+            with market_account.connection_lock:
+                primary = cfg.get_lse_api_key()
+                revision = market_account.revision
+            return lse_global_import.GlobalClient(
+                primary, base_url=origin,
+                check_current=lambda: cfg.get_lse_api_key() == primary and market_account.revision == revision)
+        return exchange_import.Archive(cfg.get_lse_api_key(), source, base_url=origin)
+
+    def _import_error(exc):
+        headers = {"X-LSE-Access": "key_missing"} if getattr(exc, "code", None) == "key_missing" else None
+        return HTTPException(exc.status, exc.message, headers=headers)
+
+    def _archive_read(source, action):
+        deny_hosted()
+        from lse_terminal.engine.lse_import import ImportProblem
+        archive = None
         try:
-            parsed = _json.loads(msg)
-            if isinstance(parsed, dict):
-                msg = parsed.get("detail") or parsed.get("message") or msg
-        except Exception:
-            pass
-        if isinstance(st, int) and 400 <= st < 500:
-            return HTTPException(st, f"Databank: {msg}")
-        return HTTPException(502, f"Databank unreachable: {msg}")
+            archive = _import_client(source)
+            return action(archive)
+        except ImportProblem as exc:
+            raise _import_error(exc) from None
+        finally:
+            if archive is not None:
+                archive.close()
+
+    def _personal_archive_source(source):
+        deny_hosted()
+        provider = getattr(app.state, "personal_sources", {}).get(source)
+        if provider is None or provider.closed:
+            raise HTTPException(409, f"Enter your {source.capitalize()} API key to import data.",
+                                headers={"X-LSE-Access": "key_missing"})
+        return provider
+
+    def _personal_archive_read(source, action):
+        from lse_terminal.engine import personal_import
+        from lse_terminal.providers.personal.base import MarketError
+        try:
+            return action(_personal_archive_source(source), personal_import)
+        except personal_import.PriceQuote as exc:
+            raise HTTPException(exc.status, exc.detail) from None
+        except (personal_import.ImportProblem, MarketError) as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(502, "The provider returned an unreadable archive response.") from None
 
     @app.get("/api/lse/databank")
-    def lsebank_overview():
-        c = _lse_bank()
-        try:
-            from lse_terminal.engine.lse_import import import_meta
-            from lse_terminal.providers import userdata
-            meta = import_meta(c.vault_meta(), userdata)
-            reference = []
-        except Exception as e:
-            raise _databank_http_error(e)
-        # Quota is a nice-to-have (no public SDK wrapper yet): the modal shows
-        # bytes used/cap when available and silently omits the line when not.
-        usage = None
-        try:
-            usage = c._vault_call("/usage")
-        except Exception:
-            pass
-        return {"meta": meta, "reference": reference, "usage": usage}
+    def lsebank_overview(source: DatabankSource = "lse", dataset: str = "", refresh: bool = False):
+        if source in ("databento", "massive"):
+            return _personal_archive_read(source, lambda provider, importer: importer.overview(provider, dataset, refresh=refresh))
+        from lse_terminal.engine import import_catalogue, polymarket_import
+        from lse_terminal.providers import userdata
+        if source == "polymarket":
+            return _archive_read(source, lambda client: polymarket_import.overview(client, dataset))
+        if source != "lse":
+            return _archive_read(source, lambda archive: archive.overview(userdata))
+        deny_hosted()
+        # The installed SDK pins its requests to production. Explicitly selected
+        # demo credentials may only be used with their own archive.
+        sdk_meta, notice = {}, ""
+        if os.environ.get("LSE_TERMINAL_KEY_ISSUER") != "demo":
+            try:
+                sdk_meta = _lse_bank().vault_meta()
+            except HTTPException:
+                raise
+            except Exception as exc:
+                if not cfg.get_lse_api_key():
+                    raise _lse_data_error(exc, "Global Markets history") from None
+                notice = "Terminal symbols could not be loaded. Refresh to retry their directory."
+        reply = _archive_read("lse", lambda client: import_catalogue.build(client, sdk_meta, userdata))
+        if notice:
+            reply["meta"]["catalogue_notice"] = " ".join(filter(None, [reply["meta"]["catalogue_notice"], notice]))
+        return reply
 
     @app.get("/api/lse/databank/catalog")
-    def lsebank_catalog(dataset: str, query: str = "", limit: int = 300):
-        c = _lse_bank()
+    def lsebank_catalog(dataset: str, query: str = "", limit: int = 100, offset: int = 0,
+                        source: DatabankSource = "lse", cursor: str = "", status: str = "all"):
+        deny_hosted()
+        if (not 1 <= limit <= 400 or not 0 <= offset <= 1_000_000 or len(query) > 128
+                or len(cursor) > 4096 or len(dataset) > 150):
+            raise HTTPException(400, "Choose a shorter search query or a valid result page.")
+        query = query.strip()
+        if source in ("databento", "massive"):
+            if limit > 100:
+                raise HTTPException(400, "Choose up to 100 results per page.")
+            if source == "databento" and cursor and (not cursor.isdecimal() or len(cursor) > 9):
+                raise HTTPException(400, "The provider's catalogue page is invalid.")
+            return _personal_archive_read(source, lambda provider, importer:
+                                          importer.catalogue(provider, dataset, query, cursor, limit))
+        if source == "polymarket":
+            from lse_terminal.engine import polymarket_import
+            return _archive_read(source, lambda client:
+                                 polymarket_import.catalogue(client, dataset, query, cursor, limit, status=status))
+        if source != "lse":
+            if limit > 300:
+                raise HTTPException(400, "Choose up to 300 exchange instruments per page.")
+            return _archive_read(source, lambda archive: archive.catalogue(dataset, query, offset, limit))
+        kind, _, native = dataset.partition(":")
+        if kind == "macro" and native:
+            from lse_terminal.engine import macro_import
+            return _archive_read(source, lambda client: macro_import.instruments(client, dataset, query, offset, limit))
+        if kind in ("market", "reference") and native:
+            from lse_terminal.engine import lse_global_import
+            return _archive_read(source, lambda client: lse_global_import.instruments(
+                client, native, kind=kind, query=query, offset=offset, limit=limit, cursor=cursor))
+        if os.environ.get("LSE_TERMINAL_KEY_ISSUER") == "demo":
+            raise HTTPException(404, "Choose a dataset from this demo key’s archive.")
+        from lse_terminal.engine.import_identity import catalogue_rows
         try:
-            rows = c.datasets(dataset)
-        except Exception as e:
-            raise HTTPException(502, f"catalog failed: {e}")
-        q = query.strip().upper()
-        # Same ranking as provider search: prefix hits first, then substring
-        # on symbol or name, catalog order within each band.
-        out, rest = [], []
-        for r in rows:
-            sym = str(r.get("symbol") or "").upper()
-            if not q or sym.startswith(q):
-                out.append(r)
-            elif q in sym or q in str(r.get("name") or "").upper():
-                rest.append(r)
-            if len(out) >= limit:
-                break
-        out.extend(rest[: max(0, limit - len(out))])
-        return {"total": len(rows), "rows": out[:limit]}
+            rows = catalogue_rows(_lse_bank().datasets(dataset), dataset, query)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _lse_data_error(exc, "the Global Markets symbol list") from None
+        following = offset + limit
+        return {"rows": rows[offset:following], "total": len(rows), "next": following if following < len(rows) else None}
+
+    def _databank_review_window(request: Request):
+        return (request.headers.get("sec-fetch-site") == "same-origin" and _from_own_window(request.headers)
+                and (request.method == "GET" or bool(request.headers.get("origin"))))
 
     @app.post("/api/lse/databank/import")
-    def lsebank_import(body: LseBankImportIn):
+    def lsebank_import(body: LseBankImportIn, request: Request):
         deny_hosted()
         from lse_terminal.providers import userdata
         from lse_terminal.engine import lse_import
+        archive = None
         try:
-            return lse_import.submit(_lse_bank(), body, userdata, lsebank_jobs)
-        except lse_import.ImportProblem as e:
-            raise HTTPException(e.status, e.message)
+            if body.archive_schema and body.source != "databento":
+                raise HTTPException(422, "Choose a native schema only for a Databento import.")
+            if body.source != "databento" and (body.quote_id or body.approve_amount):
+                raise HTTPException(409, "That Databento quote applies to a different connection.")
+            if body.source in ("databento", "massive"):
+                review_window = _databank_review_window(request)
+                return _personal_archive_read(body.source, lambda provider, importer: lse_import.submit(
+                    provider, body, userdata, lsebank_jobs,
+                    prepare_spec=lambda provider, selection, store:
+                        importer.prepare(
+                            provider, selection, store, review_window=review_window,
+                            connection_current=lambda: app.state.personal_sources.get(selection.source) is provider),
+                    run_download=importer.download))
+            from lse_terminal.engine import calendar_import, exchange_import, import_catalogue
+            from lse_terminal.engine import lse_global_import, macro_import, polymarket_import
+            archive = _import_client(body.source)
+            selection = body
+            kind, _, native = body.dataset.partition(":")
+            if body.source == "polymarket":
+                importer = polymarket_import
+            elif body.source != "lse":
+                importer = exchange_import
+            elif kind in ("market", "reference") and native:
+                importer = lse_global_import
+                selection = body.model_copy(update={"dataset": native})
+            elif kind == "macro" and native:
+                importer = macro_import
+            else:
+                selection = import_catalogue.legacy_range(body, archive.usage())
+                if os.environ.get("LSE_TERMINAL_KEY_ISSUER") == "demo":
+                    raise HTTPException(404, "Choose a dataset from this demo key’s archive.")
+                importer = calendar_import if body.dataset == "economic_calendar" else lse_import
+                def prepare_terminal(reader, selected, library):
+                    archive.current()
+                    spec = importer.prepare(reader, selected, library)
+                    spec["check_current"] = archive.current
+                    return spec
+                return lse_import.submit(_lse_bank(), selection, userdata, lsebank_jobs,
+                                         prepare_spec=prepare_terminal, run_download=importer.download)
+            from functools import partial
+            prepare = partial(importer.prepare, dataset_kind=kind) if importer is lse_global_import else importer.prepare
+            result = lse_import.submit(archive, selection, userdata, lsebank_jobs,
+                                       prepare_spec=prepare, run_download=importer.download, close=archive.close)
+            archive = None  # The import worker owns this client.
+            return result
+        except lse_import.ImportProblem as exc:
+            raise _import_error(exc) from None
+        except HTTPException:
+            raise
         except Exception as e:
-            raise _databank_http_error(e)
+            raise _lse_data_error(e, "Global Markets history") from None
+        finally:
+            if archive is not None:
+                archive.close()
 
     @app.get("/api/lse/databank/import/{job_id}")
-    def lsebank_job(job_id: str):
+    def lsebank_job(job_id: str, request: Request):
         job = lsebank_jobs.get(job_id)
         if job is None:
             raise HTTPException(404, "no such import job")
+        if job.get("error_detail") and not _databank_review_window(request):
+            detail = {k: v for k, v in job["error_detail"].items() if k != "quote_id"}
+            return {**job, "error_detail": detail}
         return job
 
     # ── Data Visualisation feeds ─────────────────────────────────────────────
@@ -6084,7 +7011,7 @@ def create_app() -> FastAPI:
 
     _VIZ_MAX_ROWS = 5000
 
-    def _viz_table(df, keep_tail: bool = False) -> dict:
+    def _viz_table(df, keep_tail: bool = False, preserve_time_precision: bool = False) -> dict:
         """DataFrame -> {fields, rows} JSON the viz page keys on. Datetimes
         become ISO strings, NaN/NaT become null, numpy scalars unwrap; column
         names stringify because the page uses them as object keys."""
@@ -6111,7 +7038,8 @@ def create_app() -> FastAPI:
         fields = [{"name": c, "type": kind(df[c].dtype)} for c in df.columns]
         for c in df.columns:
             if pd.api.types.is_datetime64_any_dtype(df[c].dtype):
-                df[c] = df[c].dt.strftime("%Y-%m-%d %H:%M:%S")
+                df[c] = (df[c].map(lambda value: value.isoformat() if pd.notna(value) else None)
+                         if preserve_time_precision else df[c].dt.strftime("%Y-%m-%d %H:%M:%S"))
         df = df.astype(object).where(pd.notnull(df), None)
         rows = df.to_dict("records")
         for r in rows:
@@ -6123,8 +7051,21 @@ def create_app() -> FastAPI:
         return {"ok": True, "fields": fields, "nrows": nrows,
                 "truncated": truncated, "rows": rows}
 
+    @app.get("/api/data/{symbol}/download")
+    def download_library_dataset(symbol: str):
+        from fastapi.responses import FileResponse
+        from lse_terminal.providers import userdata
+
+        deny_hosted()
+        path = userdata.dataset_path(symbol)
+        if path is None or path.resolve().parent != userdata.data_dir().resolve() or not path.is_file():
+            raise HTTPException(404, "No matching dataset is available in your local library.")
+        return FileResponse(path, filename=path.name, media_type="text/csv",
+                            headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/data/{symbol}/rows")
-    def data_rows(symbol: str):
+    def data_rows(symbol: str, limit: int | None = Query(None, ge=1, le=500),
+                  cursor: str | None = Query(None, max_length=64)):
         """A MY DATA library dataset as viz rows. Reads the stored normalized
         CSV, so OHLCV sets arrive as ts/open/high/low/close/volume and series
         sets as their numeric columns; epoch columns come back as real dates
@@ -6134,22 +7075,63 @@ def create_app() -> FastAPI:
         path = userdata.dataset_path(symbol)
         if path is None or not path.exists():
             raise HTTPException(404, f"no dataset named {symbol}")
-        df = pd.read_csv(path)
+        entry = userdata.load_manifest().get(symbol, {})
+        archive = entry.get("kind") == "archive"
+        identifiers = {"id", "instrument_id", "market_id", "condition_id", "token_id", "order_id",
+                       "sequence", "sequence_number", "hd_ts_event",
+                       "ts_recv", "timestamp", "sip_timestamp", "participant_timestamp",
+                       "trf_timestamp", "received_timestamp"}
+        dtype = {field: str for field in identifiers.intersection(entry.get("columns", ()))}
+        if path.resolve().parent != userdata.data_dir().resolve() or not path.is_file():
+            raise HTTPException(404, f"no dataset named {symbol}")
+        offset = 0
+        next_cursor = None
+        scanned_total = None
+        paginated = limit is not None or cursor is not None
+        try:
+            if paginated:
+                df, offset, next_cursor = userdata.preview_page(path, symbol, limit or 500, cursor, dtype)
+            elif path.stat().st_size > userdata.PREVIEW_BYTES:
+                df = (userdata.candle_tail(path, _VIZ_MAX_ROWS)
+                      if entry.get("kind", "ohlcv") == "ohlcv" else None)
+                if df is None:
+                    df, offset, scanned_total = userdata.preview_tail(path, _VIZ_MAX_ROWS, dtype)
+                else:
+                    offset = max(0, entry.get("rows", len(df)) - len(df))
+            else:
+                df = pd.read_csv(path, dtype=dtype)
+                offset = max(0, len(df) - _VIZ_MAX_ROWS)
+        except FileNotFoundError:
+            raise HTTPException(404, f"no dataset named {symbol}") from None
+        except userdata.ImportError_ as error:
+            raise HTTPException(400, str(error)) from None
+        except (csv.Error, UnicodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            raise HTTPException(422, "This CSV could not be previewed. Download the file to inspect it.") from None
         # Stored time bases differ by kind (see userdata.import_table): series
         # files carry "time" in ms for the chart engine, OHLCV carry "ts" in
         # seconds. Both become tz-naive datetimes here.
-        if "time" in df.columns:
+        if archive and "time" in df.columns:
+            df["time"] = pd.to_datetime(df["time"], format="mixed", utc=True)
+        elif "time" in df.columns:
             df["time"] = pd.to_datetime(df["time"], unit="ms")
         elif "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s")
-        return _viz_table(df, keep_tail=True)
+        result = _viz_table(df, keep_tail=True, preserve_time_precision=archive)
+        stored = entry.get("rows")
+        if scanned_total is not None:
+            result["nrows"] = scanned_total
+        elif type(stored) is int:
+            result["nrows"] = max(result["nrows"], stored, offset + len(df))
+        result["truncated"] = bool(offset or next_cursor or result["nrows"] > len(result["rows"]))
+        return {**result, "offset": offset, "next_cursor": next_cursor}
 
     @app.post("/api/dataviz/parse")
-    async def dataviz_parse(file: UploadFile = File(...)):
+    async def dataviz_parse(request: Request, file: UploadFile = File(...)):
         """Ephemeral any-format parse for the viz page: unlike /api/data/upload
         nothing is imported or normalized, so categorical/text columns survive
         and nothing is written to disk. The browser handles pasted CSV itself;
         this exists for the formats it cannot read (parquet, feather, xlsx)."""
+        own_origin_only(request)
         # Local-only feature; on the shared host it is an unbounded-
         # decompression DoS surface.
         deny_hosted()
@@ -6230,7 +7212,15 @@ def create_app() -> FastAPI:
 
     @app.get("/api/config")
     def get_config():
-        return {"lse_configured": bool(cfg.get_lse_api_key()), "hosted": hosted}
+        key = cfg.get_lse_api_key()
+        result = {"lse_configured": bool(key), "hosted": hosted}
+        if not hosted and key:
+            if not os.environ.get("LSE_API_KEY") and cfg.load().get("lse_key_verified") is False:
+                result["lse_key_verified"] = False
+            primary_market = market_account.primary_market(key)
+            if primary_market:
+                result["lse_primary_market"] = primary_market
+        return result
 
     # ---- WORKSPACE > NOTEBOOKS: infinite-canvas research documents --------
     # One JSON document per notebook on the user's own disk (see
@@ -6253,6 +7243,7 @@ def create_app() -> FastAPI:
     @app.post("/api/notebooks")
     async def notebooks_create(request: Request):
         deny_hosted()
+        own_origin_only(request)
         body = await _nb_json(request)
         try:
             return nbstore.create(str(body.get("name") or "Untitled")[:120],
@@ -6306,6 +7297,7 @@ def create_app() -> FastAPI:
         offers (clipboard paste, drag-drop, file picker) already has the
         bytes in the page; one shape covers all three.
         """
+        own_origin_only(request)
         deny_hosted()
         body = await _nb_json(request)
         import base64
@@ -6403,7 +7395,7 @@ def create_app() -> FastAPI:
                 und = (body.underlying or "").strip().upper()
                 if not und:
                     raise qfit.FitError("pick an underlying for the option chain")
-                rows = _lse_for_options().option_chain(und, limit=5000)
+                rows = _lse_for_data("view options data").option_chain(und, limit=5000)
                 if not rows:
                     raise qfit.FitError(f"no live option chain rows for {und}")
                 frame = _pd.DataFrame(rows)
@@ -6438,6 +7430,7 @@ def create_app() -> FastAPI:
     # shape matches the file exactly; the UI cannot tell which one it got.
     # (The hosted terminal calls the same URL: that is the server talking
     # to its own public API through nginx, not a third party.)
+    _RESEARCH_UA = f"lse-terminal/{__version__} (paper reader)"
     _RESEARCH_FEED_URL = ("https://api.londonstrategicedge.com/"
                           "public_research_papers"
                           "?select=source,category,title,link,summary,authors,tags,published,thumb"
@@ -6572,254 +7565,18 @@ def create_app() -> FastAPI:
         return doc
 
     # ---- RESEARCH > ARTICLES: in-terminal paper reader --------------------
-    # Clicking a paper opens its PDF inside the terminal. THIS machine (the
-    # user's own, exactly like their browser) fetches it from the publisher
-    # and serves the bytes same-origin, so the iframe PDF viewer needs no
-    # third-party framing permission and the licensing posture stays
-    # browser-like: transient display of the publisher's own copy, never
-    # redistribution. Hosted mode denies: the shared server must not open
-    # sockets to third parties, so the hosted feed keeps plain
-    # external links.
-    #
-    # Host allowlist = the five wire publishers only. It is checked on the
-    # incoming link, on any citation_pdf_url found on a landing page, and on
-    # the FINAL post-redirect URL, so the endpoint cannot be steered to an
-    # arbitrary host (SSRF guard).
-    _RESEARCH_HOSTS = {
-        "arxiv.org", "www.arxiv.org", "export.arxiv.org",
-        "ecb.europa.eu", "www.ecb.europa.eu",
-        "bis.org", "www.bis.org",
-        "federalreserve.gov", "www.federalreserve.gov",
-        "nber.org", "www.nber.org", "back.nber.org",
-        # CLASSICS entries (curated in the research wire pipeline). IOP's
-        # bot shield blocks datacenter fetches; the reader still works
-        # because the curated PDF is seeded into research_cache, which
-        # _research_pdf_bytes checks before any network call.
-        "iopscience.iop.org",
-    }
-    _RESEARCH_UA = f"lse-terminal/{__version__} (paper reader)"
-    _RESEARCH_MAX_PDF = 40 * 1024 * 1024  # a working paper, not a dataset
-
-    def _research_host_ok(url: str) -> bool:
-        from urllib.parse import urlsplit
-        parts = urlsplit(url)
-        return parts.scheme == "https" and parts.hostname in _RESEARCH_HOSTS
-
-    def _research_get(url: str, cap: int):
-        """GET with UA/timeout/size cap; returns (bytes, final_url)."""
-        import urllib.request
-        req = urllib.request.Request(url, headers={"User-Agent": _RESEARCH_UA})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = r.read(cap + 1)
-            if len(data) > cap:
-                raise HTTPException(413, "document too large")
-            return data, r.geturl()
-
-    def _research_pdf_url(link: str) -> str | None:
-        """Resolve a wire item's landing link to its PDF URL. arXiv is
-        deterministic (/abs/ -> /pdf/); the central banks and NBER publish a
-        citation_pdf_url meta tag on the landing page (the Google Scholar
-        convention), which is scraped rather than guessed."""
-        import re as _re
-        from urllib.parse import urljoin, urlsplit
-        parts = urlsplit(link)
-        if parts.hostname and parts.hostname.endswith("arxiv.org") and "/abs/" in parts.path:
-            return link.replace("/abs/", "/pdf/", 1)
-        if parts.path.lower().endswith(".pdf"):
-            return link
-        # IOP article pages publish the PDF at <article-url>/pdf.
-        if parts.hostname == "iopscience.iop.org" and "/article/" in parts.path:
-            return link.rstrip("/") + "/pdf"
-        # BIS publishes no citation_pdf_url meta; its working-paper URLs are
-        # a deterministic pair (spot-checked: /publ/work1371.htm ->
-        # /publ/work1371.pdf, real %PDF bytes).
-        if parts.hostname and parts.hostname.endswith("bis.org") \
-                and parts.path.startswith("/publ/") and parts.path.endswith(".htm"):
-            return link[:-4] + ".pdf"
-        html_bytes, final = _research_get(link, 2 * 1024 * 1024)
-        if not _research_host_ok(final):
-            return None
-        text = html_bytes.decode("utf-8", "replace")
-        m = _re.search(
-            r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)',
-            text, _re.I)
-        if not m:
-            m = _re.search(
-                r'<meta[^>]+content=["\']([^"\']+\.pdf)["\'][^>]+name=["\']citation_pdf_url["\']',
-                text, _re.I)
-        if m:
-            return urljoin(final, m.group(1))
-        # Last resort: the first same-publisher .pdf link on the page.
-        # The allowlist check downstream keeps this from ever leaving the
-        # five publishers.
-        m = _re.search(r'href=["\']([^"\']+\.pdf)["\']', text, _re.I)
-        return urljoin(final, m.group(1)) if m else None
-
-    # Some publishers meter their own PDF. NBER allows 3 anonymous downloads
-    # per IP per year (the meter is server side and per IP, so cookies, the
-    # /api/v1/auth handshake and the user agent make no difference;
-    # institutional subscriber IPs are unlimited). When the publisher
-    # refuses, the SAME paper is often still
-    # legitimately free somewhere else, because working papers get cross
-    # posted: "A Currency Premium Puzzle" is NBER w35572 and also a San
-    # Francisco Fed working paper, free at frbsf.org. This resolves that open
-    # copy through OpenAlex and reads it instead, which is an ordinary fetch
-    # of a freely published document. It never attempts to defeat the meter.
-    _RESEARCH_OA_API = "https://api.openalex.org/works"
-    _RESEARCH_OA_MAIL = "support@londonstrategicedge.com"
-
-    def _research_safe_remote(url: str) -> bool:
-        """https to a public address. An open-access URL comes from OpenAlex
-        rather than the publisher allowlist, so it needs its own SSRF guard:
-        a repository host that resolves to a private or loopback address must
-        never be fetched by the machine running the terminal."""
-        import ipaddress
-        import socket
-        from urllib.parse import urlsplit
-        parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname:
-            return False
-        try:
-            infos = socket.getaddrinfo(parts.hostname, 443,
-                                       proto=socket.IPPROTO_TCP)
-        except OSError:
-            return False
-        if not infos:
-            return False
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if (ip.is_private or ip.is_loopback or ip.is_link_local
-                    or ip.is_reserved or ip.is_multicast):
-                return False
-        return True
-
-    def _research_oa_pdf_url(link: str) -> str | None:
-        """An independently hosted free copy of the paper at `link`, or None.
-        The landing page stays readable even when the PDF is metered, so the
-        title is taken from its citation_title meta and matched against
-        OpenAlex on the exact normalised title. Matching is deliberately not
-        by DOI: OpenAlex and Unpaywall both 404 on NBER's own 10.3386 DOIs,
-        because the work is indexed under the
-        co-publisher's DOI, which is precisely the copy worth finding."""
-        import json
-        import re as _re
-        import urllib.parse
-        import urllib.request
-        from urllib.parse import urlsplit
-        try:
-            html_bytes, final = _research_get(link, 2 * 1024 * 1024)
-        except Exception:
-            return None
-        text = html_bytes.decode("utf-8", "replace")
-        m = _re.search(
-            r'<meta[^>]+name=["\']citation_title["\'][^>]+content=["\']([^"\']+)',
-            text, _re.I)
-        if not m:
-            return None
-        title = m.group(1).strip()
-        gated = (urlsplit(final).hostname or "").removeprefix("www.")
-        query = urllib.parse.quote(_re.sub(r"[^A-Za-z0-9 ]", " ", title))
-        api = (f"{_RESEARCH_OA_API}?search={query}&per-page=5"
-               f"&mailto={_RESEARCH_OA_MAIL}")
-        try:
-            req = urllib.request.Request(
-                api, headers={"User-Agent": _RESEARCH_UA})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                works = json.loads(
-                    r.read().decode("utf-8", "replace")).get("results", [])
-        except Exception:
-            return None
-
-        def _norm(s: str) -> list:
-            return _re.sub(r"[^a-z0-9 ]", " ", (s or "").lower()).split()
-
-        want = _norm(title)
-        for work in works:
-            # OpenAlex search is fuzzy and will happily return a different
-            # paper on the same subject, so only an exact title is accepted.
-            if _norm(work.get("title")) != want:
-                continue
-            for loc in (work.get("locations") or []):
-                url = loc.get("pdf_url") or ""
-                if not url or not loc.get("is_oa"):
-                    continue
-                host = (urlsplit(url).hostname or "").removeprefix("www.")
-                # doi.org redirects straight back to the metering publisher,
-                # so it is not an independent copy however OpenAlex flags it.
-                if host in ("doi.org", "dx.doi.org"):
-                    continue
-                if host == gated or host.endswith("." + gated):
-                    continue
-                if _research_safe_remote(url):
-                    return url
-        return None
-
     def _research_pdf_bytes(link: str) -> bytes:
-        """The paper's PDF bytes: local cache first, then the publisher's own
-        copy, then a free copy in an open repository. Shared by the reader
-        endpoint and the assistant's read_research_paper tool."""
-        if not _research_host_ok(link):
-            raise HTTPException(400, "link is not one of the research wire publishers")
-        import hashlib
-        cache_dir = cfg.config_dir() / "research_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cached = cache_dir / (hashlib.sha1(link.encode()).hexdigest() + ".pdf")
-        if cached.exists():
-            return cached.read_bytes()
-        data = None
-        try:
-            pdf_url = _research_pdf_url(link)
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(502, f"could not reach the publisher: {e}")
-        if pdf_url and _research_host_ok(pdf_url):
-            try:
-                got, final = _research_get(pdf_url, _RESEARCH_MAX_PDF)
-                if _research_host_ok(final) and got.startswith(b"%PDF"):
-                    data = got
-            except HTTPException:
-                raise
-            except Exception:
-                # A metered or withdrawn paper lands here (NBER answers 403
-                # with an HTML gate page). Not fatal: the open-access lookup
-                # below is the second door, and only if it also comes up
-                # empty does the reader report a failure.
-                data = None
-        if data is None:
-            oa_url = _research_oa_pdf_url(link)
-            if oa_url:
-                try:
-                    got, final = _research_get(oa_url, _RESEARCH_MAX_PDF)
-                    if got.startswith(b"%PDF") and _research_safe_remote(final):
-                        data = got
-                except HTTPException:
-                    raise
-                except Exception:
-                    data = None
-        if data is None:
-            from urllib.parse import urlsplit
-            host = (urlsplit(link).hostname or "").removeprefix("www.")
-            why = ("NBER meters anonymous downloads to 3 per year per IP "
-                   "address, and this address has used its three"
-                   if host.endswith("nber.org") else
-                   "the publisher did not return a PDF")
-            raise HTTPException(
-                404, f"no in-app copy: {why}, and no free copy of this paper "
-                     "exists in an open repository. Use Open in browser.")
-        # Cache-by-link: reopening a paper is instant and offline-safe, and
-        # this directory doubles as the reader's local library store.
-        try:
-            cached.write_bytes(data)
-        except OSError:
-            pass  # cache is best-effort; serving the bytes still works
-        return data
+        from .research_pdfs import read_paper
+
+        return read_paper(link, cfg.config_dir() / "research_cache")
 
     @app.get("/api/research/pdf")
     def research_pdf(link: str):
         deny_hosted()
         from fastapi.responses import Response
-        return Response(_research_pdf_bytes(link), media_type="application/pdf")
+
+        return Response(_research_pdf_bytes(link), media_type="application/pdf",
+                        headers={"X-Content-Type-Options": "nosniff"})
 
     # ── Tested-run registry ──────────────────────────────────────────────
     # Every successful assistant run_backtest is recorded here keyed by the
@@ -6837,21 +7594,6 @@ def create_app() -> FastAPI:
             return recs if isinstance(recs, list) else []
         except (OSError, ValueError):
             return []
-
-    def _tested_runs_record(script: str, symbol: str, timeframe: str,
-                            trades, net_profit) -> None:
-        from lse_terminal.backtest.contract import run_pin_hash
-        try:
-            recs = [{"hash": run_pin_hash(script), "symbol": symbol,
-                     "timeframe": timeframe, "trades": trades,
-                     "net_profit": net_profit, "ts": int(time.time())}]
-            recs += [r for r in _tested_runs_load()
-                     if r.get("hash") != recs[0]["hash"]][:49]
-            path = _tested_runs_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(recs))
-        except OSError:
-            pass  # the registry is a safety net; the run itself succeeded
 
     @app.post("/api/assistant/stamp")
     def assistant_stamp(body: dict):
@@ -6880,865 +7622,55 @@ def create_app() -> FastAPI:
         return {"script": script, "symbol": None, "timeframe": None,
                 "source": None}
 
-    # Tools from the agents' menu (CAPABILITY_TOOLS) the hosted LSE Assistant
-    # may also call, executed by this engine through the SAME dispatcher the
-    # local agents and /mcp use: give it what the agents can do.
-    # READ and COMPUTE only, plus screen navigation and its own
-    # notes: nothing here writes the user's files, runs arbitrary code,
-    # spends the data plan on imports or launches GPU jobs, because this
-    # path has no Allow/Deny card in front of it the way the local agents
-    # do. run_backtest / list_datasets / preview_dataset / read_guide keep
-    # their assistant-specific implementations below (ok_runs bookkeeping).
-    LSE_SHARED_TOOLS = (
-        "get_positions", "get_fills", "get_candles", "get_economics",
-        "run_montecarlo", "run_walkforward", "list_research",
-        "read_research_paper", "list_workspace", "read_workspace_file",
-        "open_in_app", "remember", "recall", "list_ml_models", "get_ml_job")
-
-    def lse_local_specs():
-        """OpenAI-shaped function specs for the assistant: the four
-        assistant-native tools plus the shared allowlist, converted from
-        the MCP schema the agents see (same descriptions, same params)."""
-        from lse_terminal.engine.approve_bridge import CAPABILITY_TOOLS
-        out = []
-        for t in CAPABILITY_TOOLS:
-            if t["name"] not in LSE_SHARED_TOOLS:
-                continue
-            out.append({"type": "function", "function": {
-                "name": t["name"],
-                "description": t.get("description") or "",
-                "parameters": t.get("inputSchema") or {"type": "object",
-                                                       "properties": {}}}})
-        return out
-
-    @app.get("/api/assistant/usage")
-    def assistant_usage():
-        """The user's assistant allowance today (used / cap / reset), from
-        the LSE assistant endpoint with the local key. Powers the panel's
-        /usage; never counts as a message."""
-        deny_hosted()
-        key = cfg.get_lse_api_key()
-        if not key:
-            raise HTTPException(401, "The assistant needs your LSE API key.")
-        import json as _json
-        import urllib.error
-        import urllib.request
-        req = urllib.request.Request(
-            ASSISTANT_URL, method="GET",
-            headers={"x-api-key": key,
-                     "User-Agent": f"lse-terminal/{__version__}"})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return _json.loads(resp.read().decode() or "{}")
-        except urllib.error.HTTPError as e:
-            raise HTTPException(e.code, f"assistant usage HTTP {e.code}")
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(502, f"assistant unreachable: {type(e).__name__}")
-
-    @app.get("/api/assistant/tools")
-    def assistant_tools():
-        """What the hosted LSE Assistant can call: its local tools (this
-        engine executes them) plus the cloud's web tools. Same shape as
-        /api/ai/tools so the panel's tool strip renders either list."""
-        cloud = [
-            {"name": "web_search", "description": "Search the web (runs on the LSE side, in a sandbox).", "params": ["query"]},
-            {"name": "fetch_url", "description": "Read a web page, PDF or text/data file (LSE-side sandbox).", "params": ["url"]},
-            {"name": "browse", "description": "Open a page and follow links (LSE-side sandbox).", "params": ["url"]},
-        ]
-        native = [
-            {"name": "list_datasets", "description": "The user's MY DATA library: every dataset's symbol, kind, timeframe, rows, columns and time range.", "params": []},
-            {"name": "preview_dataset", "description": "First rows of one dataset with its column names.", "params": ["symbol", "rows", "part"]},
-            {"name": "run_backtest", "description": "Run a strategy script on the local backtest engine; returns the real stats or the exact error.", "params": ["script", "symbol", "timeframe"]},
-            {"name": "show_backtest", "description": "Put a tested strategy's run on screen: files it, pins its dataset and runs it in BACKTEST > ALGO DEVELOPMENT (equity curve, trades, plot panes, stats).", "params": ["script", "symbol"]},
-            {"name": "read_guide", "description": "A section of the terminal's built-in guide.", "params": ["section"]},
-        ]
-        shared = [{"name": t["function"]["name"],
-                   "description": t["function"]["description"],
-                   "params": list((t["function"]["parameters"].get("properties") or {}).keys())}
-                  for t in lse_local_specs()]
-        return {"tools": native + shared + cloud}
-
-    @app.post("/api/assistant")
-    def assistant(body: AssistantIn, request: Request):
-        # The AI chat. The terminal itself runs no model; this proxies to the
-        # LSE assistant endpoint with the user's own API key (the same free
-        # key the LSE data provider uses) so the key never has to live in the
-        # browser page, and streams the SSE reply through unchanged. stdlib
-        # urllib keeps the app free of an extra HTTP dependency; FastAPI runs
-        # this sync generator in its threadpool, which is fine for a
-        # single-user local app. Hosted mode is denied: on the shared site
-        # server there is no per-user key to send.
-        deny_hosted()
-        key = cfg.get_lse_api_key()
-        if not key:
-            raise HTTPException(
-                401, "The assistant needs your LSE API key. Get a free one at "
-                     "https://londonstrategicedge.com/data and paste it in "
-                     "the Assistant panel.")
-        import json as _json
-        import urllib.error
-        import urllib.request
-
-        # Paper grounding (local app only; this code path is already denied
-        # hosted). The hosted LSE Assistant has NO tools, so when the chat
-        # names a research-feed paper (the reader's Ask AI prefill carries a
-        # "Link: <url>" line), THIS machine extracts the paper's text and
-        # attaches it to that message before proxying. Without this the
-        # cloud model answers a paper question from conversation vibes; it
-        # once confidently produced a Eurobond strategy for a
-        # pension-allocations paper. Re-applied on the newest linked message
-        # each turn (the UI resends plain history), so the paper stays in
-        # context for follow-ups. Any failure falls back to the unenriched
-        # messages: the chat must never break because a publisher was slow.
-        messages = body.messages
-        try:
-            import re as _re2
-            msgs = [dict(m) for m in body.messages]
-            for m in reversed(msgs):
-                if m.get("role") != "user":
-                    continue
-                c = str(m.get("content") or "")
-                mt = _re2.search(r"^Link: (https://\S+)$", c, _re2.M)
-                if not mt:
-                    continue
-                if _research_host_ok(mt.group(1)):
-                    text = _pdf_text(_research_pdf_bytes(mt.group(1)))[:20000]
-                    m["content"] = (c + "\n\n[paper text, extracted from "
-                                    "the PDF by the terminal]\n" + text)
-                    messages = msgs
-                break
-        except Exception as e:
-            sys.stderr.write(f"assistant paper grounding skipped: {e}\n")
-
-        # ── Local tools: the hosted model may ask THIS terminal to act on
-        # the user's machine (list/preview the library, run a backtest on a
-        # strategy it just wrote) so it can test its own code before the
-        # user ever sees it. The engine advertises the specs, executes the
-        # calls, and drives the round loop; the server only relays model
-        # rounds via `lse_round` frames.
-        local_specs = [
-            {"type": "function", "function": {
-                "name": "list_datasets",
-                "description": "The user's MY DATA library: every dataset's "
-                               "symbol, kind, timeframe, rows, columns and "
-                               "time range.",
-                "parameters": {"type": "object", "properties": {}}}},
-            {"type": "function", "function": {
-                "name": "preview_dataset",
-                "description": "First rows of one dataset with its column "
-                               "names, so code is written against the real "
-                               "shape, never a guessed one.",
-                "parameters": {"type": "object", "properties": {
-                    "symbol": {"type": "string"},
-                    "rows": {"type": "integer",
-                             "description": "default 8, max 30"},
-                    "part": {"type": "string", "enum": ["head", "tail"],
-                             "description": "head (default) or tail"}},
-                    "required": ["symbol"]}}},
-            {"type": "function", "function": {
-                "name": "run_backtest",
-                "description": "Run a strategy script on the user's local "
-                               "backtest engine; returns the real stats or "
-                               "the exact error. Test every strategy you "
-                               "write BEFORE delivering it.",
-                "parameters": {"type": "object", "properties": {
-                    "script": {"type": "string",
-                               "description": "the full strategy python"},
-                    "symbol": {"type": "string",
-                               "description": "dataset to trade (its df)"},
-                    "timeframe": {"type": "string",
-                                  "description": "optional; defaults to the "
-                                                 "dataset's own"},
-                    "cost_pct": {"type": "number",
-                                 "description": "optional cost per side in "
-                                                "percent of notional (0.01 = "
-                                                "a basis point per side, a "
-                                                "liquid-market spread proxy); "
-                                                "default 0"}},
-                    "required": ["script", "symbol"]}}},
-            # Results on screen: the results window the
-            # IDE already draws (trade list, equity curve, plot panes, full
-            # stats) is where "show me / plot it / let me see the curve"
-            # lands. Defaults to the last run_backtest of this turn.
-            {"type": "function", "function": {
-                "name": "show_backtest",
-                "description": "Show a tested strategy's backtest ON THE "
-                               "USER'S SCREEN: files it in their workspace, "
-                               "pins its dataset and runs it in BACKTEST > "
-                               "ALGO DEVELOPMENT, whose results window "
-                               "draws the equity curve, the trade list, "
-                               "every `plots` pane the script left, and "
-                               "the full stats. Call it after a successful "
-                               "run_backtest whenever the user asks to see, "
-                               "show, open, plot or chart the results, or "
-                               "when a picture would help. With no script it "
-                               "shows the last strategy you ran this turn.",
-                "parameters": {"type": "object", "properties": {
-                    "script": {"type": "string",
-                               "description": "optional; defaults to the "
-                                              "last run_backtest script"},
-                    "symbol": {"type": "string",
-                               "description": "optional; defaults to the "
-                                              "script's # run: pin"}}}}},
-            # The user guide. Its section summaries ride in
-            # the system message every turn; this returns the full text so
-            # "how does the terminal work / what can it do / how do I ..."
-            # is answered from the authors' own document, not from the
-            # model's memory of an older build.
-            {"type": "function", "function": {
-                "name": "read_guide",
-                "description": "The terminal's built-in user guide (the "
-                               "TERMINAL WALKTHROUGH tab): every tab, feature "
-                               "and workflow, "
-                               "written by the terminal's authors. Call it "
-                               "before answering how the app works, what it "
-                               "can do, or how to do something in it. "
-                               "Returns one section by number or title, or "
-                               "the whole guide when section is empty.",
-                "parameters": {"type": "object", "properties": {
-                    "section": {"type": "string",
-                                "description": "section number or title "
-                                               "from the TERMINAL GUIDE "
-                                               "summary; empty for all"}}}}},
-        ]
-
-        # The shared allowlist rides along with the four assistant-native
-        # specs above (see LSE_SHARED_TOOLS).
-        local_specs = local_specs + lse_local_specs()
-        engine_url = _self_url(request)
-
-        # Per-request memory shared between the tools of ONE chat turn:
-        # the last successful run_backtest, so show_backtest can reopen it
-        # without the model re-sending the script.
-        turn_state: dict = {"last_ok": None}
-
-        def _local_tool(name: str, args: dict) -> str:
-            from lse_terminal.providers import userdata
-            if name in LSE_SHARED_TOOLS:
-                # Same door as the agents and /mcp; token None = no per-chat
-                # approval channel (these tools need none).
-                try:
-                    return _tool_dispatch(name, args, engine_url, None)
-                except HTTPException as e:
-                    return _json.dumps({"error": str(e.detail)[:400]})
-                except Exception as e:  # noqa: BLE001
-                    return _json.dumps({"error": f"{type(e).__name__}: "
-                                                 f"{e}"[:400]})
-            try:
-                if name == "read_guide":
-                    return guide_section(str(args.get("section") or ""))
-                if name == "list_datasets":
-                    out = [{"symbol": sym, "kind": e.get("kind", "ohlcv"),
-                            "timeframe": e.get("timeframe"),
-                            "rows": e.get("rows"),
-                            "columns": e.get("columns") or
-                                ["ts", "open", "high", "low", "close",
-                                 "volume"],
-                            "first_ts": e.get("first_ts"),
-                            "last_ts": e.get("last_ts")}
-                           for sym, e in userdata.load_manifest().items()]
-                    return _json.dumps({"datasets": out})
-                if name == "preview_dataset":
-                    import pandas as _pd
-                    sym = str(args.get("symbol") or "")
-                    path = userdata.dataset_path(sym)
-                    if path is None or not path.exists():
-                        return _json.dumps({"error": f"no dataset named "
-                                                     f"{sym}; call "
-                                                     "list_datasets"})
-                    n = max(1, min(int(args.get("rows") or 8), 30))
-                    if str(args.get("part") or "head") == "tail":
-                        frame = _pd.read_csv(path).tail(n)
-                    else:
-                        frame = _pd.read_csv(path, nrows=n)
-                    # Present the frame EXACTLY as a strategy receives it:
-                    # series files store time in ms, but the engine's loader
-                    # adds epoch-second ts on load. Showing the raw file made
-                    # the model write ms-based code that then crashed against
-                    # the injected seconds.
-                    if "time" in frame.columns and "ts" not in frame.columns:
-                        frame["ts"] = (_pd.to_numeric(frame["time"],
-                                                      errors="coerce")
-                                       // 1000).astype("int64")
-                    cols = (["ts"] + [c for c in frame.columns if c != "ts"]
-                            if "ts" in frame.columns else list(frame.columns))
-                    return _json.dumps({
-                        "symbol": sym, "columns": cols,
-                        "note": "shown exactly as a strategy receives it "
-                                "via data[symbol]; ts is epoch seconds",
-                        "head": frame[cols].to_dict("records")})[:6000]
-                if name == "run_backtest":
-                    from lse_terminal.backtest.contract import BacktestError
-                    script = str(args.get("script") or "")
-                    sym = str(args.get("symbol") or "")
-                    entry = userdata.load_manifest().get(sym)
-                    if not script or entry is None:
-                        return _json.dumps({"error": "script and a real "
-                                            "dataset symbol are required; "
-                                            "list_datasets shows what "
-                                            "exists"})
-                    tf = str(args.get("timeframe") or
-                             entry.get("timeframe") or "1d")
-                    # Optional cost per side, in percent of notional (the
-                    # runner's commission_pct): 0.01 is a basis point per
-                    # side, a fair spread proxy for liquid FX / gold /
-                    # index CFDs. Default 0 = the engine's own default.
-                    try:
-                        cost_pct = float(args.get("cost_pct") or 0.0)
-                    except (TypeError, ValueError):
-                        cost_pct = 0.0
-                    cost_pct = min(max(cost_pct, 0.0), 5.0)
-                    run_opts = {"extended_stats": True}
-                    if cost_pct:
-                        run_opts["commission_pct"] = cost_pct
-                    try:
-                        candles = reg.get("userdata").candles(sym, tf,
-                                                              limit=100_000)
-                        res = reg.engine("python").run(
-                            script, candles, sym, tf, options=run_opts,
-                            data_files=_resolve_datasets([]))
-                    except BacktestError as e:
-                        return _json.dumps({"ok": False,
-                                            "error": str(e)[:800]})
-                    st = res.stats
-                    # ── Hygiene checks the model is not trained to run on
-                    # itself (the generic craft, not specific models).
-                    # Mechanical where possible, so a rule does not
-                    # depend on the prompt being obeyed.
-                    # (1) Causality: re-run on the history minus its last
-                    # tenth; every trade closed before the cut must be
-                    # identical. A full-sample fit, a two-sided window, a
-                    # bfill or a shift(-1) changes earlier trades when the
-                    # future changes; a causal strategy does not.
-                    causality = "unavailable"
-                    try:
-                        n_all = len(candles)
-                        cut = max(50, n_all // 10)
-                        if n_all - cut > 200:
-                            trunc = candles.iloc[:n_all - cut].reset_index(
-                                drop=True)
-                            res2 = reg.engine("python").run(
-                                script, trunc, sym, tf,
-                                options=dict(run_opts, extended_stats=False),
-                                data_files=_resolve_datasets([]))
-                            cut_ts = int(trunc["ts"].iloc[-1])
-
-                            def _key(t):
-                                return (int(t.entry_ts), int(t.exit_ts),
-                                        t.direction,
-                                        round(float(t.entry_price), 6),
-                                        round(float(t.exit_price), 6))
-                            before_full = sorted(_key(t) for t in res.trades
-                                                 if int(t.exit_ts) < cut_ts)
-                            before_cut = sorted(_key(t) for t in res2.trades
-                                                if int(t.exit_ts) < cut_ts)
-                            if before_full == before_cut:
-                                causality = (f"pass: the {len(before_full)} "
-                                             "trades closed before the cut "
-                                             "are identical with the last "
-                                             f"{cut} bars removed")
-                            else:
-                                sf, sc = set(before_full), set(before_cut)
-                                causality = (
-                                    f"FAIL: {len(sf ^ sc)} trades before the "
-                                    f"cut changed when the last {cut} bars "
-                                    "were removed, so the strategy reads "
-                                    "the future (a statistic fitted over "
-                                    "the whole sample, a two-sided window, "
-                                    "bfill, shift(-n), or a lookback tied to "
-                                    "len(df)). Fix it and run again; never "
-                                    "deliver this version.")
-                        else:
-                            causality = "skipped: too few bars"
-                    except BacktestError as e:
-                        causality = f"unavailable: {str(e)[:200]}"
-                    except Exception as e:  # noqa: BLE001
-                        causality = f"unavailable: {type(e).__name__}"
-                    # (2) Static future reads the causality test can miss at
-                    # the boundary.
-                    import re as _re_h
-                    warns = []
-                    if _re_h.search(r"\.shift\(\s*-\s*\d", script):
-                        warns.append("shift(-n) reads future bars")
-                    if _re_h.search(r"cent(?:er|re)\s*=\s*True", script):
-                        warns.append("center=True is a two-sided window "
-                                     "(uses future bars)")
-                    if _re_h.search(r"\.bfill\(|method\s*=\s*['\"]bfill",
-                                    script):
-                        warns.append("bfill fills from the future")
-                    # (3) Buy-and-hold over the same bars: the honest
-                    # yardstick for a long-only rule on a rising market.
-                    try:
-                        cap0 = float(res.initial_capital)
-                        bh = cap0 * (float(candles["close"].iloc[-1])
-                                     / float(candles["open"].iloc[0]) - 1.0)
-                        bh_net = round(bh, 2)
-                    except Exception:  # noqa: BLE001
-                        bh_net = None
-                    # The run vouches for this exact code: remember it so the
-                    # To-strategy-IDE handoff can pin the delivered block to
-                    # the dataset it was actually tested on.
-                    _tested_runs_record(script, sym, tf,
-                                        st.get("totalTrades"),
-                                        round(res.net_profit, 2))
-                    # show_backtest with no script argument reopens THIS
-                    # run, so the model never has to re-type 2k chars of
-                    # code (at ~90 tok/s that is ten silent seconds).
-                    turn_state["last_ok"] = {"script": script, "symbol": sym,
-                                             "timeframe": tf}
-                    # Specifics matter: the six headline numbers alone let a
-                    # single lucky year pass as an edge. Per-year P&L off
-                    # the equity curve (UTC calendar years), the period
-                    # covered, exposure and holding time give the model
-                    # something to be honest WITH, and are what an
-                    # overfitting conversation actually needs.
-                    import datetime as _dt
-                    ext = st.get("extended") or {}
-                    eqc = res.equity_curve or []
-                    per_year = {}
-                    if len(eqc) > 1:
-                        last_year = None
-                        year_start = eqc[0][1]
-                        for t_, e_ in eqc:
-                            y_ = _dt.datetime.fromtimestamp(
-                                float(t_), _dt.timezone.utc).year
-                            if last_year is None:
-                                last_year = y_
-                            elif y_ != last_year:
-                                per_year[str(last_year)] = round(
-                                    prev_e - year_start, 2)
-                                year_start = prev_e
-                                last_year = y_
-                            prev_e = e_
-                        per_year[str(last_year)] = round(prev_e - year_start, 2)
-                    prof_years = sum(1 for v in per_year.values() if v > 0)
-                    d0 = (_dt.datetime.fromtimestamp(float(eqc[0][0]),
-                                                     _dt.timezone.utc)
-                          .strftime("%Y-%m-%d") if eqc else None)
-                    d1 = (_dt.datetime.fromtimestamp(float(eqc[-1][0]),
-                                                     _dt.timezone.utc)
-                          .strftime("%Y-%m-%d") if eqc else None)
-                    return _json.dumps({
-                        "ok": True, "symbol": sym, "timeframe": tf,
-                        "trades": st.get("totalTrades"),
-                        "net_profit": round(res.net_profit, 2),
-                        "win_rate": round(st.get("winRate", 0), 1),
-                        "profit_factor": st.get("profitFactor"),
-                        "max_drawdown_pct": round(st.get("maxDrawdownPct", 0),
-                                                  1),
-                        "sharpe": round(st.get("sharpeRatio", 0), 2),
-                        "period": f"{d0} to {d1}",
-                        "years_covered": len(per_year),
-                        "annualised_return_pct": round(
-                            ext.get("annualizedReturn", 0) or 0, 1),
-                        "annualised_vol_pct": round(
-                            ext.get("annualizedVol", 0) or 0, 1),
-                        "sortino": round(ext.get("sortino", 0) or 0, 2),
-                        "calmar": round(ext.get("calmar", 0) or 0, 2),
-                        "exposure_pct": ext.get("exposurePct"),
-                        "avg_bars_held": round(ext.get("avgBarsHeld", 0) or 0,
-                                               1),
-                        "avg_trade": round(st.get("avgTrade", 0) or 0, 2),
-                        "largest_loss": round(st.get("largestLoss", 0) or 0,
-                                              2),
-                        "max_consec_losses": st.get("maxConsecLosses"),
-                        "profitable_years": f"{prof_years}/{len(per_year)}",
-                        "net_by_year": per_year,
-                        "best_year_share_pct": (
-                            round(max(per_year.values()) / res.net_profit
-                                  * 100)
-                            if per_year and res.net_profit > 0 else None),
-                        "buy_and_hold_net": bh_net,
-                        "cost_pct_per_side": cost_pct,
-                        "causality_check": causality,
-                        "warnings": warns + (
-                            ["fewer than 30 trades: no statistical "
-                             "conclusion is possible"]
-                            if (st.get("totalTrades") or 0) < 30 else []),
-                        "plots": sorted((res.plots or {}).keys()),
-                        "note": "in-sample: the whole history, one pass, "
-                                "capital 100000 compounding"
-                                + (", no costs" if not cost_pct else
-                                   f", {cost_pct}% per side charged")
-                                + "; the equity curve, trade list and "
-                                "plots are on screen after show_backtest"})
-                if name == "show_backtest":
-                    # Put a tested run on the user's screen: the panel files
-                    # the script under its # name, pins its dataset, opens
-                    # BACKTEST > ALGO DEVELOPMENT and presses RUN, so the
-                    # results window (trade list, equity curve, plot panes,
-                    # full stats) shows the SAME run the model just reported.
-                    # The write happens client-side exactly as the user's
-                    # own "To strategy IDE" click does (a NEW file, never an
-                    # overwrite), which is why this stays inside the
-                    # read/compute/navigate policy of this tool path.
-                    script = str(args.get("script") or "")
-                    last = turn_state.get("last_ok") or {}
-                    if not script:
-                        script = str(last.get("script") or "")
-                    if not script:
-                        return _json.dumps({"ok": False, "error":
-                                            "nothing to show: run_backtest "
-                                            "a strategy first (or pass its "
-                                            "script)"})
-                    from lse_terminal.backtest.contract import parse_run_pin
-                    pin = parse_run_pin(script) or {}
-                    sym = (str(args.get("symbol") or "") or pin.get("symbol")
-                           or (last.get("symbol") if script == last.get("script")
-                               else None) or "")
-                    if not sym or sym not in userdata.load_manifest():
-                        return _json.dumps({"ok": False, "error":
-                                            "the script has no # run: pin "
-                                            "naming a dataset in the "
-                                            "library; add it or pass symbol"})
-                    n_ = ui_event_push({"type": "open_backtest_run",
-                                        "script": script, "symbol": sym})
-                    if n_ == 0:
-                        return _json.dumps({"ok": False, "error":
-                                            "the terminal window is not "
-                                            "open, nothing to show it in"})
-                    return _json.dumps({
-                        "ok": True, "symbol": sym,
-                        "note": "the terminal is filing the strategy in the "
-                                "workspace, pinning it to " + sym + " and "
-                                "running it in BACKTEST > ALGO DEVELOPMENT; "
-                                "the results window shows the trade list, "
-                                "equity curve, plot panes and full stats. "
-                                "Tell the user it is on screen; on an older "
-                                "terminal that ignores this, the To strategy "
-                                "IDE button under the code then RUN does the "
-                                "same."})
-                return _json.dumps({"error": f"unknown tool {name}"})
-            except Exception as e:  # noqa: BLE001
-                return _json.dumps({"error": f"{type(e).__name__}: "
-                                             f"{e}"[:400]})
-
-        def _tool_note(name: str, args: dict) -> str:
-            if name == "run_backtest":
-                return f"Backtesting on {args.get('symbol', '?')}..."
-            if name == "show_backtest":
-                return "Opening the results on screen..."
-            if name == "preview_dataset":
-                return f"Reading {args.get('symbol', '?')}..."
-            if name == "read_guide":
-                return "Reading the terminal guide..."
-            if name == "list_datasets":
-                return "Reading the data library..."
-            notes = {"get_positions": "Reading your positions...",
-                     "get_fills": "Reading your trade history...",
-                     "get_candles": f"Loading {args.get('symbol', '?')} candles...",
-                     "get_economics": "Reading the economic data...",
-                     "run_montecarlo": "Running the Monte Carlo...",
-                     "run_walkforward": "Running the walk-forward...",
-                     "list_research": "Reading the research feed...",
-                     "read_research_paper": "Reading the paper...",
-                     "list_workspace": "Listing your workspace...",
-                     "read_workspace_file": f"Reading {args.get('path', args.get('name', '?'))}...",
-                     "open_in_app": "Opening it in the app...",
-                     "remember": "Saving a note...",
-                     "recall": "Reading its notes...",
-                     "list_ml_models": "Reading the ML catalog...",
-                     "get_ml_job": "Checking the ML job..."}
-            return notes.get(name, f"{name}...")
-
-        def stream():
-            msgs = [dict(m) for m in messages]
-            # The guide summary rides as its own system message, placed
-            # right after the app's live-context system message (the cloud
-            # side merges every system message, in order, into the one
-            # leading system turn its template allows). A separate message
-            # rather than a paragraph inside aiContext: that message is
-            # already near the cloud's 8000-char per-message cap, so an
-            # appended summary would be the part that gets cut off.
-            gb = guide_brief()
-            if gb:
-                at = 0
-                while at < len(msgs) and msgs[at].get("role") == "system":
-                    at += 1
-                msgs.insert(at, {"role": "system", "content": gb})
-            # The workflow says test before delivering, but model compliance
-            # is stochastic: an untested strategy can be delivered without
-            # comment and lose the whole account. The loop enforces it: a
-            # final answer containing code with no successful run_backtest
-            # this turn is sent back ONCE. ok_runs remembers every successful
-            # test (script + target + numbers) so delivery can be verified
-            # MECHANICALLY below: the model rewrites code between its last
-            # test and the delivery, and sometimes describes a tested
-            # strategy without any code at all.
-            from lse_terminal.backtest.contract import (parse_run_pin,
-                                                        run_pin_hash)
-            ran_ok = False
-            nudged = False
-            ok_runs = []
-            try:
-                # 10 rounds bounds a stuck model, while a strategy that needs
-                # list -> preview -> write -> test -> fix -> test fits easily.
-                for _round in range(10):
-                    req = urllib.request.Request(
-                        ASSISTANT_URL,
-                        data=_json.dumps({"messages": msgs,
-                                          "max_tokens": body.max_tokens,
-                                          "local_tools": local_specs}
-                                         ).encode(),
-                        # A real product UA: the API edge rejects the default
-                        # Python-urllib agent (bot filtering) with a 403.
-                        headers={"Content-Type": "application/json",
-                                 "x-api-key": key,
-                                 "User-Agent": f"lse-terminal/{__version__}"},
-                        method="POST")
-                    round_frame = None
-                    text_parts = []
-                    with urllib.request.urlopen(req, timeout=300) as resp:
-                        buf = b""
-                        while True:
-                            chunk = resp.read(1024)
-                            if not chunk:
-                                break
-                            buf += chunk
-                            while b"\n" in buf:
-                                line, buf = buf.split(b"\n", 1)
-                                line = line.strip()
-                                if not line.startswith(b"data:"):
-                                    continue
-                                raw = line[5:].strip()
-                                if not raw or raw == b"[DONE]":
-                                    continue
-                                try:
-                                    fr = _json.loads(raw)
-                                except ValueError:
-                                    continue
-                                if isinstance(fr, dict) and fr.get("lse_round"):
-                                    round_frame = fr["lse_round"]
-                                    continue
-                                if isinstance(fr, dict):
-                                    for c in fr.get("choices") or []:
-                                        d = (c.get("delta") or {}).get("content")
-                                        if d:
-                                            text_parts.append(d)
-                                # Everything else (content deltas, lse_tool
-                                # chips, errors) flows to the panel as-is.
-                                yield line + b"\n\n"
-                    if not round_frame:
-                        text = "".join(text_parts)
-                        import re as _re3
-                        blocks = _re3.findall(r"```(?:python|py)?\n(.*?)```",
-                                              text, _re3.S)
-                        code = (blocks[-1].strip() + "\n") if blocks else None
-                        # Two delivery failures, one net: code that was never
-                        # tested, and a tested strategy whose final message
-                        # describes it without the code (the model assumes
-                        # the user saw the run_backtest argument; they see
-                        # only chat text). Either way, one corrective round.
-                        undelivered = (ran_ok and not code
-                                       and "strategy" in text.lower())
-                        untested = bool(code) and not ran_ok
-                        if (untested or undelivered) and not nudged:
-                            nudged = True
-                            msgs.append({"role": "assistant", "content": text})
-                            msgs.append({"role": "user", "content":
-                                         "[terminal note, not the user "
-                                         "typing: the user never sees tool "
-                                         "calls or their arguments. Give "
-                                         "your final message again with the "
-                                         "COMPLETE final code in one "
-                                         "```python block and its real "
-                                         "run_backtest numbers; if the code "
-                                         "was never successfully run, test "
-                                         "it first and fix what fails.]"})
-                            continue
-
-                        def _say(t):
-                            return ("data: " + _json.dumps(
-                                {"choices": [{"delta": {"content": t}}]})
-                                + "\n\n").encode()
-
-                        if ran_ok and not code and ok_runs:
-                            # The model described its tested strategy without
-                            # the code TWICE (the nudge above already fired).
-                            # Attach the exact script from its last
-                            # successful run mechanically: the product
-                            # promise is code plus real numbers, never a
-                            # description, and this script provably produced
-                            # these numbers on this machine.
-                            run = ok_runs[-1]
-                            script = run["script"]
-                            if not parse_run_pin(script):
-                                script = (f"# run: {run['symbol']} "
-                                          f"{run['timeframe']}\n" + script)
-                            yield _say(
-                                "\n\n```python\n" + script + "```\n"
-                                f"[terminal note: attached the exact code "
-                                f"from the successful test run: "
-                                f"{run['trades']} trades, net {run['net']} "
-                                f"on {run['symbol']} {run['timeframe']}]\n")
-                            return
-
-                        if code and run_pin_hash(code) not in \
-                                {r["hash"] for r in ok_runs}:
-                            # The delivered text differs from every script
-                            # actually tested this turn (the pin
-                            # simulations: 4 of 4 deliveries were rewritten
-                            # after the last test). Verify THE DELIVERED
-                            # CODE itself, so tested == delivered is a
-                            # mechanical guarantee, not model compliance;
-                            # this also lands its hash in the tested-run
-                            # registry for the To-strategy-IDE stamp.
-                            pin = parse_run_pin(code)
-                            sym = (pin or {}).get("symbol") or (
-                                ok_runs[-1]["symbol"] if ok_runs else None)
-                            if sym:
-                                yield ("data: " + _json.dumps(
-                                    {"lse_tool": {
-                                        "name": "run_backtest",
-                                        "label": "Verifying the delivered "
-                                                 "code..."}}) + "\n\n"
-                                    ).encode()
-                                vargs = {"script": code, "symbol": sym}
-                                if pin and pin.get("timeframe"):
-                                    vargs["timeframe"] = pin["timeframe"]
-                                try:
-                                    vr = _json.loads(
-                                        _local_tool("run_backtest", vargs))
-                                except ValueError:
-                                    vr = {}
-                                if vr.get("ok"):
-                                    yield _say(
-                                        f"\n[terminal verified this exact "
-                                        f"code: {vr['trades']} trades, net "
-                                        f"{vr['net_profit']} on "
-                                        f"{vr['symbol']} {vr['timeframe']}]\n")
-                                elif not nudged:
-                                    # Broken delivery (e.g. an unterminated
-                                    # string the model never ran): one
-                                    # corrective round with the real error
-                                    # beats printing a failure note under
-                                    # dead code.
-                                    nudged = True
-                                    msgs.append({"role": "assistant",
-                                                 "content": text})
-                                    msgs.append({"role": "user", "content":
-                                                 "[terminal note, not the "
-                                                 "user typing: the exact "
-                                                 "code you delivered fails "
-                                                 "to run: "
-                                                 + str(vr.get("error"))[:300]
-                                                 + " . Fix it, run_backtest "
-                                                 "the corrected code, and "
-                                                 "deliver it unchanged in "
-                                                 "one ```python block.]"})
-                                    continue
-                                else:
-                                    yield _say(
-                                        f"\n[terminal note: this exact code "
-                                        f"FAILED verification on {sym}: "
-                                        f"{str(vr.get('error'))[:200]}]\n")
-                        return  # the model answered; the turn is complete
-                    calls = round_frame.get("tool_calls") or []
-                    web_results = round_frame.get("web_results") or {}
-                    msgs.append({"role": "assistant",
-                                 "content": "".join(text_parts) or None,
-                                 "tool_calls": [
-                                     {"id": c.get("id") or "",
-                                      "type": "function",
-                                      "function": {
-                                          "name": c.get("name") or "",
-                                          "arguments": c.get("arguments")
-                                          or "{}"}}
-                                     for c in calls]})
-                    for c in calls:
-                        cid = c.get("id") or ""
-                        if cid in web_results:
-                            content = web_results[cid]
-                        else:
-                            try:
-                                cargs = _json.loads(c.get("arguments") or "{}")
-                                if not isinstance(cargs, dict):
-                                    cargs = {}
-                            except ValueError:
-                                cargs = {}
-                            yield ("data: " + _json.dumps(
-                                {"lse_tool": {
-                                    "name": c.get("name"),
-                                    "label": _tool_note(c.get("name") or "",
-                                                        cargs)}})
-                                + "\n\n").encode()
-                            content = _local_tool(c.get("name") or "", cargs)
-                            if (c.get("name") == "run_backtest"
-                                    and '"ok": true' in content):
-                                ran_ok = True
-                                try:
-                                    rr = _json.loads(content)
-                                    ok_runs.append({
-                                        "hash": run_pin_hash(
-                                            str(cargs.get("script") or "")),
-                                        "script": str(cargs.get("script")
-                                                      or ""),
-                                        "symbol": rr.get("symbol"),
-                                        "timeframe": rr.get("timeframe"),
-                                        "trades": rr.get("trades"),
-                                        "net": rr.get("net_profit")})
-                                except ValueError:
-                                    pass
-                        msgs.append({"role": "tool", "tool_call_id": cid,
-                                     "content": content})
-                # Rounds exhausted mid-iteration. One final request WITHOUT
-                # tools forces the model to deliver its best tested version
-                # instead of ending on a progress sentence with no code,
-                # which is where hard-iterating asks otherwise die.
-                msgs.append({"role": "user", "content":
-                             "[terminal note, not the user typing: tool "
-                             "rounds for this question are used up. Deliver "
-                             "your best tested version NOW in one ```python "
-                             "block with its real backtest numbers, and say "
-                             "plainly if it still loses money.]"})
-                req = urllib.request.Request(
-                    ASSISTANT_URL,
-                    data=_json.dumps({"messages": msgs,
-                                      "max_tokens": body.max_tokens}
-                                     ).encode(),
-                    headers={"Content-Type": "application/json",
-                             "x-api-key": key,
-                             "User-Agent": f"lse-terminal/{__version__}"},
-                    method="POST")
-                with urllib.request.urlopen(req, timeout=300) as resp:
-                    while True:
-                        chunk = resp.read(1024)
-                        if not chunk:
-                            break
-                        yield chunk
-            except urllib.error.HTTPError as e:
-                detail = ""
-                try:
-                    detail = _json.loads(e.read()).get("error", "")
-                except Exception:
-                    pass
-                yield ("data: " + _json.dumps(
-                    {"error": detail or f"assistant HTTP {e.code}"}) + "\n\n").encode()
-            except Exception as e:
-                yield ("data: " + _json.dumps(
-                    {"error": str(e)[:200]}) + "\n\n").encode()
-
-        return StreamingResponse(stream(), media_type="text/event-stream")
+    from . import exchange_depth, instrument_photos, market_account, model_connections
+    instrument_photos.register(app)
+    venue_feeds = exchange_depth.register(app, own_window_only, json_object)
+    from . import personal_feeds
+    personal_feeds.register(app, own_window_only, json_object, reg)
+    model_connections.register(
+        app, own_window_only, json_object,
+        lambda req, name, args: _tool_dispatch(name, args, _self_url(req), None), reg)
 
     @app.post("/api/config/lse_key")
-    def set_key(body: KeyIn):
+    async def set_key(body: KeyIn, request: Request):
+        from starlette.concurrency import run_in_threadpool
         deny_hosted()
+        own_origin_only(request)
         key = body.key.strip()
         if not key:
-            raise HTTPException(400, "empty key")
-        # Prove it BEFORE storing. lse_configured is just bool(saved key) and
-        # MARKETS only shows the connect form while nothing is saved, so a
-        # persisted bad key used to lock the user out of the screen that fixes
-        # it. verify_key only refuses on a real 401/403, never on being offline.
+            raise HTTPException(400, "Enter your LSE API key.")
+        # A first key may be saved offline. Keep that provisional state across restarts.
         from lse_terminal.providers.lse import verify_key
-        ok, why = verify_key(key)
+        before = cfg.get_lse_api_key()
+        revision = market_account.revision
+        ok, why = await run_in_threadpool(verify_key, key)
         if not ok:
             raise HTTPException(400, why)
+        if why != "ok" and before and before != key:
+            raise HTTPException(503, "LSE could not verify the new key. Try again when online.")
+        venues = market_account.linked(before)
+        if before and before != key and venues and not await market_account.same_owner(before, key):
+            venues = {}
+
+        def replace():
+            with market_account.connection_lock:
+                if cfg.get_lse_api_key() != before or market_account.revision != revision:
+                    raise HTTPException(409, "Your LSE connection changed. Try again.")
+                result = apply_lse_key(key, verified=why == "ok")
+                if before != key and venues:
+                    market_account.remember(key, venues)
+                return {**result, "verified": why == "ok"}
+        return await run_in_threadpool(replace)
+
+    def apply_lse_key(key, *, verified=True):
         close_old = getattr(reg.get("lse"), "close_sync", None)
         if close_old is not None:
             close_old()
         old_key = cfg.get_lse_api_key()
-        cfg.set_lse_api_key(key)
+        if old_key != key:
+            market_account.forget()
+        model_connections.forget_pairing()
+        cfg.set_lse_api_key(key, verified=verified)
         # Replace the provider so the new key takes effect without a restart.
         from lse_terminal.providers import LseProvider
         reg.register(LseProvider(api_key=key))
@@ -7754,17 +7686,67 @@ def create_app() -> FastAPI:
                 hub.disconnect("lse-sim")
             except Exception:
                 pass  # a broker hiccup must never block saving the key
-        # The LSE key IS the account: the demo account comes with the key,
-        # so it connects here rather than as a separate broker the user has
-        # to manage. Best effort; the data side is already live.
-        try:
-            hub.connect("lse-sim")
-        except Exception:
-            pass
+        # Broker startup may take seconds. A later account switch or sign-out
+        # must either precede this handshake or retire the session it creates.
+        def connect_paper_account():
+            with market_account.connection_lock:
+                if cfg.get_lse_api_key() == key:
+                    try:
+                        hub.connect("lse-sim")
+                    except Exception:
+                        pass  # the broker panel reports its own connection state
+
+        import threading
+        threading.Thread(target=connect_paper_account, name="lse-paper-connect", daemon=True).start()
+        return {"ok": True}
+
+    @app.post("/api/market-account/key")
+    async def link_market_key(request: Request):
+        own_window_only(request)
+        body = await json_object(request, 2048)
+        return await market_account.link_key(body.get("key"), body.get("market"), apply_lse_key)
+
+    @app.delete("/api/market-account/key/{market}")
+    async def remove_market_key(market: str, request: Request):
+        own_window_only(request, False)
+        if market not in market_account.VENUES:
+            raise HTTPException(404, "Unknown exchange.")
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(market_account.remove_market, market, apply_lse_key, clear_key)
+
+    @app.post("/api/market-account/sign-in")
+    async def market_sign_in(request: Request):
+        own_window_only(request)
+        body = await json_object(request, 4096)
+        before = cfg.get_lse_api_key()
+        revision = market_account.revision
+        primary, venues = await market_account.sign_in(body.get("email"), body.get("password"), before)
+        if os.environ.get("LSE_API_KEY") and os.environ["LSE_API_KEY"] != primary:
+            raise HTTPException(409, "The configured environment key belongs to a different connection.")
+        if primary != before:
+            account = await exchange_depth.read_json(exchange_depth.CATALOGUE + "/usage", primary)
+            if account.get("withheld") or not account.get("markets"):
+                raise HTTPException(403, "Your LSE data account has no active market access.")
+
+        def save():
+            with market_account.connection_lock:
+                if cfg.get_lse_api_key() != before or market_account.revision != revision:
+                    raise HTTPException(409, "Your LSE connection changed during sign-in. Try again.")
+                if primary != before:
+                    apply_lse_key(primary)
+                market_account.remember(primary, venues)
+        from starlette.concurrency import run_in_threadpool
+        await run_in_threadpool(save)
         return {"ok": True}
 
     @app.delete("/api/config/lse_key")
-    def clear_key():
+    def clear_key(request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        with market_account.connection_lock:
+            return clear_lse_key()
+
+    def clear_lse_key():
         """Sign out of LSE: the key, the live data it unlocks and the demo
         account it carries all go at once, so nothing LSE keeps answering
         after the user has signed out."""
@@ -7776,7 +7758,10 @@ def create_app() -> FastAPI:
         except Exception:
             pass
         c = cfg.load()
+        market_account.forget()
+        model_connections.forget_pairing()
         c.pop("lse_api_key", None)
+        c.pop("lse_key_verified", None)
         cfg.save(c)
         from lse_terminal.providers import LseProvider
         reg.register(LseProvider())
@@ -7820,7 +7805,8 @@ def create_app() -> FastAPI:
         return await _sim_relay("GET", f"/sim/positions?account_id={account_id}")
 
     @app.post("/api/sim/orders")
-    async def sim_order(body: dict):
+    async def sim_order(body: dict, request: Request):
+        own_origin_only(request)
         return await _sim_relay("POST", "/sim/orders", body)
 
     @app.get("/api/sim/orders")
@@ -7829,11 +7815,13 @@ def create_app() -> FastAPI:
         return await _sim_relay("GET", f"/sim/orders?account_id={account_id}")
 
     @app.post("/api/sim/orders/cancel")
-    async def sim_order_cancel(body: dict):
+    async def sim_order_cancel(body: dict, request: Request):
+        own_origin_only(request)
         return await _sim_relay("POST", "/sim/orders/cancel", body)
 
     @app.post("/api/sim/modify")
-    async def sim_modify(body: dict):
+    async def sim_modify(body: dict, request: Request):
+        own_origin_only(request)
         return await _sim_relay("POST", "/sim/positions/modify", body)
 
     @app.get("/api/sim/fills")
@@ -7841,7 +7829,8 @@ def create_app() -> FastAPI:
         return await _sim_relay("GET", f"/sim/fills?account_id={account_id}&limit={limit}")
 
     @app.post("/api/sim/close")
-    async def sim_close(account_id: int, symbol: str):
+    async def sim_close(account_id: int, symbol: str, request: Request):
+        own_origin_only(request)
         import urllib.parse
         return await _sim_relay("POST", f"/sim/positions/close?account_id={account_id}&symbol={urllib.parse.quote(symbol, safe='')}")
 
@@ -7881,154 +7870,25 @@ def create_app() -> FastAPI:
             except (WebSocketDisconnect, RuntimeError):
                 pass
 
-    # ── Algo trading: run a strategy LIVE against a brue-connect adapter ──
-    #
-    # MT5-style attach: the editor's Brue strategy + a symbol/timeframe +
-    # the paper broker adapter, supervised as a subprocess of the engine.
-    # The live driver (brue-connect/runner/live_driver.py) re-runs the
-    # script on every closed bar and turns final-bar intents into connector
-    # orders with deterministic ids, so stop/start/crash cannot double-send.
-    # Local-only like the AI PTY (deny_hosted): runs spawn processes.
-    import shlex as _shlex
-    import subprocess as _subprocess
+    # (The "Live paper" runner stood here: /api/algo/*, which ran a Brue script
+    # live against the paper adapter through brue-connect's live_driver. The
+    # terminal no longer runs Brue, so there is nothing for it to run.)
     import uuid as _uuid
 
-    algo_runs: dict = {}
-    algo_dir = cfg.config_dir() / "algo"
-    # brueconnect resolves like any dependency: the installed wheel ships
-    # the adapters and runner inside the package, so user installs need no
+    # brueconnect ships with the terminal (a folder of this repository, a
+    # package of its wheel), adapters and all, so user installs need no
     # checkout and no env var. LSE_BRUE_CONNECT_DIR (or a brue-connect
-    # checkout sitting next to this repo, the documented dev layout)
-    # remains the dev override and wins when present.
-    from .broker_hub import connect_base
-
+    # checkout sitting next to this repo) remains the dev override and wins
+    # when present.
     _env_dir = os.environ.get("LSE_BRUE_CONNECT_DIR")
     connect_dir = (Path(_env_dir) if _env_dir
                    else Path(__file__).resolve().parents[3] / "brue-connect")
-
-    def _connect_base_or_503() -> Path:
-        try:
-            return connect_base(connect_dir)
-        except ImportError:
-            raise HTTPException(
-                503, "brueconnect, the broker kit, is not installed. Update "
-                     "or reinstall the terminal, or set LSE_BRUE_CONNECT_DIR "
-                     "to a checkout")
-
-    def _algo_row(rid: str, r: dict) -> dict:
-        proc = r["proc"]
-        running = proc.poll() is None
-        last = ""
-        try:
-            jl = r["journal"]
-            if jl.exists():
-                lines = jl.read_text().strip().splitlines()
-                if lines:
-                    last = lines[-1][:300]
-        except OSError:
-            pass
-        return {"id": rid, "symbol": r["symbol"], "timeframe": r["timeframe"],
-                "started": r["started"], "running": running,
-                "exit_code": None if running else proc.returncode,
-                "last_journal": last}
-
-    @app.get("/api/algo/runs")
-    def algo_runs_list():
-        return [_algo_row(rid, r) for rid, r in sorted(algo_runs.items())]
-
-    @app.post("/api/algo/start")
-    def algo_start(body: AlgoStartIn, request: Request):
-        deny_hosted()
-        own_origin_only(request)
-        base = _connect_base_or_503()
-        driver = base / "runner" / "live_driver.py"
-        adapter = base / "adapters" / "paper" / "paper_adapter.py"
-        if not driver.exists() or not adapter.exists():
-            raise HTTPException(
-                503, f"The broker kit (brueconnect) at {base} is missing "
-                     "its runner or its paper adapter. Update or reinstall "
-                     "the terminal.")
-        if not (body.script or "").strip():
-            raise HTTPException(400, "empty strategy script")
-        rid = _uuid.uuid4().hex[:8]
-        rdir = algo_dir / rid
-        rdir.mkdir(parents=True, exist_ok=True)
-        script_path = rdir / "strategy.brue"
-        script_path.write_text(body.script)
-        journal = rdir / "journal.jsonl"
-        log = rdir / "run.log"
-        adapter_cmd = f"{_shlex.quote(sys.executable)} {_shlex.quote(str(adapter))} --tick-ms 200"
-        cmd = [sys.executable, str(driver),
-               "--script", str(script_path),
-               "--symbol", body.symbol, "--timeframe", body.timeframe,
-               "--adapter", adapter_cmd,
-               "--warmup", str(int(body.warmup)), "--bars", str(int(body.bars)),
-               "--journal", str(journal), "--flatten-on-exit"]
-        # cwd is the run dir, not a checkout: driver and adapter resolve
-        # their own imports (wheel or checkout) since the package move
-        proc = _subprocess.Popen(
-            cmd, cwd=str(rdir),
-            stdout=open(log, "ab"), stderr=_subprocess.STDOUT)
-        algo_runs[rid] = {"proc": proc, "symbol": body.symbol,
-                          "timeframe": body.timeframe, "journal": journal,
-                          "log": log, "started": int(time.time())}
-        return _algo_row(rid, algo_runs[rid])
-
-    def _algo_stop_one(r: dict) -> None:
-        proc = r["proc"]
-        if proc.poll() is None:
-            proc.terminate()  # driver flattens on exit
-            try:
-                proc.wait(timeout=15)
-            except _subprocess.TimeoutExpired:
-                proc.kill()
-
-    @app.post("/api/algo/stop")
-    def algo_stop(body: dict):
-        deny_hosted()
-        rid = str(body.get("id", ""))
-        r = algo_runs.get(rid)
-        if r is None:
-            raise HTTPException(404, f"no algo run {rid!r}")
-        _algo_stop_one(r)
-        return _algo_row(rid, r)
-
-    @app.post("/api/algo/killswitch")
-    def algo_killswitch():
-        deny_hosted()
-        for r in algo_runs.values():
-            _algo_stop_one(r)
-        return {"stopped": len(algo_runs)}
-
-    @app.get("/api/algo/journal")
-    def algo_journal(id: str, limit: int = 100):
-        r = algo_runs.get(id)
-        if r is None:
-            raise HTTPException(404, f"no algo run {id!r}")
-        events = []
-        try:
-            if r["journal"].exists():
-                import json as _json
-                for line in r["journal"].read_text().strip().splitlines()[-limit:]:
-                    try:
-                        events.append(_json.loads(line))
-                    except ValueError:
-                        pass
-        except OSError:
-            pass
-        log_tail = ""
-        try:
-            if r["log"].exists():
-                log_tail = r["log"].read_text(errors="replace")[-4000:]
-        except OSError:
-            pass
-        return {"events": events, "log_tail": log_tail}
 
     # ── Broker connections: brue-connect, the universal trading door ────
     #
     # Every broker (our demo, the bundled paper simulator, any onboarded
     # external broker) is one adapter command behind one hub; no endpoint
-    # here knows a broker by name. Local-only like the algo runner: a
+    # here knows a broker by name. Local-only: a
     # connection is a subprocess on the user's machine and their broker
     # credentials never touch our servers.
     from .broker_hub import (BrokerHub, DIRECTORY_REFRESH_S, WORDS_CHARS,
@@ -8545,6 +8405,14 @@ def create_app() -> FastAPI:
         if not url:
             raise HTTPException(409, f"no login is pending for {broker!r}; "
                                      "connect first")
+        # A login is a web page. Its address comes from the broker's adapter,
+        # and a directory row sets a listed venue's base address; given any
+        # other scheme, webbrowser.open hands it to the operating system,
+        # which on Windows starts whatever program that scheme names.
+        from urllib.parse import urlsplit  # noqa: PLC0415
+        if urlsplit(str(url)).scheme.lower() not in ("http", "https"):
+            raise HTTPException(409, f"the login {broker!r} asked to open is "
+                                     "not a web address; nothing was opened")
         import webbrowser  # noqa: PLC0415
         try:
             opened = webbrowser.open(url)

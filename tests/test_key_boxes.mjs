@@ -12,7 +12,7 @@
 //      where the browser has it (Chromium: the desktop app, Chrome, Edge):
 //      never type=password there, which is what a password manager takes
 //      for a login; autocomplete off, no name, the ignore marks password
-//      manager extensions read; copy and cut refused, as a password box
+//      manager extensions read; other secret fields refuse copy and cut, as a password box
 //      refuses them; a paste taken.
 //   2. A browser without -webkit-text-security gets a password box back, so
 //      what is typed is never shown.
@@ -72,6 +72,23 @@ await test('1. a key box in Chromium: a masked text box, never type=password', (
   assert.ok(/\.cs-secret\s*\{[^}]*-webkit-text-security:\s*disc/.test(css), 'the stylesheet masks it');
 });
 
+await test('the LSE key entry accepts clipboard editing and stays masked', () => {
+  assert.match(html, /<input[^>]*id="lse-key"[^>]*data-key-clipboard="true"/);
+  const field = input();
+  field.dataset.keyClipboard = 'true';
+  const entry = ctx(true).csSecretBox(field);
+  assert.ok(entry.classList.contains('cs-secret'));
+  entry.value = 'abc-DEMO-123';
+  entry.selectionStart = 4;
+  entry.selectionEnd = 8;
+  let copied;
+  entry.listeners.copy[0]({ type:'copy', isTrusted:true, preventDefault() {},
+    clipboardData:{ setData(type, value) { assert.equal(type, 'text/plain'); copied = value; } } });
+  assert.equal(copied, 'DEMO');
+  assert.equal(fire(entry, 'paste'), false);
+  assert.equal(fire(entry, 'dragstart'), true);
+});
+
 await test('2. a browser without -webkit-text-security: a password box, so nothing typed is shown', () => {
   const inp = ctx(false).csSecretBox(input());
   assert.equal(inp.type, 'password');
@@ -87,21 +104,21 @@ await test('3. a broker\'s hidden fields go through it, its email box does not',
 });
 
 await test('3. the LSE key boxes go through it, and no box is type=password but its fallback', () => {
-  assert.ok(/<input id="lse-key" type="text" class="cs-secret"/.test(html), 'the MARKETS key form\'s box');
+  assert.ok(/<input id="lse-key" type="text" class="cs-secret"/.test(html), 'the shared header key field');
+  assert.ok(/<input id="lsb-key-input" type="text" class="cs-secret" data-key-clipboard="true"/.test(html), 'the importer key field supports the desktop clipboard menu');
+  assert.ok(src.includes('csSecretBox($("lsb-key-input"))'), 'the importer uses the same masking fallback');
   assert.ok(!/type="password"/.test(html), 'no password box in the markup');
   // a box made a password box: an assignment to .type (not the === guard) whose
   // value is "password". csSecretBox's masked?-fallback ternary is the only one.
   const left = src.split('\n').filter((l) => /\.type\s*=\s*[^=]/.test(l) && /"password"/.test(l) && !/===/.test(l));
   assert.deepEqual(left.map((l) => l.trim()), ['inp.type = masked ? "text" : "password";'],
                    'only csSecretBox\'s own fallback');
-  for (const where of ['lse-key', 'conn-keyline', 'cs-keyline', 'air-code']) {
-    assert.ok(src.includes(where), where);
-  }
-  // each LSE key box is put through it
-  assert.ok(/csSecretBox\(\$\("lse-key"\)\)/.test(src), '#lse-key');
-  assert.ok(/csSecretBox\(keyline\.querySelector\("input"\)\)/.test(src), 'the connection menu\'s');
-  assert.ok(/const input = csSecretBox\(document\.createElement\("input"\)\)/.test(src), 'the LSE card\'s');
-  assert.ok(/const inp = csSecretBox\(document\.createElement\("input"\)\)/.test(src), 'the assistant\'s');
+  const setup = cut('setupLseConnect');
+  assert.ok(setup.includes('const modal = inline.cloneNode(true)'), 'the dialog uses the same key field as Markets');
+  assert.ok(setup.includes('for (const form of [inline, modal])') && setup.includes('csSecretBox(form.querySelector("input"))'), 'both LSE key fields are masked');
+  assert.ok(!html.includes('id="venue-email"') && !html.includes('id="venue-password"'), 'market data only asks for a key');
+  assert.ok(src.includes('csSecretBox($("model-secret"))'));
+  assert.ok(!html.includes('id="model-code"'));
 });
 
 done('test_key_boxes.mjs');

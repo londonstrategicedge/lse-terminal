@@ -24,10 +24,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import ProChart from '@/components/chart/ProChart';
+import { depthMapSymbolOf, depthMapView } from '@/components/chart/depthMapSource';
 import { ChartDrawingOverlay, type Drawing, type DrawingTool } from '@/components/chart/ChartDrawingOverlay';
 import DrawingToolsPanel from '@/components/chart/sidebar/DrawingToolsPanel';
-import { DEFAULT_INDICATOR_CONFIG, type IndicatorConfig } from '@/components/chart/IndicatorSettings';
+import { CLEARED_INDICATOR_CONFIG, DEFAULT_INDICATOR_CONFIG, type IndicatorConfig } from '@/components/chart/IndicatorSettings';
 import { getDefaultColors, type Candle, type ChartType } from '@/components/chart/core/types';
+import { useThemeIdentity } from '@/hooks/useTheme';
+// Retain the terminal charts' established ECharts 5 layout and palette.
+import 'echarts/theme/v5.js';
 import { MemoryRouter } from 'react-router-dom';
 import { ChartSettingsProvider, useChartSettings, useHasSavedAppearance } from '@/contexts/ChartSettingsContext';
 import { AppearancePanel, ChartSettingsPanel } from '@/components/chart/InlineChartSettings';
@@ -39,6 +43,7 @@ import { isMarketOpenForPair } from '@/lib/marketHours';
 import { initWorkspaceBridge } from '@/lib/workspaceBridge';
 import { api, invalidateSection } from '@/lib/api';
 import { toCustomIndicators, type EngineIndicatorPayload } from '@/lib/engineIndicators';
+import { isPine, usePineIndicators } from '@/lib/pine/usePineIndicators';
 import { setPriceDigits, orderFormPrice } from '@/lib/utils';
 import './index.css';
 
@@ -62,6 +67,49 @@ export interface TradeMarker {
   side: 'buy' | 'sell';
   quantity?: number;
   pnl?: number;
+  // A trade put on the chart as marks at its two ends (the assistant's show_chart), not as a position line.
+  mark?: boolean;
+  exitTime?: number;
+  exitPrice?: number;
+}
+
+// Entries and exits of a strategy the assistant put on the chart: a buy is a blue triangle under its price, a sell an
+// amber one over it, and a thin dashed line joins a trade's two ends. Drawn over the canvas with the chart's own
+// converter, so the marks move with it; they take no pointer events.
+function TradeMarks({ trades, converter }: { trades: TradeMarker[]; converter: Converter | null }) {
+  const ref = useRef<SVGSVGElement | null>(null);
+  const marked = useMemo(() => trades.filter((t) => t.mark), [trades]);
+  if (!converter || !marked.length) return null;
+  const width = (ref.current?.clientWidth || 100000) - converter.priceAxisWidth;
+  const buy = '#3b82f6', sell = '#f59e0b';
+  const shapes: JSX.Element[] = [];
+  const triangle = (x: number, y: number, up: boolean, key: string) => {
+    const half = 6, gap = 7;
+    const points = up
+      ? `${x},${y + gap} ${x - half},${y + gap + 2 * half} ${x + half},${y + gap + 2 * half}`
+      : `${x},${y - gap} ${x - half},${y - gap - 2 * half} ${x + half},${y - gap - 2 * half}`;
+    shapes.push(<polygon key={key} points={points} fill={up ? buy : sell} />);
+  };
+  for (let i = 0; i < marked.length && shapes.length < 2400; i++) {
+    const t = marked[i];
+    const x0 = converter.timeToX(t.time);
+    const x1 = t.exitTime != null ? converter.timeToX(t.exitTime) : null;
+    const in0 = x0 != null && x0 >= 0 && x0 <= width;
+    const in1 = x1 != null && x1 >= 0 && x1 <= width && t.exitPrice != null;
+    if (!in0 && !in1) continue;
+    const long = t.side === 'buy';
+    const y0 = converter.priceToY(t.price);
+    const y1 = t.exitPrice != null ? converter.priceToY(t.exitPrice) : y0;
+    if (in0 && in1) shapes.push(<line key={`l${i}`} x1={x0!} y1={y0} x2={x1!} y2={y1} stroke={long ? buy : sell} strokeWidth={1} strokeDasharray="3 3" opacity={0.75} />);
+    if (in0) triangle(x0!, y0, long, `e${i}`);
+    if (in1) triangle(x1!, y1, !long, `x${i}`);
+  }
+  return (
+    <svg ref={ref} data-trade-marks={marked.length} data-drawn={shapes.length} aria-hidden="true"
+      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+      {shapes}
+    </svg>
+  );
 }
 
 export interface ChartProps {
@@ -74,6 +122,10 @@ export interface ChartProps {
   // Indicators computed by the local engine in Python (built-ins and the
   // user's own), already evaluated and returned with the candles.
   engineIndicators?: EngineIndicatorPayload;
+  // Pine Script indicators applied to this chart, as the shell holds them: the script itself. They are run in the
+  // page (a worker of their own, on these candles) and drawn by the chart; the engine never runs them.
+  selectedPineId?: string | null;
+  pineScripts?: Array<{ id: string; name: string; source: string }>;
   // Live quote for the mounted symbol; drawn as MT5-style bid/ask lines.
   // `synthetic` marks quotes the provider inferred locally for feeds that
   // stream trade prints only (see lse_terminal/providers/spread.py).
@@ -94,7 +146,11 @@ export interface ChartProps {
   // source's change.
   priceDigits?: Record<string, number> | null;
   priceSource?: string | null;
+  // The exchange's order book through time behind the candles (the shell's Depth map button). Drawn for a Nasdaq
+  // or a CME exchange instrument of the LSE connection; for any other chart the flag does nothing.
+  depthMap?: boolean;
 }
+
 
 interface TerminalChartProps extends ChartProps {
   // Imperative indicator overrides from the shell; merged over whatever was
@@ -127,7 +183,24 @@ const onCtxRowOut = (e: React.MouseEvent<HTMLElement>) => { e.currentTarget.styl
 const bareMatch = (a?: string | null, b?: string | null): boolean =>
   !!b && String(a).replace(/[^A-Z0-9]/gi, '').toUpperCase() === String(b).replace(/[^A-Z0-9]/gi, '').toUpperCase();
 
-function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'candlestick', trades = [], engineIndicators, indicatorPatch = null, quote = null, positions = [], onPositionModify, onPositionClose, autoSelectPositionId = null }: TerminalChartProps) {
+function useTerminalChartDefaults() {
+  const theme = useThemeIdentity();
+  return useMemo(() => {
+    const base = getDefaultColors();
+    if (theme === 'dark' || theme === 'light' || typeof document === 'undefined') return base;
+    const style = getComputedStyle(document.documentElement);
+    const chartColor = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+    return {
+      ...base,
+      background: chartColor('--terminal-chart-bg', base.background),
+      grid: chartColor('--terminal-chart-grid', base.grid),
+      axisLabel: chartColor('--terminal-chart-axis', base.axisLabel),
+      axisLine: chartColor('--terminal-chart-divider', base.axisLine),
+    };
+  }, [theme]);
+}
+
+function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'candlestick', trades = [], engineIndicators, pineScripts, selectedPineId, indicatorPatch = null, quote = null, positions = [], onPositionModify, onPositionClose, autoSelectPositionId = null, depthMap = false }: TerminalChartProps) {
   const [converter, setConverter] = useState<Converter | null>(null);
   const [activeTool, setActiveTool] = useState<DrawingTool>(null);
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
@@ -353,7 +426,35 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
     }
   }, [instrumentKey]);
 
-  const handleIndicatorsChange = useCallback((next: IndicatorConfig) => {
+  const nativeConfig = useRef(indicators);
+  nativeConfig.current = indicators;
+  useEffect(() => {
+    const ready = () => loadedKeyRef.current === instrumentKey && layoutStore.get().layout === '1x1';
+    const bridge = {
+      read(key: string) {
+        return key === instrumentKey && ready() ? structuredClone(nativeConfig.current) : null;
+      },
+      async apply(key: string, expected: string, next: IndicatorConfig) {
+        if (key !== instrumentKey || !ready() || JSON.stringify(nativeConfig.current) !== expected)
+          throw new Error('The chart changed. Ask again on the active chart.');
+        await api.setIndicators(key, next, true);
+        if (studyBridge !== bridge || !ready() || JSON.stringify(nativeConfig.current) !== expected)
+          throw new Error('The chart changed while its settings were saving.');
+        nativeConfig.current = next;
+        setIndicators(next);
+      },
+    };
+    studyBridge = bridge;
+    return () => { if (studyBridge === bridge) studyBridge = null; };
+  }, [instrumentKey]);
+
+  const handleIndicatorsChange = useCallback((raw: IndicatorConfig) => {
+    // A Pine Script indicator is the shell's to apply and remove (it is handed in with every update), so it is
+    // never kept in the chart's own saved settings: kept there it would be drawn again after the shell took it off.
+    const list = (raw as any)?.customIndicators as any[] | undefined;
+    const next = Array.isArray(list) && list.some(isPine)
+      ? ({ ...raw, customIndicators: list.filter((ci) => !isPine(ci)) } as IndicatorConfig)
+      : raw;
     setIndicators(next);
     if (loadedKeyRef.current === instrumentKey) {
       void api.setIndicators(instrumentKey, next);
@@ -378,11 +479,28 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
   // Python indicators from the engine ride in as precomputed customIndicators,
   // so they draw alongside the chart's own registry rather than in a separate
   // widget. Recomputed only when the candles or the payload change.
-  const withEngineIndicators = useMemo(() => {
+  const withEngineOnly = useMemo(() => {
     const custom = toCustomIndicators(engineIndicators, candles);
     if (!custom.length) return indicators;
     return { ...indicators, customIndicators: custom } as IndicatorConfig;
   }, [indicators, engineIndicators, candles]);
+
+  // Pine Script indicators join the same list as entries of kind 'pine' that carry the script. Whether one draws
+  // over the price or in a pane of its own is the script's to say: read from its declaration until it has run.
+  const withPineScripts = useMemo(() => {
+    const held = ((withEngineOnly as any).customIndicators || []) as any[];
+    const others = held.some(isPine) ? held.filter((ci) => !isPine(ci)) : held;   // none but the shell's own
+    if (!pineScripts || !pineScripts.length) {
+      return others === held ? withEngineOnly : ({ ...withEngineOnly, customIndicators: others } as IndicatorConfig);
+    }
+    const scripts = pineScripts.map((p) => ({
+      id: p.id, name: p.name, expression: p.source, enabled: true,
+      display: /\b(?:indicator|strategy|study)\s*\([^)]*\boverlay\s*=\s*true/.test(p.source) ? 'overlay' as const : 'subplot' as const,
+      color: '#2962FF', lineWidth: 2, zeroLine: false, kind: 'pine' as const,
+    }));
+    return { ...withEngineOnly, customIndicators: [...others, ...scripts] } as IndicatorConfig;
+  }, [withEngineOnly, pineScripts]);
+  const withEngineIndicators = usePineIndicators(withPineScripts as any, candles, symbol, timeframe) as IndicatorConfig;
 
   // Candle/background/grid colours come from the user's saved chart settings
   // (the Appearance panel edits them); without this the colors prop is static
@@ -392,14 +510,14 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
   // site's light palette, which mangled a saved white-background/gray-grid
   // theme into dark-with-wrong-grid):
   //   - user has saved appearance: apply the saved settings VERBATIM.
-  //   - fresh profile, nothing saved: the terminal's dark base.
+  //   - fresh profile, nothing saved: the active terminal palette.
   const chartSettings = useChartSettings();
   const hasSavedAppearance = useHasSavedAppearance();
+  const base = useTerminalChartDefaults();
   const colors = useMemo(() => {
-    const base = getDefaultColors();
     const c = chartSettings?.candles;
     const ch = chartSettings?.chart;
-    if (!hasSavedAppearance || !c || !ch) return { ...base };
+    if (!hasSavedAppearance || !c || !ch) return base;
     return {
       ...base,
       background: ch.backgroundColor,
@@ -418,7 +536,7 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
       bullishWick: c.wickBullish,
       bearishWick: c.wickBearish,
     };
-  }, [chartSettings, hasSavedAppearance]);
+  }, [base, chartSettings, hasSavedAppearance]);
   // The settings panel's Timezone pick (data.timezone, default "local") must
   // be passed to ProChart explicitly: the prop's own default is 'UTC', so
   // omitting it pinned every axis/crosshair/badge time to raw UTC and made
@@ -468,7 +586,7 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
   // to the right /api/sim position.
   const positionLines = useMemo(
     () => [
-      ...trades.map((t, i) => ({
+      ...trades.filter((t) => !t.mark).map((t, i) => ({
         id: `trade-${i}`,
         price: t.price,
         side: t.side,
@@ -508,7 +626,7 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
           drawingsHidden={drawingsHidden}
           onToggleHide={() => setDrawingsHidden((v) => !v)}
           indicatorCount={indicatorCount}
-          onClearIndicators={() => handleIndicatorsChange(DEFAULT_INDICATOR_CONFIG)}
+          onClearIndicators={() => handleIndicatorsChange(CLEARED_INDICATOR_CONFIG)}
           onOpenSettings={openIndicatorBrowser}
         />
       </div>
@@ -576,6 +694,11 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
           // engine payload on every render, so anything the chart deleted
           // locally would reappear on the next paint. This drops it from the
           // shell's active list, exactly like its chip's ×.
+          selectedPineId={selectedPineId}
+          onSelectPine={(id) => {
+            if (id) setSelectedDrawingId(null);
+            (window as any).__lseShell?.selectPine?.(id);
+          }}
           onRemoveEngineIndicator={(label) => (window as any).__lseShell?.removeIndicator?.(label)}
           // Same reason for editing: the chart holds only the precomputed
           // series, so "Settings..." reopens the shell's parameter editor,
@@ -607,6 +730,8 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
           showBidAskSpread={!!quote}
           brokerBid={quote?.bid ?? null}
           brokerAsk={quote?.ask ?? null}
+          depthMapSymbol={depthMapSymbolOf(provider, symbol, depthMap)}
+          onDepthMapStatus={(status) => (window as any).__lseShell?.depthMapStatus?.(status)}
         />
         <ChartDrawingOverlay
           activeTool={activeTool}
@@ -614,7 +739,10 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
           drawings={drawings}
           onDrawingsChange={handleDrawingsChange}
           selectedDrawingId={selectedDrawingId}
-          onSelectDrawing={setSelectedDrawingId}
+          onSelectDrawing={(id) => {
+            if (id) (window as any).__lseShell?.selectPine?.(null);
+            setSelectedDrawingId(id);
+          }}
           converter={converter}
           scrollSyncRef={scrollSyncRef}
           scrollOffsetRef={scrollOffsetRef}
@@ -628,6 +756,7 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
           currentPrice={livePrice ?? undefined}
           candles={candles}
         />
+        <TradeMarks trades={trades} converter={converter} />
         </>)}
       </div>
 
@@ -1003,7 +1132,7 @@ function PaneChart({ symbol, timeframe, candles, quote, provider }: {
   provider?: string | null;
 }) {
   const chartSettings = useChartSettings();
-  const colors = useMemo(() => getDefaultColors(), []);
+  const colors = useTerminalChartDefaults();
   if (!symbol || !candles.length) {
     return <div className="h-full w-full" />;
   }
@@ -1087,6 +1216,8 @@ let openAppearanceFn: ((view?: 'appearance' | 'chart') => void) | null = null;
 // Indicator overrides pushed in imperatively via LSEChart.setIndicators().
 // Kept outside props because indicators are otherwise owned per-symbol by the
 // component (loaded from, and saved to, the workspace file).
+let studyBridge: {read(key: string): IndicatorConfig | null;
+  apply(key: string, expected: string, next: IndicatorConfig): Promise<void>} | null = null;
 let indicatorPatch: Record<string, any> | null = null;
 let props: ChartProps = {
   provider: 'demo', symbol: '', timeframe: '1h', candles: [],
@@ -1112,11 +1243,13 @@ function render() {
 }
 
 // The shell and the engine name chart types differently: the shell
-// offers candles/bars/line/area, the engine takes candlestick/line/area/renko.
+// offers candles/bars/line/area, the engine takes candlestick/bars/line/area/renko.
 // Normalise here so the shell's existing <select> keeps working unchanged.
+// "Bars" is the engine's OHLC bars: it was mapped to candlestick, so the
+// choice drew the same candles as "Candles".
 const CHART_TYPE_ALIASES: Record<string, ChartType> = {
   candles: 'candlestick',
-  bars: 'candlestick',
+  bars: 'bars',
   candlestick: 'candlestick',
   line: 'line',
   area: 'area',
@@ -1143,7 +1276,7 @@ function normalise(next: Partial<ChartProps>): Partial<ChartProps> {
   }
   // Trade markers arrive on the same clock as the candles.
   if (next.trades?.length && next.trades[0].time < MS_THRESHOLD) {
-    out.trades = next.trades.map((t) => ({ ...t, time: t.time * 1000 }));
+    out.trades = next.trades.map((t) => ({ ...t, time: t.time * 1000, ...(t.exitTime != null ? { exitTime: t.exitTime * 1000 } : {}) }));
   }
   // A source's declared decimals go to the price formatter, kept by that
   // source, not to props.
@@ -1186,6 +1319,11 @@ const LSEChart = {
   invalidateWorkspaceSection(section: string) {
     invalidateSection(section as any);
   },
+  // What the chart last drew of the depth map (the layer's measures and each candle's slot), or null: for the
+  // shell and for automated checks.
+  depthMapView() {
+    return depthMapView();
+  },
   // Indicator control for the shell (and for automated checks). Merges over
   // the current config so callers can flip one indicator without restating
   // the whole registry.
@@ -1195,6 +1333,13 @@ const LSEChart = {
   },
   // The indicator keys this chart understands, so a caller can enumerate them
   // rather than hardcoding a list that drifts from the registry.
+  studySettings(key: string) {
+    return studyBridge?.read(key) ?? null;
+  },
+  async applyStudySettings(key: string, expected: string, next: IndicatorConfig) {
+    if (!studyBridge) throw new Error('The chart is still loading.');
+    await studyBridge.apply(key, expected, next);
+  },
   indicatorKeys(): string[] {
     return Object.keys(DEFAULT_INDICATOR_CONFIG);
   },

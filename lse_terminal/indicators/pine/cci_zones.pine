@@ -1,0 +1,5 @@
+//@version=6
+indicator("CCI Zones", overlay = false)
+plot(ta.cci(hlc3, 20), "cci", color = #38bdf8, linewidth = 2)
+hline(100, "Upper", color = color.gray, linestyle = hline.style_dashed)
+hline(-100, "Lower", color = color.gray, linestyle = hline.style_dashed)

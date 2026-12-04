@@ -35,7 +35,7 @@ function page(stored, answers) {
     Date, JSON, Promise, encodeURIComponent, String, Array, Object,
   };
   vm.createContext(c);
-  vm.runInContext(block + '\nglobalThis.x = { modelsFor, modelMenuRows, aiModelsRefresh, aiModelsApply, modelUpdateNote, aiLiveModels, aiCliUpdate, aiCliUpdating, aiShouldAutoUpdate, aiUpdateOffer };', c);
+  vm.runInContext(block + '\nglobalThis.x = { modelsFor, modelMenuRows, aiModelsRefresh, aiModelsApply, modelUpdateNote, aiLiveModels, aiCliUpdate, aiCliUpdating, aiShouldAutoUpdate };', c);
   return { x: c.x, asked, posts, store };
 }
 const ids = (rows) => Array.from(rows, (r) => r.id);
@@ -102,7 +102,7 @@ const claudeOld = {
   assert.equal(gated.name, 'Opus 5.5');
   assert.equal(gated.desc, 'Update to 2.1.280+ to use Opus 5.5');
   const note = x.modelUpdateNote('claude', gated);
-  assert.ok(note.includes('Opus 5.5') && note.includes('/update') && note.includes('2.1.280') && note.includes('Claude Code'));
+  assert.ok(note.includes('Opus 5.5') && note.includes('model menu') && note.includes('2.1.280') && note.includes('Claude Code'));
   // only real models are selectable rows of modelsFor (the label lookup)
   assert.ok(!ids(x.modelsFor('claude')).some((id) => id.startsWith('__')));
 }
@@ -115,20 +115,19 @@ const behindCli = (extra) => Object.assign({ name: 'Codex', installed: '0.144.6'
   const { x, store } = page({}, [{ body: behind }, { body: current }]);
   await x.aiModelsRefresh('codex');
   let rows = Array.from(x.modelMenuRows('codex'));
-  const row = rows[rows.length - 2];
+  const row = rows.find((r) => r.id === "__update:cli");
   assert.equal(rows[rows.length - 1].id, '__custom');
   assert.equal(row.id, '__update:cli');
   assert.equal(row.cliUpdate, true);
   assert.ok(!row.needsUpdate, 'the row is a button, not a dimmed line');
   assert.equal(row.name, 'Update Codex to 0.169.0');
-  assert.ok(row.desc.includes('0.144.6') && row.desc.includes('keep it up to date'));
+  assert.ok(row.desc.includes('0.144.6') && row.desc.includes('keep it updated'));
   // It is kept with the list, so the next launch shows it before anything is asked...
   const next = page({ 'lset-air-models': store.get('lset-air-models') }, []);
   assert.ok(Array.from(next.x.modelMenuRows('codex')).some((r) => r.id === '__update:cli'));
   // ...but an answer kept from the last launch never starts an update or a note.
   next.x.aiLiveModels.codex.cli.auto = true;
   assert.equal(next.x.aiShouldAutoUpdate('codex'), false);
-  assert.equal(next.x.aiUpdateOffer('codex'), '');
   // Once the CLI is current the row goes, and that counts as a change to redraw.
   assert.equal(await x.aiModelsRefresh('codex'), true);
   rows = Array.from(x.modelMenuRows('codex'));
@@ -142,37 +141,28 @@ const behindCli = (extra) => Object.assign({ name: 'Codex', installed: '0.144.6'
 // 3c. When the terminal updates the CLI by itself, and when it only says so.
 {
   const answer = (cli) => ({ body: Object.assign({}, codexAnswer, { cli }) });
-  // Never chosen: no update by itself; one line, once per new version.
-  let p = page({}, [answer(behindCli()), answer(behindCli()), answer(behindCli({ latest: '0.170.0' }))]);
+  let p = page({}, [answer(behindCli())]);
   await p.x.aiModelsRefresh('codex');
   assert.equal(p.x.aiShouldAutoUpdate('codex'), false);
-  const offer = p.x.aiUpdateOffer('codex');
-  assert.ok(offer.includes('Codex 0.169.0 is out') && offer.includes('0.144.6') && offer.includes('/update'));
-  await p.x.aiModelsRefresh('codex');
-  assert.equal(p.x.aiUpdateOffer('codex'), '', 'said once for this version');
-  await p.x.aiModelsRefresh('codex');
-  assert.ok(p.x.aiUpdateOffer('codex').includes('0.170.0'), 'said again for the next version');
-  // The next launch does not repeat it either.
-  const again = page({ 'lset-air-update-offered': p.store.get('lset-air-update-offered') }, [answer(behindCli({ latest: '0.170.0' }))]);
-  await again.x.aiModelsRefresh('codex');
-  assert.equal(again.x.aiUpdateOffer('codex'), '');
+  const opts = Array.from(p.x.modelMenuRows('codex', true));
+  assert.match(opts.find(r => r.id === '__update:cli').desc, /current reply/);
+  assert.equal(opts.find(r => r.id === '__update:cli').busy, true);
+  assert.equal(opts.find(r => r.id === '__auto-update').name, 'Keep Codex updated');
 
-  // Turned on: update by itself, and the row no longer asks to "keep it up to date".
-  p = page({}, [answer(behindCli({ auto: true }))]);
+  p = page({}, [answer(behindCli({ auto: true })), new Error('engine away')]);
   await p.x.aiModelsRefresh('codex');
   assert.equal(p.x.aiShouldAutoUpdate('codex'), true);
-  assert.equal(p.x.aiUpdateOffer('codex'), '');
-  const rowOn = Array.from(p.x.modelMenuRows('codex')).find((r) => r.id === '__update:cli');
-  assert.ok(rowOn.desc.endsWith('Click to update now.'));
-  // ...but not a version an update already failed to reach, and not when the user said no.
+  assert.equal(Array.from(p.x.modelMenuRows('codex')).find(r => r.id === '__auto-update').name, 'Turn off automatic updates');
+  await p.x.aiModelsRefresh('codex');
+  assert.equal(p.x.aiShouldAutoUpdate('codex'), false);
+  assert.ok(ids(p.x.modelsFor('codex')).includes('gpt-6.1-terra'));
   p = page({}, [answer(behindCli({ auto: true, tried: '0.169.0' }))]);
   await p.x.aiModelsRefresh('codex');
   assert.equal(p.x.aiShouldAutoUpdate('codex'), false);
   p = page({}, [answer(behindCli({ auto: false }))]);
   await p.x.aiModelsRefresh('codex');
   assert.equal(p.x.aiShouldAutoUpdate('codex'), false);
-  assert.equal(p.x.aiUpdateOffer('codex'), '', 'a user who said no is not asked again');
-  assert.ok(Array.from(p.x.modelMenuRows('codex')).some((r) => r.id === '__update:cli'), 'the row stays for when they want it');
+  assert.ok(Array.from(p.x.modelMenuRows('codex')).some(r => r.id === '__update:cli'));
 }
 
 // 3d. The update itself: one request to the engine, the row busy meanwhile, then the CLI asked again.
@@ -210,7 +200,8 @@ const behindCli = (extra) => Object.assign({ name: 'Codex', installed: '0.144.6'
   const { x } = page({}, [{ body: codexAnswer }, { body: { ok: false, models: [], error: 'not installed' } },
     { status: 403, body: {} }, new Error('engine away'), { body: null }, { body: { ok: true, models: [] } }]);
   await x.aiModelsRefresh('codex');
-  for (let i = 0; i < 5; i += 1) assert.equal(await x.aiModelsRefresh('codex'), false);
+  assert.equal(await x.aiModelsRefresh('codex'), true, "availability changes when fresh status is lost");
+  for (let i = 0; i < 4; i += 1) assert.equal(await x.aiModelsRefresh('codex'), false);
   assert.equal(x.modelsFor('codex').length, 9);
   assert.equal(await x.aiModelsRefresh('lse'), false, 'the hosted assistant has no model menu');
   assert.equal(await x.aiModelsRefresh(''), false);
@@ -237,7 +228,56 @@ const behindCli = (extra) => Object.assign({ name: 'Codex', installed: '0.144.6'
 }
 
 // 7. Both menus draw the same rows, and neither keeps a typed list of its own.
-assert.equal((src.match(/modelMenuRows\(ai\.agent\)/g) || []).length, 3, 'the "/" menu, its pick and the header menu share one row builder');
+assert.equal((src.match(/modelMenuRows\(ai\.agent, s\.busy\)/g) || []).length, 3, 'the "/" menu, its pick and the header menu share one row builder');
 assert.ok(!src.includes('ai.agent === "claude" ? []'), 'Claude is no longer left without the typed-name row');
+
+// A foreground/use burst shares a request, honors the cooldown, and leaves a pinned model intact.
+{
+  const beginSync = src.indexOf('  function modelsSync(');
+  const endSync = src.indexOf('  function setAutoUpdate(', beginSync);
+  let complete;
+  let now = 10000;
+  let refreshed = 0;
+  let redrawn = 0;
+  let updates = 0;
+  let onVisible;
+  const pinned = { model: 'my-pinned-claude', busy: true };
+  const requests = [];
+  const context = vm.createContext({
+    ai: { agent: 'claude' },
+    AIR_CLI_NAME: { claude: 'Claude Code' },
+    AIR_MODEL_REFRESH_MS: 60000,
+    aiModelChecks: {},
+    Date: { now: () => now },
+    aiModelsRefresh: (agent, force) => {
+      requests.push({ agent, force });
+      refreshed++;
+      return new Promise(resolve => { complete = resolve; });
+    },
+    aiShouldAutoUpdate: () => true,
+    session: () => pinned,
+    redrawModelMenus: () => { redrawn++; },
+    cliUpdate: () => { updates++; },
+    document: { visibilityState: 'visible', addEventListener: (_event, callback) => { onVisible = callback; } },
+  });
+  const { sync } = vm.runInContext(src.slice(beginSync, endSync) + '\n({sync: modelsSync});', context);
+  const started = sync('claude');
+  assert.equal(sync('claude'), started);
+  onVisible();
+  assert.equal(refreshed, 1);
+  complete(true);
+  await started;
+  assert.equal(redrawn, 1);
+  assert.equal(updates, 0, 'a current reply blocks the updater');
+  assert.equal(await sync('claude'), false, 'the cooldown blocks another read');
+  now += 60000;
+  pinned.busy = false;
+  const foreground = sync('claude');
+  complete(true);
+  await foreground;
+  assert.equal(updates, 1);
+  assert.equal(pinned.model, 'my-pinned-claude');
+  assert.deepEqual(requests.map(r => r.agent), ['claude', 'claude']);
+}
 
 console.log('Live model menus: built-in names cannot go dead; the CLI\'s answer is the menu, kept for the next launch; update-gated rows carry the CLI\'s line; a CLI behind its newest version is one click (or automatic once chosen) from current; a silent CLI changes nothing.');

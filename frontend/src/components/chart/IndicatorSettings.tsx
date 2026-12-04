@@ -14,12 +14,6 @@ export interface MAConfig {
   period: number;
   color: string;
   lineWidth?: number;
-  /** Set when this MA was auto-registered by a Brue strategy (the
-   *  ema()/sma()/etc calls in the script become real chart indicators).
-   *  Lets the legend nest the line under the script's row instead of
-   *  rendering it as a top-level entry. Stays unset for user-added MAs
-   *  so existing manual EMAs are unaffected. */
-  sourceScriptId?: string;
 }
 
 export interface SubplotStyle {
@@ -36,28 +30,21 @@ export interface SubplotStyle {
   labelColor?: string; // Color for the indicator label text
 }
 
-// Optional `sourceScriptId` on each auto-registerable indicator config:
-// when a Brue strategy enables this indicator (e.g. rsi(close, 14) inside
-// the script body), mergeIndicatorRequests stamps the id of the calling
-// script. Lets the legend nest the indicator under that strategy's row
-// and lets handleRemoveBruePlot disable it cleanly on Trash. Stays unset
-// when the user enables the indicator manually so user-owned ones are
-// never claimed or deleted by a strategy's lifecycle.
 export interface IndicatorConfig {
-  rsi: { enabled: boolean; period: number; overbought: number; oversold: number; color?: string; style?: SubplotStyle; sourceScriptId?: string };
-  macd: { enabled: boolean; fast: number; slow: number; signal: number; macdColor?: string; signalColor?: string; histogramUpColor?: string; histogramDownColor?: string; style?: SubplotStyle; sourceScriptId?: string };
+  rsi: { enabled: boolean; period: number; overbought: number; oversold: number; color?: string; style?: SubplotStyle };
+  macd: { enabled: boolean; fast: number; slow: number; signal: number; macdColor?: string; signalColor?: string; histogramUpColor?: string; histogramDownColor?: string; style?: SubplotStyle };
   ema: { enabled: boolean; periods: number[] }; // Legacy - kept for compatibility
-  bollinger: { enabled: boolean; period: number; stdDev: number; upperColor?: string; middleColor?: string; lowerColor?: string; lineWidth?: number; fillEnabled?: boolean; fillColor?: string; fillOpacity?: number; sourceScriptId?: string };
+  bollinger: { enabled: boolean; period: number; stdDev: number; upperColor?: string; middleColor?: string; lowerColor?: string; lineWidth?: number; fillEnabled?: boolean; fillColor?: string; fillOpacity?: number };
   movingAverages: { enabled: boolean; lines: MAConfig[]; lineWidth?: number };
-  atr: { enabled: boolean; period: number; color?: string; style?: SubplotStyle; sourceScriptId?: string };
-  stochastic: { enabled: boolean; kPeriod: number; dPeriod: number; smooth: number; overbought: number; oversold: number; kColor?: string; dColor?: string; style?: SubplotStyle; sourceScriptId?: string };
+  atr: { enabled: boolean; period: number; color?: string; style?: SubplotStyle };
+  stochastic: { enabled: boolean; kPeriod: number; dPeriod: number; smooth: number; overbought: number; oversold: number; kColor?: string; dColor?: string; style?: SubplotStyle };
   volume: { enabled: boolean; upColor?: string; downColor?: string; style?: SubplotStyle };
   // New indicators
   williamsR: { enabled: boolean; period: number; overbought: number; oversold: number; color?: string; style?: SubplotStyle };
-  cci: { enabled: boolean; period: number; overbought: number; oversold: number; color?: string; style?: SubplotStyle; sourceScriptId?: string };
-  adx: { enabled: boolean; period: number; adxColor?: string; plusDIColor?: string; minusDIColor?: string; style?: SubplotStyle; sourceScriptId?: string };
-  roc: { enabled: boolean; period: number; color?: string; style?: SubplotStyle; sourceScriptId?: string };
-  vwap: { enabled: boolean; color?: string; lineWidth?: number; sourceScriptId?: string };
+  cci: { enabled: boolean; period: number; overbought: number; oversold: number; color?: string; style?: SubplotStyle };
+  adx: { enabled: boolean; period: number; adxColor?: string; plusDIColor?: string; minusDIColor?: string; style?: SubplotStyle };
+  roc: { enabled: boolean; period: number; color?: string; style?: SubplotStyle };
+  vwap: { enabled: boolean; color?: string; lineWidth?: number };
   ichimoku: { enabled: boolean; tenkanPeriod: number; kijunPeriod: number; senkouBPeriod: number; displacement: number; tenkanColor?: string; kijunColor?: string; cloudUpColor?: string; cloudDownColor?: string; chikouColor?: string; lineWidth?: number };
   parabolicSAR: { enabled: boolean; afStart: number; afStep: number; afMax: number; bullishColor?: string; bearishColor?: string; dotSize?: number };
   keltner: { enabled: boolean; emaPeriod: number; atrPeriod: number; multiplier: number; upperColor?: string; middleColor?: string; lowerColor?: string; lineWidth?: number };
@@ -175,22 +162,6 @@ export interface IndicatorConfig {
     lineWidth: number;
     zeroLine: boolean;
   }[];
-  // Custom Brue Scripts. Each entry is a placed *instance* of a saved script,
-  // not the script source itself. The recipe lives in brue_scripts (DB); this
-  // record holds the per-chart-instance state: a cached copy of the source
-  // (so headless rendering doesn't need a round-trip to fetch it), the
-  // current input() override values, and any visual style overrides. `inputs`
-  // maps input-id (first positional arg or id= kwarg of input()) to the value
-  // the user picked from the settings dialog. Empty `inputs` means "use
-  // defaults", which matches pre-instance behaviour and lets persisted records
-  // upgrade in place without migration.
-  customBrueScripts?: Record<string, {
-    enabled: boolean;
-    name: string;
-    code: string;
-    inputs?: Record<string, string | number | boolean>;
-    style?: { color?: string; lineWidth?: number };
-  }>;
 }
 
 /** Default indicator config with all 105 indicators initialized to disabled.
@@ -320,7 +291,6 @@ export const DEFAULT_INDICATOR_CONFIG: IndicatorConfig = {
   typicalPrice: { enabled: false },
   weightedClose: { enabled: false },
   gator: { enabled: false },
-  customBrueScripts: {},
 } as IndicatorConfig;
 
 /** Config with ALL indicators disabled, including the default EMA 20.

@@ -30,9 +30,6 @@ from lse_terminal.indicators import (  # noqa: F401
 # and the user's file loaded as "broken". Both imports now work.
 from lse_terminal.contracts.indicator import indicator  # noqa: E402, F401
 
-# Brue-language indicators (bundled .brue scripts in indicators/brue/)
-# register at import time like everything above, so the registry content
-# is deterministic and tests never depend on app-construction order.
-from lse_terminal.engine import brue_indicators as _brue_bridge  # noqa: E402
-
-_BRUE_BUNDLED_ERRORS = _brue_bridge.load_bundled()
+# The bundled script indicators are Pine Script files in indicators/pine/. They
+# are not in this registry: the page runs them beside the chart, and
+# lse_terminal.engine.user_indicators lists them (pine_specs).

@@ -26,10 +26,6 @@ interface RightToolbarProps {
     sessionsEnabled?: boolean;
     onSessionsToggle?: (enabled: boolean) => void;
     onHeatmapToggle?: (enabled: boolean) => void;
-    // Brue scripting editor toggle (default chart mode only)
-    brueEnabled?: boolean;
-    showBrueEditor?: boolean;
-    onBrueToggle?: () => void;
     // Bottom utility buttons (moved from left sidebar for cleaner desktop layout)
     activePanel?: 'watchlist' | 'news' | 'calendar' | null;
     onTogglePanel?: (panel: 'watchlist' | 'news' | 'calendar') => void;
@@ -686,13 +682,13 @@ function OptionsPDFPanel({ symbol }: { symbol?: string }) {
                     {/* Probability bar */}
                     <div className="mt-3 pt-2 border-t border-border/50">
                         <div className="flex justify-between text-[10px] mb-1.5">
-                            <span className="text-rose-400">↓ {((1 - (pdfData.prob_above || 0.5)) * 100).toFixed(0)}% Below</span>
-                            <span className="text-emerald-400">{((pdfData.prob_above || 0.5) * 100).toFixed(0)}% Above ↑</span>
+                            <span className="text-rose-400">↓ {((1 - (pdfData.prob_above ?? 0.5)) * 100).toFixed(0)}% Below</span>
+                            <span className="text-emerald-400">{((pdfData.prob_above ?? 0.5) * 100).toFixed(0)}% Above ↑</span>
                         </div>
                         <div className="h-2 bg-muted/30 rounded overflow-hidden flex">
                             <div
                                 className="bg-gradient-to-r from-rose-700 to-rose-500 h-full"
-                                style={{ width: `${(1 - (pdfData.prob_above || 0.5)) * 100}%` }}
+                                style={{ width: `${(1 - (pdfData.prob_above ?? 0.5)) * 100}%` }}
                             />
                             <div
                                 className="bg-gradient-to-r from-emerald-500 to-emerald-700 h-full flex-1"
@@ -778,7 +774,7 @@ const CROSSHAIR_STYLES = [
 // ============================================================================
 // MAIN RIGHT TOOLBAR
 // ============================================================================
-export default function RightToolbar({ currentSymbol, optionsPdfEnabled, onOptionsPdfToggle, heatmapEnabled, onHeatmapToggle, sessionsEnabled, onSessionsToggle, brueEnabled, showBrueEditor, onBrueToggle, activePanel, onTogglePanel, onOpenShortcuts, onShowAlertDialog, alertCount = 0, onOpenSettings, l2DepthOpen, onL2DepthToggle, showL2Depth, obProfileEnabled, onObProfileToggle, showObProfile, optionsFlowEnabled, onOptionsFlowToggle, showOptionsFlow, showFavoritesToolbar, onFavoritesToolbarToggle, crosshairStyle = 'standard', onCrosshairStyleChange }: RightToolbarProps) {
+export default function RightToolbar({ currentSymbol, optionsPdfEnabled, onOptionsPdfToggle, heatmapEnabled, onHeatmapToggle, sessionsEnabled, onSessionsToggle, activePanel, onTogglePanel, onOpenShortcuts, onShowAlertDialog, alertCount = 0, onOpenSettings, l2DepthOpen, onL2DepthToggle, showL2Depth, obProfileEnabled, onObProfileToggle, showObProfile, optionsFlowEnabled, onOptionsFlowToggle, showOptionsFlow, showFavoritesToolbar, onFavoritesToolbarToggle, crosshairStyle = 'standard', onCrosshairStyleChange }: RightToolbarProps) {
     const { user, signOut } = useAuth();
     const [theme, toggleTheme] = useTheme();
 
@@ -987,28 +983,6 @@ export default function RightToolbar({ currentSymbol, optionsPdfEnabled, onOptio
                         {optionsPdfEnabled ? 'Hide Predicted Price Overlay' : 'Show Predicted Price Overlay'}
                     </TooltipContent>
                 </Tooltip>
-
-                {/* Brue scripting editor toggle: opens a side panel where users can write
-                    custom indicators and overlays using the Brue scripting language.
-                    Only shown in default chart mode (not broker-demo). */}
-                {brueEnabled && (
-                    <Tooltip>
-                        <TooltipTrigger asChild>
-                            <button
-                                className={`w-12 h-12 flex items-center justify-center transition-all ${showBrueEditor
-                                    ? 'text-[#2962ff] bg-[#2962ff]/10 hover:bg-[#2962ff]/20'
-                                    : 'text-foreground/80 hover:text-foreground hover:bg-black/10 dark:hover:bg-white/10'
-                                    }`}
-                                onClick={onBrueToggle}
-                            >
-                                <Code2 className="h-6 w-6" />
-                            </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="left" className="text-xs">
-                            {showBrueEditor ? 'Close Brue Editor' : 'Open Brue Editor'}
-                        </TooltipContent>
-                    </Tooltip>
-                )}
 
                 {/* L2 Depth Panel toggle: shows order book depth for supported symbols
                     (ES, NQ, 6E futures). Moved here from the header toolbar to keep the

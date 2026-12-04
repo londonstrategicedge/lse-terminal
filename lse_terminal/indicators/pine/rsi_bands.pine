@@ -1,0 +1,5 @@
+//@version=6
+indicator("RSI with Bands", overlay = false)
+plot(ta.rsi(close, 14), "rsi", color = #38bdf8, linewidth = 2)
+hline(70, "Overbought", color = color.gray, linestyle = hline.style_dashed)
+hline(30, "Oversold", color = color.gray, linestyle = hline.style_dashed)

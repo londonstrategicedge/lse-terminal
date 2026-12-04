@@ -1,6 +1,6 @@
 """LSE Terminal: a free, open-source market research terminal by London Strategic Edge."""
 
-__version__ = "0.1.10"
+__version__ = "0.1.13"
 
 
 def __getattr__(name):

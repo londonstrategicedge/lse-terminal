@@ -17,12 +17,46 @@ def df():
 
 
 def test_pack_size():
-    # The full chart set: 27 originals + 76 from the reference chart library
-    # (see test_indicator_parity.py) + 12 bundled Brue-language
-    # indicators (indicators/brue/*.brue). Was 44: the 32 that exactly
-    # duplicated the Python pack were retired from the picker (one
-    # source of truth per indicator).
-    assert len(all_specs()) == 115
+    # The engine's own set: 27 originals + 76 from the reference chart library
+    # (see test_indicator_parity.py). The script indicators that come with
+    # the terminal are Pine Script files (indicators/pine/*.pine): the page
+    # runs them, so they are listed beside these by /api/indicators and are
+    # not in this registry (test_the_bundled_script_indicators below).
+    assert len(all_specs()) == 103
+
+
+BUNDLED = ["adaptive_ma_pack", "cci_zones", "ema_ribbon", "hma_wma_cross",
+           "klinger_oscillator", "kst_signal", "obv_trend", "order_blocks", "rsi_bands",
+           "sma_ribbon", "trend_strength", "tsi_signal", "zscore_pane"]
+
+
+def test_the_bundled_script_indicators(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from lse_terminal.engine.server import create_app
+    monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("LSE_API_KEY", raising=False)
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
+    listed = client.get("/api/indicators").json()
+    assert len(listed) == len(all_specs()) + len(BUNDLED)
+    assert [s["name"] for s in listed] == sorted(s["name"] for s in listed)
+    pine = {s["name"]: s for s in listed if s.get("kind") == "pine"}
+    assert sorted(pine) == ["pine_" + b for b in BUNDLED]
+    overlay = {"adaptive_ma_pack", "ema_ribbon", "hma_wma_cross", "order_blocks", "sma_ribbon"}
+    for b in BUNDLED:
+        s = pine["pine_" + b]
+        assert s["bundled"] is True and "file" not in s
+        assert s["source"].startswith("//@version=6\nindicator(")
+        assert s["overlay"] is (b in overlay), b
+        drawing = "box.new(" if b == "order_blocks" else "plot("
+        assert drawing in s["source"]
+    assert pine["pine_ema_ribbon"]["title"] == "EMA Ribbon"
+    # nothing is left of the old names, in the list or in the registry
+    assert not [s["name"] for s in listed if s["name"].startswith("brue_")]
+    assert not [s.name for s in all_specs() if s.name.startswith(("brue_", "pine_"))]
+    # and the engine does not compute one
+    r = client.get("/api/candles", params={"provider": "demo", "symbol": "DEMO:BTC", "timeframe": "1h",
+                                           "limit": 20, "indicators": "pine_ema_ribbon,sma"})
+    assert r.status_code == 200 and list(r.json()["indicators"]) == ["sma"]
 
 
 def test_every_indicator_computes_on_provider_data(df):

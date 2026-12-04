@@ -1,0 +1,39 @@
+//@version=6
+indicator("Adaptive MA Pack", overlay = true)
+
+// Kaufman's adaptive average: fast when the price moves in a line, slow when it chops.
+kama(float src, int len, int fast, int slow) =>
+    fastSC = 2.0 / (fast + 1)
+    slowSC = 2.0 / (slow + 1)
+    direction = math.abs(src - src[len])
+    volatility = math.sum(math.abs(src - src[1]), len)
+    er = volatility == 0 ? 0.0 : direction / volatility
+    sc = math.pow(er * (fastSC - slowSC) + slowSC, 2)
+    var float k = na
+    k := bar_index < len ? na : na(k[1]) ? src : k[1] + sc * (src - k[1])
+    k
+
+// Tillson's T3: six averages of averages, weighed by the volume factor.
+t3(float src, int len, float v) =>
+    e1 = ta.ema(src, len)
+    e2 = ta.ema(nz(e1), len)
+    e3 = ta.ema(nz(e2), len)
+    e4 = ta.ema(nz(e3), len)
+    e5 = ta.ema(nz(e4), len)
+    e6 = ta.ema(nz(e5), len)
+    c1 = -(v * v * v)
+    c2 = 3 * v * v + 3 * v * v * v
+    c3 = -6 * v * v - 3 * v - 3 * v * v * v
+    c4 = 1 + 3 * v + v * v * v + 3 * v * v
+    c1 * e6 + c2 * e5 + c3 * e4 + c4 * e3
+
+// McGinley Dynamic: an average that speeds up when the price runs away from it.
+mcginley(float src, int len) =>
+    var float md = na
+    md := na(md[1]) ? src : md[1] + (src - md[1]) / (len * math.pow(src / md[1], 4))
+    md
+
+plot(kama(close, 10, 2, 30), "kama10", color = #38bdf8, linewidth = 2)
+plot(ta.alma(close, 21, 0.85, 6), "alma21", color = #fbbf24, linewidth = 2)
+plot(t3(close, 21, 0.7), "t3_21", color = #c084fc, linewidth = 2)
+plot(mcginley(close, 14), "mcginley14", color = #34d399, linewidth = 2)

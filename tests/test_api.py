@@ -139,6 +139,50 @@ def test_offline_does_not_block_saving(client, tmp_path, monkeypatch):
                        json={"key": "lse_live_offline"}).status_code == 200
     cfg = json.loads((tmp_path / "config.json").read_text())
     assert cfg["lse_api_key"] == "lse_live_offline"
+    assert client.get("/api/config").json()["lse_key_verified"] is False
+    reopened = TestClient(create_app(), base_url="http://127.0.0.1")
+    assert reopened.get("/api/config").json()["lse_key_verified"] is False
+    monkeypatch.setattr(lse_mod, "verify_key", lambda k, timeout=8.0: (True, "ok"))
+    assert reopened.post("/api/config/lse_key", json={"key": "lse_live_offline"}).json()["verified"] is True
+    assert reopened.get("/api/config").json().get("lse_key_verified", True)
+    assert "lse_key_verified" not in json.loads((tmp_path / "config.json").read_text())
+
+
+@pytest.mark.parametrize(("path", "purpose"), [
+    ("/api/lse/databank", "Global Markets"), ("/api/options/underlyings", "options"),
+    ("/api/screener", "screener"), ("/api/economic-calendar", "calendar"),
+    ("/api/macro/catalog", "economic"), ("/api/lse/databank?source=cme", "CME"),
+    ("/api/lse/databank?source=nasdaq", "Nasdaq"),
+    ("/api/lse/databank?source=massive", "Massive"), ("/api/lse/databank?source=databento", "Databento"),
+])
+def test_disconnected_data_routes_name_the_requested_source(client, path, purpose):
+    reply = client.get(path)
+    assert reply.status_code == 409
+    if path.startswith("/api/lse/databank"):
+        assert reply.headers["X-LSE-Access"] == "key_missing"
+    assert purpose in reply.json()["detail"]
+    assert "API key" in reply.json()["detail"]
+
+
+@pytest.mark.parametrize(("status", "expected"), [(401, 401), (403, 403), (429, 429), (0, 502), (503, 502)])
+def test_catalogue_and_options_preserve_upstream_access_status(client, monkeypatch, status, expected):
+    from types import SimpleNamespace
+    from lse import LSEError
+    provider = client.app.state.registry.get("lse")
+    monkeypatch.setattr(provider, "configured", lambda: True)
+    def denied(*args, **kwargs):
+        raise LSEError(status, "Upstream response")
+    monkeypatch.setattr(provider, "_lse", lambda: SimpleNamespace(vault_meta=denied, datasets=denied))
+    monkeypatch.setattr(provider, "options_underlyings", denied)
+    monkeypatch.setattr(provider, "macro_catalog", denied)
+    monkeypatch.setattr(provider, "economic_calendar", denied)
+    monkeypatch.setattr(provider, "screener", denied)
+    for path in ("/api/lse/databank", "/api/lse/databank/catalog?dataset=fx", "/api/options/underlyings",
+                 "/api/macro/catalog", "/api/economic-calendar", "/api/screener"):
+        reply = client.get(path)
+        assert reply.status_code == expected, (path, reply.text)
+        assert reply.json()["detail"]
+
 
 
 def test_ws_streams_demo_ticks(client):

@@ -1,0 +1,7 @@
+//@version=6
+indicator("SMA Ribbon", overlay = true)
+plot(ta.sma(close, 10), "sma10", color = #38bdf8, linewidth = 2)
+plot(ta.sma(close, 20), "sma20", color = #fbbf24, linewidth = 2)
+plot(ta.sma(close, 50), "sma50", color = #c084fc, linewidth = 2)
+plot(ta.sma(close, 100), "sma100", color = #34d399, linewidth = 2)
+plot(ta.sma(close, 200), "sma200", color = #fb7185, linewidth = 2)

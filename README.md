@@ -7,7 +7,7 @@ You write the strategy in Python. The terminal backtests it on the full
 history, fits the models, and routes the orders. The model you talk to sees
 the same screen you do and works the same engine: it reads the chart, runs
 the backtest, edits the file, runs it again. The engine is a local Python
-process and nothing you write leaves your machine.
+process. Connecting a hosted assistant sends it the conversation and the workspace context you choose to share.
 
 **Workspace.** A Python editor where your strategy lives. `strategy.py` is
 the file the backtester and the live runner both use. Lookbacks are written
@@ -19,13 +19,11 @@ limit on local files. You can set a date range, run walk-forward folds or
 Monte Carlo resamples, and add commission and slippage. You get the trade
 list, the equity curve, drawdown, Sharpe, Sortino, VaR and time in market.
 
-**Assistant.** A model with access to the engine. It can pull candles and
-economic series, run backtests, build ML datasets and train models, read
-your positions and fills, open research papers, run Python and edit files in
-the workspace. It also sees the chart you have open. By default it uses the
-model we host, through your key. If you have Claude, Codex, Gemini, Kimi,
-Qwen, Copilot or OpenCode installed, the app connects them to the same tools
-over MCP and you use your own subscription.
+**Assistant.** DeepSeek V4.1 Flash and GLM 5.3 Flash use your Backtesting IDE balance
+and hosted workspace. Open the model picker to connect your IDE account, add an
+API key or link a self-hosted OpenAI-compatible model. Personal connections can
+use the terminal's research tools and backtest included strategies locally.
+Claude and ChatGPT agent subscriptions are also available in the picker.
 
 **Models.** GARCH(1,1), Kalman filter, hidden Markov regimes, LSTM forecasts
 and an autoencoder for anomaly detection. They fit on the dataset in view
@@ -36,12 +34,13 @@ ETFs, commodities, futures, indices, rates and volatility; options chains
 and options flow; economic series and release calendars; the US Treasury
 curve; papers from NBER, BIS, the Fed and the ECB. Other sources come in
 through the same adapter layer: a connected broker's prices can be charted
-and traded, and a strategy can attach any series as alternative data with
-`use NAME`, from economic releases to your own imports.
+and traded, and a strategy can read any series as alternative data by its
+name (`data["NAME"]`), from economic releases to your own imports.
 
-**Execution.** Orders go through
-[Brue Connect](https://github.com/londonstrategicedge/brue/blob/main/BRUE_CONNECT.md),
-the broker kit that ships with Brue. Each broker has an adapter,
+**Execution.** Orders go through Brue Connect, the broker kit in this
+repository's `brueconnect` folder
+([its guide](https://github.com/londonstrategicedge/brue/blob/main/BRUE_CONNECT.md)).
+Each broker has an adapter,
 a small program on your computer. Your broker keys are kept on your
 computer, handed only to that adapter and never sent to London Strategic
 Edge. The terminal comes with the LSE demo account and adapters for the
@@ -59,17 +58,42 @@ a sandbox that can read data and nothing else.
 one monitor and the workspace on another. The app remembers where each
 window was and reopens it there.
 
-**Brue.** You can also write indicators and entry rules in
-[Brue](https://github.com/londonstrategicedge/brue), a small language that
-runs on a Python engine.
+**Pine Script.** In chat, ask for a drawing on the current chart or name an
+instrument and interval. For example, ask “Mark yesterday’s high and low on
+EUR/USD 15m” or “Box the last 20 completed candles and show the range in a
+table.” The assistant writes an editable Pine indicator and applies it to the
+chart. Open **Pine source** in the reply to inspect or edit it. Ask for a change
+such as “Make that box teal” to revise the study.
 
-## Key
+In the demo terminal, **Open chart** returns to the saved instrument, interval
+and studies. **Copy chart link** reopens that view in the same terminal
+profile on this computer. The chart loads prices through your connected data
+provider. You can also write or paste indicators in the Pine editor. Pine
+Script is a trademark of TradingView, Inc.
 
-One free key from https://londonstrategicedge.com/data. It unlocks the data
-feed and the demo account. It is saved in
-`~/.config/lse-terminal/config.json` and only ever sent to
-api.londonstrategicedge.com. Sign out deletes it and disconnects the demo
-account.
+## Market data keys
+
+Open Markets for a Global Markets preview with recent candles and prices updating
+up to twice per second. The key field and **How do I get a key?** guide appear
+at the top of every page until you connect. A Global Markets key serves the data
+in that plan. For paid CME Group or Nasdaq data, select the exchange listing or
+add its key under **Connections → Exchange feeds**.
+[Manage your LSE API keys](https://londonstrategicedge.com/data#api)
+
+Connect Databento, Massive or a broker in **Connections**. Its instruments appear below the LSE markets in the sidebar. Open a source, choose a market and click a symbol to chart it. The chart shows the time of the latest price received. Rithmic opens the order book for the selected contract.
+
+For historical downloads, open **Workspace → Import market data** and choose LSE,
+Massive or Databento. The desktop app checks available historical products with
+your provider and saves the selected records to your local data library. For
+Databento, a $0 sample applies to the displayed schema and sample date. The app
+checks the price for your exact request and asks before a paid transfer.
+Each Massive or Databento import supports up to 10 million rows. Large archives
+use temporary space on the drive containing My Data and can be previewed a page at a time.
+
+Massive and Databento connections send the key directly from your computer to
+the selected provider. Workspace imports keep keys in memory by default.
+**Remember on this Windows account** saves an encrypted copy for that Windows
+user. Disconnecting the provider removes its saved key.
 
 ## Install
 
@@ -79,32 +103,41 @@ the background and installs them the next time it opens.
 
 ## From source
 
-You need Python 3.10 or newer and Node 20 or newer.
+You need Python 3.10 or newer to run the engine. Use Node 22.12 or newer for the frontend and desktop builds.
 
 ```
 git clone https://github.com/londonstrategicedge/lse-terminal.git
-git clone https://github.com/londonstrategicedge/brue.git
 cd lse-terminal
 python -m venv .venv
-.venv/bin/pip install -e ../brue -e ".[dev]"
+.venv/bin/pip install -e ".[dev]"
 .venv/bin/lset
 ```
 
-`brue` holds the Brue language and Brue Connect, the broker kit. Without the
-clone, `pip install -e ".[dev]"` takes the same from PyPI (`brue-language`).
-If an earlier setup left a `brue-connect` folder next to this one, remove it
-and run `.venv/bin/pip uninstall brue-connect`, so the Brue Connect inside
-Brue is the one used.
+Brue Connect, the broker kit the terminal reaches every broker through, is
+the `brueconnect` folder of this repository and ships in the terminal's own
+package. If an earlier setup left a `brue-connect` folder next to this one,
+remove it; if it installed `brue-connect` or `brue-language` into the same
+environment, run `.venv/bin/pip uninstall brue-connect brue-language`, so
+the Brue Connect in this repository is the one used.
 
-`lset` starts the engine and opens the terminal in a browser tab. Tests:
-`.venv/bin/python -m pytest tests/`, and the screen's own checks with
-`for f in tests/test_*.mjs; do node "$f"; done`.
+`lset` starts the engine and opens the terminal in a browser tab.
+To run the chart and engine tests, install the frontend dependencies and
+generate the chart reference data first.
+
+```sh
+npm ci --prefix frontend
+node tests/gen_ts_truth.mjs
+.venv/bin/python -m pytest tests/
+node --test tests/test_*.mjs tests/test_*.cjs
+```
+
+Set `BRUE_KIT_TESTS` to the tests directory of a Brue checkout to include
+the broker adapter compatibility suite.
 
 The installers are built with `desktop/build-mac.sh` and
 `desktop/build-win.ps1`. `build-win.ps1` uses the Python given by `-Python`,
-which must be 3.11.9 with this package, Brue (`pip install -e ../brue -e .`)
-and PyInstaller installed; it checks those inputs first
-(`desktop/release_build_guard.py`).
+which must be 3.11.9 with this package (`pip install -e .`) and PyInstaller
+installed. Install `desktop/windows-freeze-requirements.txt` into the build environment before running it.
 
 ## Files
 

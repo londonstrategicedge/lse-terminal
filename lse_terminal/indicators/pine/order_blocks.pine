@@ -1,0 +1,49 @@
+//@version=6
+indicator("Order blocks", overlay=true, max_boxes_count=50)
+lookback = input.int(12, "Breakout lookback", minval=2, maxval=200)
+keep = input.int(6, "Maximum zones", minval=1, maxval=40)
+bull = input.color(#159C89, "Bullish zone")
+bear = input.color(#CD5469, "Bearish zone")
+
+// A confirmed close breaks the preceding range. The last opposite candle
+// inside that range supplies the zone, including its wicks.
+priorHigh = ta.highest(high[1], lookback)
+priorLow = ta.lowest(low[1], lookback)
+var int downBar = na
+var float downHigh = na
+var float downLow = na
+var int upBar = na
+var float upHigh = na
+var float upLow = na
+var box[] zones = array.new_box()
+var int[] directions = array.new_int()
+
+if barstate.isconfirmed
+    // A close through the far edge ends a zone at that bar.
+    if array.size(zones) > 0
+        for i = 0 to array.size(zones) - 1
+            zone = array.get(zones, i)
+            direction = array.get(directions, i)
+            if direction != 0
+                box.set_right(zone, bar_index)
+                if (direction == 1 and close < box.get_bottom(zone)) or (direction == -1 and close > box.get_top(zone))
+                    array.set(directions, i, 0)
+    if bar_index >= lookback and close > priorHigh and close > open and not na(downBar) and bar_index - downBar <= lookback
+        array.push(zones, box.new(downBar, downHigh, bar_index, downLow, border_color=bull, bgcolor=color.new(bull, 82)))
+        array.push(directions, 1)
+        downBar := na
+    if bar_index >= lookback and close < priorLow and close < open and not na(upBar) and bar_index - upBar <= lookback
+        array.push(zones, box.new(upBar, upHigh, bar_index, upLow, border_color=bear, bgcolor=color.new(bear, 82)))
+        array.push(directions, -1)
+        upBar := na
+    if array.size(zones) > keep
+        box.delete(array.shift(zones))
+        array.shift(directions)
+    if close < open
+        downBar := bar_index
+        downHigh := high
+        downLow := low
+    if close > open
+        upBar := bar_index
+        upHigh := high
+        upLow := low

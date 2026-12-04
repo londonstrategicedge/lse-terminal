@@ -309,8 +309,11 @@ const TERMS_FNS = ['isBrokerSource', 'brokerTermsOf', 'termsWithheld', 'termsByH
   assert.ok(turn.indexOf('await brokerRowsFresh()') < turn.indexOf('pushWorkspace()'));
   assert.match(turn, /const shotWithheld = aiCaptureWithheld\(brokerPicker\.rows, state\.provider,/);
   assert.match(turn, /if \(!shotWithheld && window\.lseShell && window\.lseShell\.capture\)/);
-  const hosted = src.slice(src.indexOf('async function lseSend('), src.indexOf('messages: [{ role: "system", content: aiContext() }]'));
-  assert.match(hosted, /await brokerRowsFresh\(\);\s*const r = await fetch\("\/api\/assistant"/);
+  const send = src.slice(src.indexOf('async function modelSend('), src.indexOf('async function pollStrategy('));
+  const fresh = send.indexOf('await brokerRowsFresh()');
+  const context = send.indexOf('aiContext()');
+  const transmit = send.indexOf('await fetch("/api/models/chat"');
+  assert.ok(fresh >= 0 && context > fresh && transmit > context);
 }
 {
   // A stop the broker trails, from the broker's row to what the assistants
@@ -397,7 +400,7 @@ const TERMS_FNS = ['isBrokerSource', 'brokerTermsOf', 'termsWithheld', 'termsByH
   const moving = ['/api/broker/order', '/api/broker/order/pending', '/api/broker/order/cancel',
                   '/api/broker/close', '/api/broker/modify'];
   const allowed = new Set(['tpbOrder', 'acdClosePart', 'acdCloseFull', 'acdModifyFromChart',
-                           'acdCancelOrder', 'tpxPlacePending', 'acdSend', 'acdCloseSend']);
+                           'acdCancelOrder', 'isPersonalChart', 'tpxPlacePending', 'acdSend', 'acdCloseSend']);
   const fnAt = (index) => {
     const head = src.lastIndexOf('\nasync function ', index);
     const head2 = src.lastIndexOf('\nfunction ', index);

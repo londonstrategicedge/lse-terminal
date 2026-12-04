@@ -2,6 +2,8 @@
    types, OHLC legend. Vanilla JS on purpose; the richer React workspace
    replaces this later, speaking to exactly the same /api endpoints. */
 
+// The order ticket manages these built-in trading accounts.
+const BUILT_IN_BROKERS = new Set(["lse-hosted", "lse-sim", "paper", "paper-fast"]);
 const TF_SECONDS = { "1s": 1, "30s": 30,
                      "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
                      "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800 };
@@ -25,6 +27,8 @@ function catalogInstrument(symbol, bySymbol) {
     ? bySymbol.get(name) : state.instruments.find((item) => item.symbol === name);
   const exact = lookup(symbol);
   if (exact || state.provider !== "lse") return exact;
+  const venue = typeof exchangeBooks !== "undefined" && exchangeBooks.lookup(symbol);
+  if (venue) return venue;
   const canonical = LSE_SAVED_SYMBOLS[symbol];
   const item = canonical && lookup(canonical);
   return item ? { ...item, symbol } : undefined;
@@ -34,7 +38,7 @@ const state = {
   // The active rail tab decides the provider: MARKETS = "lse" (live data,
   // needs the free API key), BACKTEST / MY DATA = "userdata" (imported
   // files). There is no user-facing source dropdown.
-  provider: null, providers: [], lseConfigured: false, indicatorSpecs: [],
+  provider: null, providers: [], lseConfigured: false, lseKeyStatus: "loading", indicatorSpecs: [],
   groupsOpen: {},                  // sidebar folders the user expanded
   groupShown: {},                  // rows revealed so far per opened folder
   hosted: false,                   // hosted web terminal: no local subprocesses
@@ -89,8 +93,8 @@ function oneLine(text) {
    the desktop app, Chrome and Edge. A browser without it gets a password box
    back, so what is typed is never shown (its own manager may then offer to
    save, as before). No name; the ignore marks password manager extensions
-   read; copy and cut of what it holds are refused, as a password box
-   refuses them; a paste is taken. The input, for chaining. */
+   read. The LSE key entry supports ordinary clipboard editing. Other
+   secrets accept paste and keep their password-style copy protection. */
 function csSecretBox(inp) {
   const masked = typeof CSS !== "undefined" && !!CSS.supports && CSS.supports("-webkit-text-security", "disc");
   inp.type = masked ? "text" : "password";
@@ -104,7 +108,26 @@ function csSecretBox(inp) {
   inp.setAttribute("data-lpignore", "true");
   inp.setAttribute("data-bwignore", "");
   inp.setAttribute("data-form-type", "other");
-  for (const t of ["copy", "cut", "dragstart"]) inp.addEventListener(t, (e) => e.preventDefault());
+  const block = (event) => event.preventDefault();
+  inp.addEventListener("dragstart", block);
+  function copySelection(event) {
+    event.preventDefault();
+    if (!event.isTrusted || !event.clipboardData) return;
+    const { selectionStart, selectionEnd } = inp;
+    if (selectionStart === selectionEnd) return;
+    // Chromium would otherwise put the masking dots on the clipboard.
+    event.clipboardData.setData("text/plain", inp.value.slice(selectionStart, selectionEnd));
+    if (event.type === "cut" && !inp.readOnly) {
+      // Native deletion keeps Cut in the text field's undo history.
+      if (!document.execCommand("delete")) {
+        inp.setRangeText("", selectionStart, selectionEnd, "start");
+        inp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteByCut" }));
+      }
+    }
+  }
+  const copy = inp.dataset.keyClipboard === "true" ? copySelection : block;
+  inp.addEventListener("copy", copy);
+  inp.addEventListener("cut", copy);
   return inp;
 }
 let statusMessage = "", pricePollError = "";
@@ -253,26 +276,71 @@ function savePriceCache() {
 const themeVar = (name, fallback) =>
   getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 
-// Kept for the backtest equity curve, which is still a lightweight-charts
-// instance. The price chart is the ported LSE engine (see pushToChart).
-const chartOpts = () => ({
-  layout: { background: { color: themeVar("--bg", "#212121") },
-            textColor: themeVar("--dim", "#8b8e94"),
-            attributionLogo: false },
-  grid: { vertLines: { color: themeVar("--hover", "#1a1c1f") },
-          horzLines: { color: themeVar("--hover", "#1a1c1f") } },
-  timeScale: { timeVisible: true, secondsVisible: false, borderColor: themeVar("--edge", "#26282c") },
-  rightPriceScale: { borderColor: themeVar("--edge", "#26282c") },
-  crosshair: { mode: 0 },
-  autoSize: true,
-});
+function terminalTextTheme(hideCursor = false) {
+  const background = themeVar("--bg", "#212121");
+  const foreground = themeVar("--text", "#e6e8ea");
+  return { background, foreground, cursor: hideCursor ? background : foreground,
+           selectionBackground: themeVar("--edge", "#26282c") };
+}
+
+// Palette fields can be updated on a live Lightweight Charts instance
+// without resetting its logical range or per-interval time labels.
+function chartSurfaceOptions() {
+  const grid = themeVar("--terminal-chart-grid", themeVar("--hover", "#1a1c1f"));
+  const borderColor = themeVar("--terminal-chart-divider", themeVar("--edge", "#26282c"));
+  return {
+    layout: {
+      background: { color: themeVar("--terminal-chart-bg", themeVar("--bg", "#212121")) },
+      textColor: themeVar("--terminal-chart-axis", themeVar("--dim", "#8b8e94")),
+      attributionLogo: false,
+    },
+    grid: { vertLines: { color: grid }, horzLines: { color: grid } },
+    timeScale: { borderColor },
+    rightPriceScale: { borderColor },
+  };
+}
+
+function chartOpts() {
+  const surface = chartSurfaceOptions();
+  return { ...surface, timeScale: { ...surface.timeScale, timeVisible: true, secondsVisible: false },
+           crosshair: { mode: 0 }, autoSize: true };
+}
 
 /* ---------- data loading ---------- */
 
-function indicatorQuery() {
+// A Pine Script indicator (spec.kind "pine", with its script in spec.source)
+// is run in the page, by the chart, on the chart's own bars: the engine is
+// never asked to compute one, and the chart is handed the script instead.
+// The script indicators that come with the terminal were Brue scripts named
+// brue_<name>; they are Pine Script now, pine_<name>. What a person had picked
+// or starred under the old name stays picked and starred under the new one.
+function renamedIndicator(i) {
+  if (!i || typeof i.name !== "string" || !i.name.startsWith("brue_")) return i;
+  const now = "pine_" + i.name.slice(5);
+  return (state.indicatorSpecs || []).some((s) => s.name === now) ? { ...i, name: now, params: {} } : i;
+}
+function isPineIndicator(name) {
+  return (state.indicatorSpecs || []).some((s) => s.name === name && s.kind === "pine");
+}
+function pineScriptsForChart() {
+  const specs = state.indicatorSpecs || [];
+  const out = [];
+  for (const i of state.activeIndicators || []) {
+    const s = specs.find((x) => x.name === i.name && x.kind === "pine");
+    if (s) out.push({ id: s.name, name: s.title || s.name, source: s.source });
+  }
+  // The same array while nothing changed: pushToChart runs on every tick, and
+  // the chart reads a new array as a new set of scripts.
+  const key = out.map((p) => p.id + "\u0001" + p.name + "\u0001" + p.source).join("\u0002");
+  const me = pineScriptsForChart;
+  if (key !== me.key || !me.held) { me.key = key; me.held = out; }
+  return me.held;
+}
+
+function indicatorQuery(active = state.activeIndicators) {
   // "sma:length=50,rsi:length=14" - the engine's _parse_indicators format
   // (params ; separated). No params = registry defaults, same as before.
-  return state.activeIndicators.map((i) => {
+  return active.filter((i) => !isPineIndicator(i.name)).map((i) => {
     const ps = Object.entries(i.params || {});
     return i.name + (ps.length ? ":" + ps.map(([k, v]) => `${k}=${v}`).join(";") : "");
   }).join(",");
@@ -291,7 +359,13 @@ function saveShellState() {
     // silently wipe the stored railWidgets. Re-arm and wait instead; the
     // load is an engine-local read, so this settles within a tick or two.
     if (typeof rw !== "undefined" && rw && !rw.loaded) { saveShellState(); return; }
-    fetch("/api/workspace/shell", {
+    writeShellState().catch(() => {});
+  }, 500);
+}
+
+async function writeShellState() {
+  if (typeof rw !== "undefined" && rw && !rw.loaded) throw new Error("Workspace settings are still loading.");
+  const response = await fetch("/api/workspace/shell", {
       method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         activeIndicators: state.activeIndicators,
@@ -303,8 +377,8 @@ function saveShellState() {
         // desktop engine, so a new name would 404 on every frozen build.
         railWidgets: (typeof rw !== "undefined" && rw) ? rw.list : [],
       }),
-    }).catch(() => { /* session state; next change retries */ });
-  }, 500);
+    });
+  if (!response.ok) throw new Error("Could not save applied indicators.");
 }
 
 /* ---------- the chart ---------- */
@@ -346,6 +420,7 @@ function chartFailReason(detail) {
 function chartNoteText(n) {
   const what = `${n.symbol} (${n.timeframe})`;
   if (n.kind === "fail") {
+    if (!n.symbol) return { title: "Could not load the exchange catalogue", detail: chartFailReason(n.detail), retry: true };
     return { title: `Could not load ${what} from ${n.source}`,
              detail: chartFailReason(n.detail), retry: true };
   }
@@ -389,7 +464,7 @@ function chartNotePaint() {
     b.id = "chart-retry";
     b.type = "button";
     b.textContent = "Retry";
-    b.onclick = () => loadChart();
+    b.onclick = () => state.symbol ? loadChart() : switchProvider(state.provider);
     el.appendChild(b);
   }
 }
@@ -596,6 +671,7 @@ function chartPushDigits() {
 
 function pushToChart() {
   if (!window.LSEChart || !state.candleData) return;
+  if (typeof ChatPython !== "undefined") ChatPython.sync(state,pushToChart);
   // Bars that arrive by another road end a failure note: the tick tape
   // builds from live trades even after its history request failed.
   if (state.candleData.length && chartNoteState.kind
@@ -606,8 +682,11 @@ function pushToChart() {
     timeframe: state.timeframe,
     candles: state.candleData,
     chartType: state.chartType,
-    trades: state.trades || [],
+    // Trades the assistant marked belong to the instrument they were made on.
+    trades: state.chatTrades?.symbol === state.symbol ? state.chatTrades.marks : state.trades || [],
     engineIndicators: state.engineIndicators || {},
+    pineScripts: pineScriptsForChart(),
+    selectedPineId,
     quote: state.quotes[state.symbol] || null,
   };
   const digits = chartDigitsPayload();
@@ -637,13 +716,26 @@ function activeGridSymbol() {
   return st.panelSymbols[st.activePanel] || state.symbol;
 }
 
+function revealAssistantRail() {
+  // The trading ticket and depth panel can stay open together.
+  if ($("ai-rail")?.classList.contains("collapsed")) $("air-expand").click();
+}
+
 function updateWindowTitle() {
   // The native title bar mirrors the open chart:
   // pair + timeframe instead of the bare app name. Electron forwards
   // document.title to the OS title bar; browser tabs get it for free.
   // The instrument's display name rides between symbol and timeframe,
   // same source as the sidebar labels.
+  if (typeof guestMarkets !== "undefined" && !state.hosted && !state.lseConfigured && marketsMainShowing() && marketsWantsPreview()) {
+    guestMarkets.sync();
+    return;
+  }
   const shown = activeGridSymbol() || state.symbol;
+  tpxSyncInstrumentContext();
+  paintPersonalChartFeed();
+  if (typeof exchangeBooks !== "undefined") exchangeBooks.sync(shown);
+  if (typeof depthMap !== "undefined") depthMap.sync(shown);
   if (!shown) return;   // pre-login / pre-instrument state: keep the app name
   const inst = catalogInstrument(shown);
   document.title = `${shown}${inst && inst.name ? " · " + inst.name : ""} ${state.timeframe} · LSE Terminal`;
@@ -654,7 +746,7 @@ function updateWindowTitle() {
 function recoverUnavailableSymbol(detail) {
   // Only a confirmed missing-history response retires a saved selection.
   // Aliases absent from today's live catalogue still work through the API.
-  if (state.provider !== "lse" || !/\[404\].*has no candle data/i.test(String(detail))) return false;
+  if (state.provider !== "lse" || state.lsePrimaryMarket || !/\[404\].*has no candle data/i.test(String(detail))) return false;
   const old = state.symbol;
   const fallback = state.instruments.find((item) => item.symbol !== old);
   if (!fallback) return false;
@@ -662,19 +754,125 @@ function recoverUnavailableSymbol(detail) {
   state.watchlists.lse = (state.watchlists.lse || []).filter((symbol) => symbol !== old);
   saveShellState();
   renderWatchlist();
+  // The box and the chart name the same instrument again, and the change is said: a mistyped name used to
+  // leave its own letters in the box over another instrument's chart.
+  if ($("symbol")) $("symbol").value = state.symbol;
+  status(`${old} has no price history here; showing ${state.symbol}`);
   if (typeof tpbFollowChart === "function") tpbFollowChart(state.symbol);
   connectStream();
   return true;
 }
 
-async function loadChart() {
-  if (!state.provider || !state.symbol) return;
+function isPersonalChart(provider = state.provider) {
+  return ["databento", "massive", "rithmic"].includes(provider);
+}
+
+function personalChartFeed() {
+  const key = `${state.provider}|${state.symbol}|${state.timeframe}`;
+  if (!state.personalChart || state.personalChart.key !== key) {
+    const old = state.personalChart;
+    const sameInstrument = old?.key.startsWith(`${state.provider}|${state.symbol}|`);
+    state.personalChart = {key, live: new Map(), history: [],
+      stream: sameInstrument ? old.stream : "Connecting live prices…",
+      last: sameInstrument ? old.last : null, detail: ""};
+  }
+  return state.personalChart;
+}
+
+function paintPersonalChartFeed() {
+  const el = $("chart-feed");
+  if (!el) return;
+  el.hidden = !isPersonalChart() || !state.symbol;
+  const last = el.hidden ? null : personalChartFeed().last;
+  if (typeof personalMarkets !== "undefined") {
+    personalMarkets.sidebarPrice(state.provider, state.symbol,
+      last ? {price:fmtQuote(state.symbol, last.price), time:last.time} : null);
+  }
+  if (el.hidden) return;
+  const feed = personalChartFeed();
+  const time = last ? new Date(last.time).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "";
+  const recent = last && Date.now() - last.time < 30000;
+  const kind = state.provider === "massive" ? "Provider snapshot" : "Last trade";
+  const price = last?.bid != null ? `Bid ${fmtQuote(state.symbol, last.bid)} / Ask ${fmtQuote(state.symbol, last.ask)}`
+    : last ? fmtQuote(state.symbol, last.price) : "";
+  const live = last
+    ? `${kind}${recent ? "" : " (not recent)"} ${price} · ${time}`
+    : "";
+  const priceNode = $("chart-feed-price"), messageNode = $("chart-feed-status");
+  const label = [chartSourceName(state.provider), live].filter(Boolean).join(" · ");
+  const detail = [feed.stream, feed.detail].filter(Boolean).join(" · ");
+  const text = detail ? " · " + detail : "";
+  if ((last || (state.candleKey === feed.key && state.lastBar)) && typeof personalMarkets !== "undefined") {
+    personalMarkets.rememberChart(state.provider, state.symbol, state.timeframe);
+  }
+  if (priceNode.textContent !== label) priceNode.textContent = label;
+  if (messageNode.textContent !== text) messageNode.textContent = text;
+}
+
+function renderPersonalCandles(feed) {
+  const joined = new Map(feed.history.map(bar => [bar.time, bar]));
+  for (const [time, live] of feed.live) {
+    const history = joined.get(time);
+    joined.set(time, history ? {...history, close: live.close,
+      high: Math.max(history.high, live.high), low: Math.min(history.low, live.low)} : live);
+  }
+  state.candleData = [...joined.values()].sort((a, b) => a.time - b.time).slice(-5000);
+  state.lastBar = state.candleData.at(-1) || null;
+  state.candleKey = feed.key;
+}
+
+function applyPersonalTrade(tick, time) {
+  const feed = personalChartFeed();
+  if (!time || time > 8.64e15 || !Number.isFinite(tick.price)) return;
+  feed.last = {time, price: tick.price};
+  if (Number.isFinite(tick.bid) && Number.isFinite(tick.ask) && tick.ask >= tick.bid) {
+    feed.last.bid = tick.bid; feed.last.ask = tick.ask;
+  }
+  feed.stream = "";
+  const seconds = TF_SECONDS[state.timeframe] || 3600;
+  const offset = seconds === 604800 ? 345600 : 0; // Monday UTC
+  const bucket = Math.floor((time / 1000 - offset) / seconds) * seconds + offset;
+  const current = feed.live.get(bucket);
+  const volume = Number.isFinite(tick.volume) && tick.volume >= 0 ? tick.volume : 0;
+  feed.live.set(bucket, current ? {...current, close: tick.price,
+    high: Math.max(current.high, tick.price), low: Math.min(current.low, tick.price),
+    volume: current.volume + volume}
+    : {time: bucket, open: tick.price, high: tick.price, low: tick.price, close: tick.price, volume});
+  if (feed.live.size > 5000) feed.live.delete(feed.live.keys().next().value);
+  if (!state.lastBar || bucket > state.lastBar.time) {
+    state.lastBar = feed.live.get(bucket);
+    state.candleData = [...state.candleData.slice(-4999), state.lastBar];
+  } else if (bucket === state.lastBar.time) {
+    const live = feed.live.get(bucket);
+    const last = state.lastBar;
+    state.lastBar = {...last, close: live.close,
+      high: Math.max(last.high, live.high), low: Math.min(last.low, live.low),
+      volume: feed.history.at(-1)?.time === bucket ? last.volume : live.volume};
+    state.candleData = [...state.candleData.slice(0, -1), state.lastBar];
+  } else renderPersonalCandles(feed);
+  state.candleKey = feed.key;
+  if (chartNoteState.kind) chartNote("", "");
+  paintPersonalChartFeed();
+  pushToChart();
+}
+
+async function loadChart(prepared = null) {
+  if (!state.provider || !state.symbol || (state.provider === "lse" && !state.lseConfigured)) return;
   // Sequence the loads: rapid symbol/timeframe switches can finish out of
   // order, and a slow older response landing last would paint the previous
   // instrument's candles under the new title. Only the newest load may win.
   const seq = (state.loadSeq = (state.loadSeq || 0) + 1);
   // What this load is for, to compare with what the bars in hand are of.
   const want = `${state.provider}|${state.symbol}|${state.timeframe}`;
+  const current = () => seq === state.loadSeq && want === `${state.provider}|${state.symbol}|${state.timeframe}`;
+  const ownFeed = isPersonalChart() ? personalChartFeed() : null;
+  state.personalHistoryRequest?.abort();
+  const historyRequest = ownFeed ? new AbortController() : null;
+  state.personalHistoryRequest = historyRequest;
+  if (ownFeed) {
+    ownFeed.detail = "Loading history…";
+    paintPersonalChartFeed();
+  }
   updateWindowTitle();
   // trade ticket header follows the symbol immediately, not on the next tick
   if (typeof tpxUpdateQuote === "function") try { tpxUpdateQuote(); } catch (e) { /* panel absent */ }
@@ -712,50 +910,70 @@ async function loadChart() {
     `&limit=5000&indicators=${encodeURIComponent(indicatorQuery())}`;
   // A fetch that throws (the engine is not answering) is a failed load like
   // any other. Uncaught, it left "loading X…" in the header for good.
-  let res = null, down = "";
-  try { res = await fetch(url); } catch (e) { down = String((e && e.message) || e); }
-  if (seq !== state.loadSeq) return; // superseded while in flight
-  if (!res || !res.ok) {
-    let detail = res ? res.status : `the Terminal's engine did not answer (${down})`;
-    if (res) try { detail = (await res.json()).detail || detail; } catch (e) { /* keep status */ }
-    if (seq !== state.loadSeq) return; // a delayed failure cannot replace a newer selection
-    if (recoverUnavailableSymbol(detail)) return loadChart();
-    if (seq === state.loadSeq) {
-      status(`error: ${detail}`);
-      // One failure is not the source's: the engine answers 400 when an
-      // INDICATOR could not be computed over bars the source did return. If
-      // the bars in hand are this very chart's (an indicator was just added
-      // or edited), they are still right and stay; the header says why.
-      if (res && res.status === 400 && state.candleKey === want) return;
-      // Otherwise the bars in hand belong to whatever loaded last: another
-      // instrument, or this one before the source failed. They leave the
-      // screen, and the tick path with them: onTick builds on state.lastBar,
-      // so left in place the next tick of the NEW symbol was drawn onto the
-      // OLD symbol's last bar.
-      state.candleData = [];
-      state.engineIndicators = {};
-      state.lastBar = null;
-      state.candleKey = "";
-      pushToChart();
-      // And the chart area says why, in the source's words, with a Retry:
-      // one line in the header over a blank chart told nobody what to do.
-      if (typeof chartNote === "function") chartNote("fail", detail);
+  let res, data, detail;
+  const deadline = historyRequest ? setTimeout(() => historyRequest.abort(), 30000) : null;
+  try {
+    res = prepared?.key === want && prepared.indicators === indicatorQuery()
+      ? prepared.response : await fetch(url, historyRequest ? {signal: historyRequest.signal} : undefined);
+    if (!current()) return;
+    try { data = await res.json(); }
+    catch { detail = res.ok ? "The Terminal received an unreadable history response." : res.status; }
+    if (!res.ok) detail = data?.detail || detail || res.status;
+    else if (!Array.isArray(data?.candles) || data.candles.some(row => !Array.isArray(row) ||
+        row.length < 5 || !row.slice(0, 5).every(Number.isFinite))) {
+      detail ||= "The Terminal received an invalid history response.";
     }
+  } catch (error) {
+    detail = error.name === "AbortError" ? "The history request timed out."
+      : `the Terminal's engine did not answer (${error.message || error})`;
+  } finally {
+    if (deadline !== null) clearTimeout(deadline);
+    if (historyRequest && state.personalHistoryRequest === historyRequest) state.personalHistoryRequest = null;
+  }
+  if (!current()) return;
+  if (detail) {
+    if (!ownFeed && recoverUnavailableSymbol(detail)) return loadChart();
+    status(`error: ${detail}`);
+    if (ownFeed) {
+      ownFeed.detail = "History unavailable · " + chartFailReason(detail);
+      paintPersonalChartFeed();
+      if (!state.candleData.length) chartNote("fail", detail);
+      return;
+    }
+    if (res?.status === 400 && state.candleKey === want) return;
+    state.candleData = [];
+    state.engineIndicators = {};
+    state.lastBar = null;
+    state.candleKey = "";
+    pushToChart();
+    if (typeof chartNote === "function") chartNote("fail", detail);
     return;
   }
-  const data = await res.json();
-  if (seq !== state.loadSeq) return; // superseded while parsing
 
-  // Volume is carried on the candle now: the pro engine renders its own volume
-  // pane from this field, where the classic view uses a separate series.
-  state.candleData = (data.candles || []).map(([t, o, h, l, c, v]) =>
-    ({ time: t, open: o, high: h, low: l, close: c, volume: v }));
+  const bars = data.candles.map(([time, open, high, low, close, volume]) =>
+    ({time, open, high, low, close, volume}));
+  if (ownFeed) {
+    ownFeed.history = bars;
+    ownFeed.detail = bars.length ? "" : "No historical candles";
+    renderPersonalCandles(ownFeed);
+    paintPersonalChartFeed();
+  } else state.candleData = bars;
   // Python-computed indicators (built-ins and the user's own) ride along and
   // are drawn by the chart as precomputed series.
   state.engineIndicators = data.indicators || {};
   state.candleKey = want;
   pushToChart();
   state.lastBar = state.candleData[state.candleData.length - 1] || null;
+  if (state.lastBar && state.provider === "lse" && !state.hosted &&
+      want === `${state.provider}|${state.symbol}|${state.timeframe}`) {
+    if (exchangeBooks.split(state.symbol)) {
+      exchangeBooks.rememberChart(state.symbol, state.timeframe);
+    } else if (!state.lsePrimaryMarket) {
+      try {
+        localStorage.setItem(GLOBAL_CHART_KEY, JSON.stringify({symbol: state.symbol, interval: state.timeframe}));
+      } catch { /* Chart preferences are optional. */ }
+    }
+  }
   // However many bars came back is what the source has now. A page shorter
   // than the 5000 asked for is an honest answer and is drawn as it is. Only
   // NO bars at all gets a word in the chart area, and not on the tick tape,
@@ -793,6 +1011,7 @@ function visibleWatchSymbols() {
   // data-live="0" rows are history-only datasets: polling them burns plan
   // quota on symbols the board can never have.
   for (const row of list.querySelectorAll('.wrow[data-symbol]:not([data-live="0"])')) {
+    if (row.dataset.source && row.dataset.source !== state.provider) continue;
     const r = row.getBoundingClientRect();
     if (r.bottom >= box.top && r.top <= box.bottom) out.push(row.dataset.symbol);
   }
@@ -819,6 +1038,7 @@ function acceptPriceTime(symbol, time) {
    websocket ticks are fresher and repainting a 1s-old poll price over them
    would make the row flicker backwards. */
 function paintBoardPrice(r) {
+  if (r?.quote_state && typeof exchangeBooks !== "undefined") { exchangeBooks.receiveQuote(r); return; }
   if (!r || r.price == null || r.symbol === state.symbol) return;
   const time = sourcePriceTime(r.ts);
   if (!acceptPriceTime(r.symbol, time)) return;
@@ -848,6 +1068,9 @@ const PRICE_POLL_INTERVAL_MS = 3000;
 let pricePollBusy = false, pricePollNextAt = 0, pricePollTimer = null;
 let pricePollProvider = state.provider, pricePollKeyGeneration = 0;
 const pricePollBudgets = new Map();
+function boardNeedsQuote(s) {
+  return s !== state.symbol || (typeof exchangeBooks !== "undefined" && exchangeBooks.split(s));
+}
 function syncPricePollBudget() {
   if (pricePollProvider === state.provider) return;
   pricePollBudgets.set(pricePollProvider, { nextAt: pricePollNextAt, error: pricePollError });
@@ -991,7 +1214,7 @@ async function priceDeskPrices(provider, symbols, maxAgeMs) {
       priceDesk.waiting.push(w);
     });
   }
-  const rows = have().filter(Boolean).map((e) => e.row);
+  const rows = have().filter(Boolean).map((e) => e.row).filter((r) => r.price != null);
   return fed || rows.length ? rows : null;
 }
 
@@ -1033,7 +1256,7 @@ function priceDeskPump(provider) {
     const want = priceDeskWanted(provider);
     if (!want.length) return;
     const carried = provider === state.provider && !document.hidden &&
-      visibleWatchSymbols().some((s) => s !== state.symbol);
+      visibleWatchSymbols().some(boardNeedsQuote);
     const wait = priceGateWait(provider);
     if (!carried && !pricePollBusy && wait <= 0) {
       try {
@@ -1050,14 +1273,14 @@ function priceDeskPump(provider) {
 
 async function pollPrices() {
   syncPricePollBudget();
-  if (document.hidden || pricePollBusy) return;
+  if (document.hidden || pricePollBusy || (state.provider === "lse" && !state.lseConfigured)) return;
   const shared = priceGateWait(state.provider);
   const wait = Math.max(pricePollNextAt - performance.now(), shared);
   if (wait > 0) {
     // Another window asked last: tell it what this one shows, so its next
     // call prices these rows too.
     if (shared > 0) {
-      priceDeskTell(state.provider, visibleWatchSymbols().filter((s) => s !== state.symbol));
+      priceDeskTell(state.provider, visibleWatchSymbols().filter(boardNeedsQuote));
     }
     // Render/scroll primes and the interval share one trailing attempt.
     if (pricePollTimer === null) pricePollTimer = setTimeout(() => {
@@ -1065,7 +1288,7 @@ async function pollPrices() {
     }, wait);
     return;
   }
-  const syms = visibleWatchSymbols().filter((s) => s !== state.symbol);
+  const syms = visibleWatchSymbols().filter(boardNeedsQuote);
   if (!syms.length) return;
   if (pricePollTimer !== null) { clearTimeout(pricePollTimer); pricePollTimer = null; }
   pricePollBusy = true;
@@ -1098,25 +1321,68 @@ async function pollPrices() {
 }
 
 function connectStream() {
-  if (state.ws) { state.ws.close(); state.ws = null; }
-  const syms = [state.symbol].filter(Boolean);
-  if (!syms.length) return;
+  const old = state.ws;
+  state.ws = null;
+  old?.close();
+  clearInterval(state.personalStreamWatch);
+  if (!state.symbol || (state.provider === "lse" && !state.lseConfigured)) return;
+  const {provider, symbol} = state;
+  const own = isPersonalChart(provider);
+  const watches = () => state.provider === provider && state.symbol === symbol && state.ws === ws;
+  const report = message => {
+    if (own) {
+      personalChartFeed().stream = message;
+      paintPersonalChartFeed();
+    }
+  };
+  report("Connecting live prices…");
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${API_PREFIX}/api/ws` +
-    `?provider=${encodeURIComponent(state.provider)}&symbols=${encodeURIComponent(syms.join(","))}`);
+    `?provider=${encodeURIComponent(provider)}&symbols=${encodeURIComponent(symbol)}`);
+  state.ws = ws;
+  let ended = false, opened = false;
+  const started = Date.now();
+  ws.onopen = () => {
+    if (!watches()) return;
+    opened = true;
+    report(provider === "massive" ? "Waiting for a provider snapshot…" : "Waiting for a live trade…");
+  };
   ws.onmessage = (ev) => {
-    // Ticks queued on a replaced stream (old provider/symbol set) must not
-    // paint prices or extend candles after the switch.
-    if (state.ws !== ws) return;
-    const m = JSON.parse(ev.data);
+    if (!watches()) return;
+    let m;
+    try { m = JSON.parse(ev.data); } catch { return; }
     if (m.type === "error") {
-      // "does not stream" is a capability, not a fault; stay quiet.
-      if (!/does not stream/i.test(m.message || "")) status(`stream: ${m.message}`);
+      ended = true;
+      if (own) {
+        const error = m.message || "The provider declined live prices.";
+        const recovery = typeof personalMarkets !== "undefined" && personalMarkets.showDatasetDeclined(provider, symbol, error);
+        report(recovery || error);
+      }
+      else if (!/does not stream/i.test(m.message || "")) status(`stream: ${m.message}`);
       return;
     }
-    if (m.type === "tick") onTick(m);
+    if (m.type === "tick" && m.symbol === symbol && Number.isFinite(m.price)) onTick(m);
   };
-  ws.onclose = () => { if (state.ws === ws) state.ws = null; };
-  state.ws = ws;
+  ws.onerror = () => {
+    if (watches() && own) {
+      ended = true;
+      report("Live prices could not connect.");
+    }
+  };
+  ws.onclose = () => {
+    if (!watches()) return;
+    state.ws = null;
+    if (!ended) report("Live prices disconnected.");
+  };
+  if (own) state.personalStreamWatch = setInterval(() => {
+    if (state.provider !== provider || state.symbol !== symbol) {
+      clearInterval(state.personalStreamWatch);
+      return;
+    }
+    if (watches() && !ended && Date.now() - started >= 30000 && !personalChartFeed().last) {
+      report(!opened ? "Live prices have not connected."
+        : provider === "massive" ? "No provider snapshots received yet." : "No live trades received yet.");
+    } else paintPersonalChartFeed();
+  }, 5000);
 }
 
 function onTick(t) {
@@ -1142,6 +1408,8 @@ function onTick(t) {
   // nothing for the shell to fan.)
   // All rows of the symbol (WATCHLIST + its folder), same as paintBoardPrice.
   for (const cell of document.querySelectorAll(`.wrow[data-symbol="${CSS.escape(t.symbol)}"] .wprice`)) {
+    // Venue rows show the exchange bid (or the one available side). Chart candles still follow trades.
+    if (typeof exchangeBooks !== "undefined" && exchangeBooks.split(t.symbol)) break;
     cell.textContent = fmtQuote(t.symbol, t.price);
     cell.classList.remove("stale");
     cell.classList.toggle("up", prev !== undefined && t.price >= prev);
@@ -1151,6 +1419,7 @@ function onTick(t) {
     if (sc && q) sc.textContent = spreadText(t.symbol, q);
   }
   if (t.symbol !== state.symbol) return;
+  if (isPersonalChart()) { applyPersonalTrade(t, time); return; }
   if (state.timeframe === "tick") {
     // No lastBar guard here: a quiet symbol can open with an EMPTY tick
     // history (nothing in the replay window), and the tape must still
@@ -1202,28 +1471,79 @@ function paramSummary(item, spec) {
   return shown.length ? " " + shown.join("/") : "";
 }
 
+// Selection belongs to the applied study, across its plots, labels and panes.
+let selectedPineId = null;
+
+function selectPine(id) {
+  if (id && !state.activeIndicators.some(i => i.name === id && isPineIndicator(id))) return;
+  if (selectedPineId === id) return;
+  selectedPineId = id;
+  renderActiveIndicators();
+  pushToChart();
+}
+
+function removeAppliedIndicator(item, grouped = false) {
+  if (!state.activeIndicators.includes(item)) return false;
+  const pine = isPineIndicator(item.name);
+  state.activeIndicators = state.activeIndicators.filter(i => grouped ? engineLabel(i) !== engineLabel(item) : i !== item);
+  renderActiveIndicators();
+  renderIndicatorList();
+  if (pine) pushToChart();
+  else loadChart();
+  saveShellState();
+  return true;
+}
+
 function renderActiveIndicators() {
   const wrap = $("ind-active");
-  wrap.innerHTML = "";
+  if (!state.activeIndicators.some(i => i.name === selectedPineId)) selectedPineId = null;
+  wrap.replaceChildren();
   for (const item of state.activeIndicators) {
-    const spec = state.indicatorSpecs.find((s) => s.name === item.name);
+    const spec = state.indicatorSpecs.find(s => s.name === item.name);
+    const title = spec?.title || item.name;
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.title = "Customise " + (spec ? spec.title : item.name);
-    chip.textContent = (spec ? spec.title : item.name) + paramSummary(item, spec);
-    chip.onclick = () => openIndicatorConfig(item, chip);
+    if (spec?.kind === "pine") {
+      const selected = selectedPineId === item.name;
+      chip.classList.toggle("selected", selected);
+      chip.dataset.pineId = item.name;
+      const name = document.createElement("button");
+      name.type = "button";
+      name.className = "pine-name";
+      name.textContent = title;
+      name.setAttribute("aria-label", "Select " + title);
+      name.setAttribute("aria-pressed", String(selected));
+      name.onclick = () => {
+        selectPine(item.name);
+        wrap.querySelector(`[data-pine-id="${CSS.escape(item.name)}"] .pine-name`)?.focus({preventScroll:true});
+      };
+      chip.append(name);
+      if (selected) {
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.className = "pine-edit";
+        edit.textContent = "Edit Pine";
+        edit.setAttribute("aria-label", "Edit Pine Script for " + title);
+        edit.onclick = () => editAppliedPine(spec);
+        chip.append(edit);
+      }
+    } else {
+      chip.title = "Customise " + title;
+      chip.textContent = title + paramSummary(item, spec);
+      chip.onclick = () => openIndicatorConfig(item, chip);
+    }
     const x = document.createElement("button");
-    x.textContent = "×";
-    x.title = "Remove";
-    x.onclick = (e) => {
+    x.type = "button";
+    x.className = "chip-remove";
+    x.textContent = selectedPineId === item.name ? "Remove" : "×";
+    x.title = "Remove " + title + " from chart";
+    x.setAttribute("aria-label", x.title);
+    x.onclick = e => {
       e.stopPropagation();
-      state.activeIndicators = state.activeIndicators.filter((i) => i !== item);
-      renderActiveIndicators();
-      loadChart();
-      saveShellState();
+      removeAppliedIndicator(item);
     };
-    chip.appendChild(x);
-    wrap.appendChild(chip);
+    chip.append(x);
+    wrap.append(chip);
   }
 }
 
@@ -1265,10 +1585,11 @@ function renderIndicatorList() {
     row.className = "ind-row" + (active ? " active" : "");
     row.innerHTML =
       `<span class="ind-check">${active ? "&#10003;" : ""}</span>` +
-      `<span class="ind-title">${s.title}</span>` +
+      `<span class="ind-title"></span>` +
       `<button class="ind-star${isFav ? " fav" : ""}" title="${isFav ? "Unfavourite" : "Favourite: pins it to the top"}">${isFav ? "&#9733;" : "&#9734;"}</button>` +
       `<span class="ind-tag">${s.overlay ? "overlay" : "pane"}</span>` +
       (active ? `<button class="ind-gear" title="Parameters">&#9998;</button>` : "");
+    row.querySelector(".ind-title").textContent = s.title;
     row.onclick = () => {
       const cur = state.activeIndicators.find((i) => i.name === s.name);
       if (cur) {
@@ -1282,6 +1603,7 @@ function renderIndicatorList() {
       saveShellState();
     };
     const gear = row.querySelector(".ind-gear");
+    if (gear && s.kind === "pine") gear.title = "Edit Pine Script";
     if (gear) gear.onclick = (e) => {
       e.stopPropagation();
       openIndicatorConfig(active, row);
@@ -1305,12 +1627,17 @@ function renderIndicatorList() {
 // by the registry; the engine re-validates on every request).
 function openIndicatorConfig(item, anchor) {
   const spec = state.indicatorSpecs.find((s) => s.name === item.name);
+  if (spec?.kind === "pine") {
+    selectPine(spec.name);
+    editAppliedPine(spec);
+    return;
+  }
   if (!spec || !Object.keys(spec.params || {}).length) {
     status(`${item.name} has no parameters`);
     return;
   }
   const cfg = $("ind-cfg");
-  cfg.innerHTML = `<div class="cfg-title">${spec.title}</div>` +
+  cfg.innerHTML = `<div class="cfg-title"></div>` +
     Object.entries(spec.params).map(([k, p]) => {
       const cur = (item.params && item.params[k] !== undefined) ? item.params[k] : p.default;
       const step = p.type === "int" ? 1 : "any";
@@ -1320,6 +1647,7 @@ function openIndicatorConfig(item, anchor) {
     }).join("") +
     `<div class="modal-row"><button class="modal-ok" id="cfg-apply">Apply</button>` +
     `<button id="cfg-reset">Defaults</button><button id="cfg-close">Close</button></div>`;
+  cfg.querySelector(".cfg-title").textContent = spec.title;
   cfg.classList.remove("hidden");
   positionPanel(cfg, anchor);
   $("cfg-apply").onclick = () => {
@@ -1385,13 +1713,13 @@ function setupIndicatorPanel() {
 /* Starred instruments of the ACTIVE source (state.watchlists, keyed by
    provider name: "lse", "broker:<id>", ...). Order = order starred. */
 const WL_FAV_GROUP = "\u2605watchlist"; // groupsOpen key; cannot collide with a category name
-function wlFavs() { return state.watchlists[state.provider] || []; }
-function wlIsFav(sym) { return wlFavs().includes(sym); }
-function wlToggleFav(sym) {
-  const list = wlFavs().slice();
+function wlFavs(provider = state.provider) { return state.watchlists[provider] || []; }
+function wlIsFav(sym, provider) { return wlFavs(provider).includes(sym); }
+function wlToggleFav(sym, provider = state.provider) {
+  const list = wlFavs(provider).slice();
   const i = list.indexOf(sym);
   if (i >= 0) list.splice(i, 1); else list.push(sym);
-  state.watchlists[state.provider] = list;
+  state.watchlists[provider] = list;
   saveShellState();
   renderWatchlist();
 }
@@ -1408,12 +1736,89 @@ function escHtml(s) {
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// Global futures and the index they track share an image. Venue-qualified
+// contracts have their own identity. Include only verified catalogue symbols.
+const LSE_UNDERLYING_ART = new Map([
+  ["NASDAQ100.F", "nasdaq.webp"], ["MICRONASDAQ100.F", "nasdaq.webp"], ["NDX.IDX", "nasdaq.webp"],
+  ["SP500.F", "sp-500.svg"], ["MICROSP500.F", "sp-500.svg"], ["SPX.IDX", "sp-500.svg"],
+  ["DOW.F", "dow-30.svg"], ["DJI.IDX", "dow-30.svg"],
+  ["RUSSELL2000.F", "russell-2000.svg"], ["RUT.IDX", "russell-2000.svg"],
+  ["GOLD.F", "gold.webp"], ["SILVER.F", "silver.webp"],
+  ["COPPER.F", "copper.webp"], ["PLATINUM.F", "platinum.webp"], ["PALLADIUM.F", "palladium.webp"],
+  ["CRUDEOIL.F", "oil.webp"], ["BRENT.F", "oil.webp"], ["NATGAS.F", "natural-gas.webp"],
+  ["GASOLINE.F", "gasoline.svg"], ["HEATINGOIL.F", "heating-oil.svg"],
+  ["SOYBEANS.F", "soybeans.webp"], ["CORN.F", "corn.webp"], ["WHEAT.F", "wheat.webp"],
+  ["LIVECATTLE.F", "cattle.webp"], ["LEANHOGS.F", "hogs.svg"],
+  ["US2Y.F", "treasury.svg"], ["US5Y.F", "treasury.svg"],
+  ["US10Y.F", "treasury.svg"], ["US30Y.F", "treasury.svg"],
+  ["AUDUSD.F", "aud-usd.webp"], ["CADUSD.F", "cad-usd.webp"], ["CHFUSD.F", "chf-usd.webp"],
+  ["EURUSD.F", "eur-usd.webp"], ["GBPUSD.F", "gbp-usd.webp"], ["JPYUSD.F", "jpy-usd.webp"],
+  ["MXNUSD.F", "mxn-usd.webp"], ["NZDUSD.F", "nzd-usd.webp"],
+  ["BTC/USD", "bitcoin.webp"], ["ETH/USD", "ether.webp"], ["USD-RATES", "us.png"],
+]);
+
+// An outright can use its underlying's artwork across contract rolls.
+// Spreads, options and unrecognised products keep the exchange mark.
+const CME_UNDERLYINGS = new Map([
+  ["NQ", "NASDAQ100.F"], ["MNQ", "NASDAQ100.F"], ["ES", "SP500.F"], ["MES", "SP500.F"],
+  ["YM", "DOW.F"], ["MYM", "DOW.F"], ["RTY", "RUSSELL2000.F"], ["M2K", "RUSSELL2000.F"],
+  ["GC", "GOLD.F"], ["MGC", "GOLD.F"], ["1OZ", "GOLD.F"], ["SI", "SILVER.F"], ["SIL", "SILVER.F"],
+  ["HG", "COPPER.F"], ["MHG", "COPPER.F"], ["PL", "PLATINUM.F"], ["PA", "PALLADIUM.F"],
+  ["CL", "CRUDEOIL.F"], ["MCL", "CRUDEOIL.F"], ["BZ", "BRENT.F"], ["NG", "NATGAS.F"], ["MNG", "NATGAS.F"],
+  ["HO", "HEATINGOIL.F"], ["RB", "GASOLINE.F"], ["ZC", "CORN.F"], ["ZS", "SOYBEANS.F"],
+  ["ZW", "WHEAT.F"], ["KE", "WHEAT.F"], ["LE", "LIVECATTLE.F"], ["HE", "LEANHOGS.F"],
+  ["ZT", "US2Y.F"], ["ZF", "US5Y.F"], ["ZN", "US10Y.F"], ["TN", "US10Y.F"],
+  ["ZB", "US30Y.F"], ["UB", "US30Y.F"], ["6A", "AUDUSD.F"], ["6B", "GBPUSD.F"],
+  ["6C", "CADUSD.F"], ["6E", "EURUSD.F"], ["6J", "JPYUSD.F"], ["6M", "MXNUSD.F"],
+  ["6N", "NZDUSD.F"], ["6S", "CHFUSD.F"], ["M6E", "EURUSD.F"], ["M6B", "GBPUSD.F"],
+  ["MJY", "JPYUSD.F"], ["M6A", "AUDUSD.F"], ["QM", "CRUDEOIL.F"], ["QG", "NATGAS.F"],
+  ["XC", "CORN.F"], ["XW", "WHEAT.F"], ["XK", "SOYBEANS.F"], ["GF", "LIVECATTLE.F"],
+  ["BTC", "BTC/USD"], ["MBT", "BTC/USD"], ["ETH", "ETH/USD"], ["MET", "ETH/USD"],
+  ["SR3", "USD-RATES"], ["SR1", "USD-RATES"], ["ZQ", "USD-RATES"],
+]);
+function cmeUnderlying(symbol) {
+  const contract = /^CME:([A-Z0-9]+?)[FGHJKMNQUVXZ](?:\d{1,2}|\d{4})$/.exec(symbol);
+  return contract ? CME_UNDERLYINGS.get(contract[1]) : undefined;
+}
+
+// The global instrument list uses the legacy symbol map where available. For
+// missing stock and ETF art, look up the actual listing on the public catalogue.
+// Namespaced instruments take their own venue's identity, even on the watchlist.
+function instrumentLogo(ins, map, dark, lse = true, allowLookup = true) {
+  const symbol = String(ins.symbol || "");
+  const theme = dark ? "dark" : "light";
+  if (lse && symbol.startsWith("CME:")) {
+    const art = LSE_UNDERLYING_ART.get(cmeUnderlying(symbol));
+    return art ? "/assets/markets/underlyings/" + art : "/assets/markets/cme-globe.svg";
+  }
+  if (lse && symbol.startsWith("NASDAQ:")) {
+    const bare = symbol.slice(7);
+    return ins.photo?.[theme] || map?.[bare]?.[theme] ||
+      (allowLookup ? "/api/logos/listing?market=nasdaq&theme=" + theme + "&symbol=" + encodeURIComponent(bare) : "");
+  }
+  if (lse && ins.photo?.[theme]) return ins.photo[theme];
+  const kind = String(ins.category || ins.dataset || "").toLowerCase();
+  if (lse && (!kind || ["futures", "indices", "index"].includes(kind))) {
+    const qualified = kind === "futures" && !symbol.endsWith(".F") ? symbol + ".F" : symbol;
+    const art = LSE_UNDERLYING_ART.get(LSE_SAVED_SYMBOLS[qualified] || qualified);
+    if (art) return "/assets/markets/underlyings/" + art;
+  }
+  const mapped = map?.[symbol]?.[theme];
+  if (mapped) return String(mapped);
+  if (lse && allowLookup && /^(stocks?|etfs?)$/i.test(ins.category || ins.dataset || "")) {
+    const market = ins.listing_market || "us_stocks";
+    const ticker = market === "us_stocks" ? symbol : symbol.replace(/\.(UK|CA|EU)$/, "");
+    return "/api/logos/listing?market=" + encodeURIComponent(market) + "&theme=" + theme + "&symbol=" + encodeURIComponent(ticker);
+  }
+  return "";
+}
+
 /* One sidebar row as markup. `ins` is the instrument as the source sent it;
    `o` carries what the caller worked out (logo address, monogram, price and
    spread text, the row's flags). Nothing from `ins` reaches the string
    unescaped. */
 function wlRowHtml(ins, o) {
-  const sym = escHtml(ins.symbol);
+  const sym = escHtml(ins.displaySymbol || ins.symbol);
   const name = escHtml(ins.name);
   return `<span class="wlogo">` +
     (o.logo ? `<img src="${escHtml(o.logo)}" alt="" loading="lazy" onerror="this.remove()">` : "") +
@@ -1444,10 +1849,75 @@ function wlCutNote(shown, total, limit) {
   return "";
 }
 
+let watchSearch, lseSidebarItems, lseSidebarLogos = {}, lseSidebarPending;
+let sidebarSelection = 0;
+
+function loadLseSidebar(force = false) {
+  if (lseSidebarPending || (!force && lseSidebarItems)) return lseSidebarPending;
+  const revision = state.lseConnectionRevision;
+  lseSidebarPending = Promise.all([
+    fetch("/api/instruments?provider=lse&all_current=true").then(r => {
+      if (!r.ok) throw new Error("Could not load LSE instruments.");
+      return r.json();
+    }),
+    fetch("/api/logos?provider=lse").then(r => r.ok ? r.json() : {}).catch(() => ({})),
+  ]).then(([items, logos]) => {
+    if (revision !== state.lseConnectionRevision) return;
+    lseSidebarItems = items;
+    lseSidebarLogos = logos;
+  }).catch(() => {
+    if (revision === state.lseConnectionRevision) lseSidebarItems ||= [];
+  }).finally(() => {
+    lseSidebarPending = null;
+    if (state.provider !== "userdata") renderWatchlist();
+  });
+  return lseSidebarPending;
+}
+
+async function selectMarketsInstrument(provider, symbol, item, selection) {
+  const token = selection ?? ++sidebarSelection;
+  if (token !== sidebarSelection) return;
+  if (state.provider === provider) {
+    const current = state.providerReady;
+    if (current) await current.catch(() => {});
+    if (token === sidebarSelection && provider === state.provider) return setSymbol(symbol, false, item);
+    return;
+  }
+  if (provider === "lse" && state.lseConfigured && exchangeBooks.split(symbol)) {
+    sessionStorage.setItem("lse-directory-pick", symbol);
+    return switchProvider("lse");
+  }
+  if (!isBrokerSource(provider)) state.lastDataProvider = provider;
+  return switchProvider(provider, {symbol, item, interval:state.timeframe});
+}
+
+async function searchMarketListings(query, provider, signal) {
+  const requests = [];
+  // The LSE sidebar already holds every current vault and European instrument.
+  if (provider !== "lse" || !(lseSidebarItems || state.instruments).length) {
+    const params = new URLSearchParams({provider, query, limit: 100});
+    requests.push(fetch("/api/instruments?" + params, {signal}).then(r => {
+      if (!r.ok) throw new Error("Instrument search failed");
+      return r.json();
+    }));
+  }
+  if (provider === "lse" && !state.hosted) requests.push(exchangeBooks.search(query));
+  return (await Promise.all(requests)).flat();
+}
+
 function renderWatchlist() {
   renderConnBar();
   const el = $("watchlist");
+  const focused = el.contains(document.activeElement) ? document.activeElement : null;
+  const scroll = el.scrollTop;
   el.innerHTML = "";
+  const search = $("market-search-input");
+  if (search) {
+    $("market-search").hidden = state.provider === "userdata";
+    watchSearch ||= MarketSearch.controller(search, $("market-search-clear"), el,
+      renderWatchlist, () => state.provider === "userdata" ? "userdata" : "lse", searchMarketListings);
+    watchSearch.resetSource();
+  }
   if (state.provider === "userdata") {
     // The user's data always shows as the managed library tree: add,
     // folders, rename, delete, drag; clicking a dataset charts it.
@@ -1484,8 +1954,16 @@ function renderWatchlist() {
   // grouped and ordered (see loadInstruments), so folders emerge from one
   // pass; state.groupsOpen remembers what the user opened until the
   // provider changes.
+  const lseActive = state.provider === "lse";
+  const lseItems = lseSidebarItems || (lseActive ? state.instruments : []);
+  if (!lseActive && !state.hosted) loadLseSidebar();
+  const finishSidebar = () => {
+    if (!state.hosted && typeof personalMarkets !== "undefined") personalMarkets.sidebar(el);
+    el.scrollTop = scroll;
+    if (focused?.isConnected) focused.focus({preventScroll:true});
+  };
   const groups = [];
-  for (const ins of state.instruments) {
+  for (const ins of lseItems) {
     const cat = ins.category || "Other";
     if (!groups.length || groups[groups.length - 1].cat !== cat) {
       groups.push({ cat, items: [] });
@@ -1502,41 +1980,57 @@ function renderWatchlist() {
   // starred instrument looks identical in both places (logo, symbol, name,
   // price, spread) and the star is the only difference: filled on a
   // starred row, shown on hover otherwise. The star's click never charts.
+  const guest = !state.lseConfigured && !state.hosted;
   const wrow = (ins) => {
     const row = document.createElement("div");
-    row.className = "wrow" + (ins.symbol === state.symbol ? " active" : "");
+    const selected = guest ? guestMarkets.selected() : state.symbol;
+    row.className = "wrow" + (lseActive && ins.symbol === selected ? " active" : "");
     row.dataset.symbol = ins.symbol;
+    row.dataset.source = "lse";
     // live === false: a history-only dataset (chartable archive, no feed).
     // Labeled instead of showing a dash that reads like a broken price,
     // and excluded from the price poll (visibleWatchSymbols).
     const hist = ins.live === false;
     if (hist) row.dataset.live = "0";
-    const lg = state.logos[ins.symbol];
     // A cache-seeded price renders dimmed until the first live update
     // (paintBoardPrice/onTick strip the class); no cache and no price
     // keeps the old dash.
-    const stale = state.staleFromCache && state.staleFromCache.has(ins.symbol);
-    const fav = wlIsFav(ins.symbol);
+    const stale = lseActive && state.staleFromCache && state.staleFromCache.has(ins.symbol);
+    const fav = wlIsFav(ins.symbol, "lse");
     // The markup comes from wlRowHtml, which escapes everything the source
     // supplied (symbol, name, logo address): see escHtml.
+    const logo = instrumentLogo(ins, lseActive ? state.logos : lseSidebarLogos, dark, true, !guest);
     row.innerHTML = wlRowHtml(ins, {
-      logo: lg ? String(dark ? lg.dark : lg.light) : "",
+      logo,
       initial: logoInitial(ins), hist, stale, fav,
-      price: state.prices[ins.symbol] ? fmtQuote(ins.symbol, state.prices[ins.symbol]) : "–",
-      spread: spreadText(ins.symbol, state.quotes[ins.symbol]),
+      price: lseActive && state.prices[ins.symbol] ? fmtQuote(ins.symbol, state.prices[ins.symbol]) : "–",
+      spread: lseActive ? spreadText(ins.symbol, state.quotes[ins.symbol]) : "",
     });
-    row.onclick = () => setSymbol(ins.symbol);
-    row.querySelector(".wstar").onclick = (e) => { e.stopPropagation(); wlToggleFav(ins.symbol); };
+    if (guest || !lseActive) row.querySelector(".wpricecol")?.remove();
+    if (guest || !lseActive) {
+      row.tabIndex = 0;
+      row.onkeydown = e => { if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); row.click(); } };
+    } else if (state.provider === "lse" && typeof exchangeBooks !== "undefined" && exchangeBooks.split(ins.symbol)) exchangeBooks.drawQuote(row);
+    row.onclick = () => selectMarketsInstrument("lse", ins.symbol, ins);
+    row.querySelector(".wstar").onclick = (e) => { e.stopPropagation(); wlToggleFav(ins.symbol, "lse"); };
     return row;
   };
-  // WATCHLIST: the active source's starred instruments, first group in the
-  // sidebar, open by default. Verified saved LSE spellings reuse canonical
+  if (watchSearch?.draw(lseItems, wrow)) {
+    finishSidebar();
+    wlWireGrow([]);
+    setTimeout(pollPrices, 50);
+    return;
+  }
+  // The LSE watchlist stays at the top, including on a connected-source chart.
+  // It is open by default. Verified saved LSE spellings reuse canonical
   // metadata while keeping their own names for charts, quotes and the ticket.
   // Unknown names remain hidden; no instrument metadata is invented.
   {
-    const favs = wlFavs();
-    const bySym = new Map(state.instruments.map((i) => [i.symbol, i]));
-    const items = favs.map((sy) => catalogInstrument(sy, bySym)).filter(Boolean);
+    const favs = wlFavs("lse");
+    const bySym = new Map(lseItems.map((i) => [i.symbol, i]));
+    const items = favs.map(sy => bySym.get(sy) || exchangeBooks.lookup(sy) ||
+      (LSE_SAVED_SYMBOLS[sy] && bySym.has(LSE_SAVED_SYMBOLS[sy])
+        ? {...bySym.get(LSE_SAVED_SYMBOLS[sy]), symbol:sy} : null)).filter(Boolean);
     const open = state.groupsOpen[WL_FAV_GROUP] !== false;
     const head = document.createElement("div");
     head.className = "wgroup wgroup-fav";
@@ -1548,8 +2042,7 @@ function renderWatchlist() {
   }
   // A page of a bigger catalog says so, above the folders it is a page of.
   {
-    const note = wlCutNote(state.instruments.length, state.instrumentsTotal || 0,
-                           state.provider === "lse" ? 0 : 5000);
+    const note = wlCutNote(lseItems.length, lseActive ? state.instrumentsTotal || 0 : 0, 0);
     if (note) {
       const n = document.createElement("div");
       n.className = "wnote";
@@ -1557,31 +2050,63 @@ function renderWatchlist() {
       el.appendChild(n);
     }
   }
-  for (const g of groups) {
-    const open = !!state.groupsOpen[g.cat];
-    const head = document.createElement("div");
-    head.className = "wgroup";
-    // the folder name is the source's own category text: escaped
-    head.innerHTML = `<span class="wcaret">${open ? "▾" : "▸"}</span>` +
-      `${escHtml(g.cat)}<span class="wcount">${g.items.length}</span>`;
+  function folder(key, label, items, nested = false) {
+    const open = !!state.groupsOpen[key];
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "wgroup wl-folder" + (nested ? " wl-region" : "");
+    head.setAttribute("aria-expanded", String(open));
+    head.innerHTML = '<span class="wcaret" aria-hidden="true">' + (open ? "▾" : "▸") + "</span>" +
+      escHtml(label) + '<span class="wcount">' + items.length + "</span>";
     head.onclick = () => {
-      state.groupsOpen[g.cat] = !open;
-      state.groupShown[g.cat] = WL_CHUNK;   // reopening starts from the top
+      state.groupsOpen[key] = !open;
+      if (guest && lseActive && !open) guestMarkets.folder("", true);
+      if (guest && key === "Forex") localStorage.setItem("lse.guestForex", open ? "closed" : "open");
+      state.groupShown[key] = WL_CHUNK;
       renderWatchlist();
+      for (const button of el.querySelectorAll(".wl-folder")) {
+        if (button.dataset.group === key) { button.focus({preventScroll: true}); break; }
+      }
     };
-    el.appendChild(head);
-    if (!open) continue;
-    // An opened folder renders in chunks, not whole. Stocks is 3,885 rows:
-    // building them all cost ~100ms of scripting plus ~250ms of layout on
-    // every render (measured), left ~35k nodes in the sidebar and
-    // fired hundreds of logo requests as you scrolled. The next chunk is
-    // appended as the scroll approaches it (wlMoreOnScroll), so scrolling
-    // behaves exactly as before; only the up-front cost is gone.
+    head.dataset.group = key; el.append(head);
+    return open;
+  }
+  function appendRows(g) {
     const shownFor = state.groupShown[g.cat] || WL_CHUNK;
     const items = g.items.slice(0, shownFor);
-    if (items.length < g.items.length) pendingGrow.push(g.cat);
     for (const ins of items) el.appendChild(wrow(ins));
+    if (items.length >= g.items.length) return;
+    if (guest && g.cat === "Forex" && shownFor < WL_CHUNK) {
+      const more = document.createElement("button");
+      more.type = "button"; more.className = "wl-more";
+      more.textContent = "Show all " + g.items.length + " pairs";
+      more.onclick = () => { state.groupShown.Forex = WL_CHUNK; renderWatchlist(); };
+      el.append(more);
+    } else pendingGrow.push(g.cat);
   }
+  for (const g of groups) {
+    if (!folder(g.cat, g.cat, g.items)) continue;
+    if (g.cat === "Stocks" && g.items.some(i => i.listing_market)) {
+      const regions = new Map([...MarketSearch.markets.keys()].map(k => [k, []]));
+      for (const i of g.items) {
+        const key = regions.has(i.listing_market) ? i.listing_market : "other";
+        if (!regions.has(key)) regions.set(key, []);
+        regions.get(key).push(i);
+      }
+      for (const [region, items] of regions) {
+        const key = "Stocks/" + region;
+        if (items.length && folder(key, MarketSearch.markets.get(region) || "Other markets", items, true))
+          appendRows({cat: key, items});
+      }
+    } else appendRows(g);
+  }
+  if (typeof exchangeBooks !== "undefined") exchangeBooks.folders(el, wrow);
+  if (!lseActive && lseSidebarItems?.length === 0) {
+    const retry = document.createElement("button"); retry.type = "button";
+    retry.className = "wl-more"; retry.textContent = "Retry LSE instruments";
+    retry.onclick = () => loadLseSidebar(true); el.append(retry);
+  }
+  finishSidebar();
   wlWireGrow(pendingGrow);
   // Folder opens/closes expose new rows; price them now instead of waiting
   // out the rest of the current poll interval (rects need layout first).
@@ -1618,11 +2143,7 @@ function wlWireGrow(pending) {
   });
 }
 
-/* MARKETS hosts every LIVE source: LSE plus whatever vendors the user has
-   configured with their own keys. Switching and key entry live ONLY in the
-   top-left key manager (conn bar): saving a vendor key there flips the whole
-   terminal to that vendor's universe. The sidebar deliberately carries no
-   source list; a duplicate OTHER SOURCES section was removed. */
+/* Markets can chart any registered live source while its sidebar stays available. */
 function isLiveSource(name) {
   if (name === "lse") return true;
   const p = state.providers.find((x) => x.name === name);
@@ -1635,15 +2156,8 @@ function isBrokerSource(name) {
   return String(name || "").startsWith("broker:");
 }
 
-/* What MARKETS's own page (PRICE & CHARTS) shows: the key form, or the
-   charts with the ticket and the dock. Without an LSE key it is the key form
-   unless the source is one of the user's own, a vendor key or a broker's
-   source; with a key, the charts. It is decided from what is known, when the
-   tab is clicked and again whenever the source changes while that page is up
-   (runSwitchProvider): at boot the tab's click and the source being chosen
-   race, and the same page showed the key form on one load and an empty LSE
-   chart on the next. */
-function marketsWantsKey() {
+// Markets can show a preview or a live chart independently of key entry in the shell.
+function marketsWantsPreview() {
   const own = !!state.provider && state.provider !== "lse" && isLiveSource(state.provider);
   return !state.lseConfigured && !own;
 }
@@ -1656,19 +2170,13 @@ function marketsMainShowing() {
   return ["optpage", "scrpage", "news"].every((id) => { const e = $(id); return !e || e.classList.contains("hidden"); });
 }
 
-// The decision applied to that page: the key form (with the sidebar's line
-// saying why the list is empty) or the charts; the ticket follows (tpx.sync).
-function marketsDecide() {
-  if (marketsWantsKey()) {
-    renderConnBar();
-    const wl = $("watchlist");
-    if (wl) {
-      wl.innerHTML =
-        '<div class="empty-actions"><div class="md-empty">' +
-        'Live pairs appear here once your LSE API key is connected.</div></div>';
-    }
+// The ticket follows whether Markets is showing a preview or a live chart.
+function marketsShowChart() {
+  if (marketsWantsPreview()) {
+    if (state.provider === "lse") renderWatchlist();
     $("charts").classList.add("hidden");
     $("lse-connect").classList.remove("hidden");
+    if (typeof guestMarkets !== "undefined") guestMarkets.sync();
   } else {
     $("lse-connect").classList.add("hidden");
     $("charts").classList.remove("hidden");
@@ -1680,9 +2188,8 @@ function marketsDecide() {
    record has been read (tpbSetup; again after the ticket line's Connect): a
    request out or held there, on any broker, puts MARKETS on the ticket
    broker's own source, so the ticket and its line (the warning, Ask again,
-   Connect) are on screen. It sat on a ticket hidden behind the key form
-   until the user pressed Use. Nothing held: the key form, as on a first
-   run. A source the user chose is kept; a user on another tab is left
+   Connect) are on screen. It sat on a ticket hidden behind the preview
+   until the user pressed Use. With no held items it keeps the preview. A source the user chose is kept; a user on another tab is left
    there. */
 function marketsBootSource() {
   if (state.hosted || state.lseConfigured || !marketsMainShowing()) return;
@@ -1709,19 +2216,19 @@ function dataProvider() {
 async function refreshProviders() {
   state.providers = await fetch("/api/providers").then((r) => r.json());
   // The deleted source can be the active one; fall back to LSE.
-  if (!state.providers.some((p) => p.name === state.provider)) {
+  // Boot chooses the initial source after reading its saved key and workspace.
+  if (state.provider && !state.providers.some((p) => p.name === state.provider)) {
     await switchProvider("lse");
   }
 }
 
 /* Switch the MARKETS surface to a live source. Also correct when the
-   connect form is up (keyless user picking their own vendor): the chart
+   preview is up (keyless user picking their own vendor): the chart
    must replace the form, which a bare switchProvider would leave hidden. */
 function enterLiveSource(name) {
   // Remember the last non-broker source, so switching to a venue for
   // execution never costs you the archive that backtests read.
   if (!isBrokerSource(name)) state.lastDataProvider = name;
-  state.groupsOpen = {};
   $("lse-connect").classList.add("hidden");
   $("charts").classList.remove("hidden");
   switchProvider(name);
@@ -1758,7 +2265,11 @@ function renderConnBar() {
   // Both halves name the DATA connection, never a bare "Not connected": the
   // broker sits on the same line, so "Not connected · Paper simulator" read
   // as though the broker were down when only the data key was missing.
-  const data = connected ? "Live data" : "No data key";
+  const data = !isLse ? "Data provider connected"
+    : state.lseKeyStatus === "unavailable" ? "LSE connection unavailable"
+    : state.lseKeyStatus === "unverified" ? "LSE key needs verification"
+    : connected ? (state.lsePrimaryMarket ? lseKeyName(state.lsePrimaryMarket) + " connected" : "LSE key connected")
+    : "Market preview";
   // The picked broker rides on the same line as the data source: prices and
   // execution are two connections and the user has to be able to see both
   // without opening anything.
@@ -1797,12 +2308,36 @@ async function saveLseKey(key) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key }),
   });
-  if (!r.ok) throw new Error(`could not save the key (HTTP ${r.status})`);
+  if (!r.ok) {
+    const error = await r.json().catch(() => ({}));
+    throw new Error(typeof error.detail === "string" ? error.detail : "Could not connect this key. Try again.");
+  }
+  const result = await r.json();
+  if (result.verified === false) {
+    state.lseKeyStatus = "unverified";
+    renderLseKeyPrompt();
+    renderConnBar();
+    throw new Error("Key saved. LSE is offline. Select Enter to verify it again.");
+  }
+  lseKeyConnected("");
+}
+
+function lseKeyConnected(market = state.lsePrimaryMarket || "") {
   resetPricePollKey();
-  const probe = await fetch("/api/instruments?provider=lse&query=&limit=1");
-  if (!probe.ok) throw new Error("The LSE API rejected this key. Check for typos and try again.");
+  state.lseConnectionRevision = (state.lseConnectionRevision || 0) + 1;
   state.lseConfigured = true;
-  state.providers = await fetch("/api/providers").then((x) => x.json());
+  state.lsePrimaryMarket = market;
+  state.lseKeyStatus = "ready";
+  renderLseKeyPrompt();
+  lseSidebarItems = undefined;
+  const source = state.providers.find(provider => provider.name === "lse");
+  if (source) source.configured = true;
+  renderConnBar();
+  document.dispatchEvent(new CustomEvent("lse-account-changed", {
+    detail:{connected:true, market, global:hasGlobalLseKey()},
+  }));
+  if (typeof exchangeBooks !== "undefined") exchangeBooks.reset();
+  if (typeof depthMap !== "undefined") depthMap.reset();
   if (typeof l3Init === "function") try { l3Init(); } catch (e) { /* rail absent */ }
   // The ticket's account dock asked for the sim accounts at boot, before any
   // key existed, and showed "sim account unavailable"; nothing re-asked after
@@ -1837,48 +2372,10 @@ async function openConnMenu() {
     try { await fetch("/api/config/lse_key", { method: "DELETE" }); } catch (e) { /* offline: reload shows the truth */ }
     location.reload();
   };
-  const keyline = document.createElement("div");
-  keyline.className = "conn-keyline hidden";
-  keyline.innerHTML =
-    `<input type="text" class="cs-secret" placeholder="lse_live_..." autocomplete="off" spellcheck="false">` +
-    `<button>Save</button>`;
-  // a key box no browser offers to save (csSecretBox)
-  csSecretBox(keyline.querySelector("input"));
-  menu.appendChild(keyline);
-  const err = document.createElement("div");
-  err.className = "conn-err hidden";
-  menu.appendChild(err);
-
-  lseRow.onclick = (e) => {
-    if (e.target.closest("button")) return;
-    if (state.lseConfigured) { closeConnMenu(); enterLiveSource("lse"); }
+  lseRow.onclick = e => {
+    if (!e.target.closest("button") && state.lseConfigured) { closeConnMenu(); enterLiveSource("lse"); }
   };
-  lseRow.querySelector(".conn-act").onclick = () => {
-    keyline.classList.toggle("hidden");
-    if (!keyline.classList.contains("hidden")) keyline.querySelector("input").focus();
-  };
-  const saveLse = async () => {
-    const key = keyline.querySelector("input").value.trim();
-    if (!key) return;
-    const btn = keyline.querySelector("button");
-    btn.disabled = true;
-    err.classList.add("hidden");
-    try {
-      await saveLseKey(key);
-      closeConnMenu();
-      renderConnBar();
-      enterLiveSource("lse");
-    } catch (e2) {
-      err.textContent = String(e2.message || e2);
-      err.classList.remove("hidden");
-    } finally {
-      btn.disabled = false;
-    }
-  };
-  keyline.querySelector("button").onclick = saveLse;
-  keyline.querySelector("input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") saveLse();
-  });
+  lseRow.querySelector(".conn-act").onclick = () => { closeConnMenu(); focusLseKeyEntry(); };
 
   // No other-vendor line here: bring-your-own-key was pulled (different
   // keys return later, server-side) and the data section should state
@@ -2114,14 +2611,24 @@ async function brokerRowsFresh() {
   } catch (e) { /* the rows held stand */ }
 }
 
+function brokerSidebarDisconnected(broker, removed = false) {
+  const row = brokerPicker.rows.find((entry) => entry.broker === broker);
+  if (!row) return;
+  const wasConnected = row.connected;
+  if (removed) brokerPicker.rows = brokerPicker.rows.filter((entry) => entry !== row);
+  else row.connected = false;
+  if (wasConnected) renderWatchlist();
+}
+
 /* Disconnect a broker and, when the trade ticket was pointed at it, fall the
    ticket back to the hosted sim so the panel never sits on a dead connection.
    Shared by the dropdown row and the connection screen. */
 async function brokerDisconnect(broker) {
-  await fetch("/api/broker/disconnect", {
+  const response = await fetch("/api/broker/disconnect", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ broker }),
   });
+  if (response.ok) brokerSidebarDisconnected(broker);
   if (typeof tpb !== "undefined" && tpb.broker === broker) {
     const sel = $("tpx-broker");
     if (sel) sel.value = "lse-hosted";
@@ -2213,7 +2720,7 @@ async function refreshBrokerRows() {
   // The LSE demo account is not a broker the user connects: it comes with
   // the LSE key (see the LSE row above), so only third-party venues list
   // here. None ship yet, hence the announcement alone.
-  const shown = brokers.filter((b) => !LSE_DEMO_KEYS.has(b.broker) && !["paper", "paper-fast"].includes(b.broker));
+  const shown = brokers.filter((b) => !BUILT_IN_BROKERS.has(b.broker));
   for (const b of shown) box.appendChild(brokerRow(b));
   const soon = document.createElement("div");
   soon.className = "conn-row conn-soon";
@@ -2378,6 +2885,7 @@ async function pickBroker(b) {
     out.readOnly = !out.armed;
   }
   renderConnBar();
+  if (out.connected && typeof personalMarkets !== "undefined") personalMarkets.openSidebar("broker:" + b.broker);
   return out;
 }
 
@@ -2397,7 +2905,7 @@ function setupConnBar() {
   };
   setupInquiry();
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("conn-screen").classList.contains("hidden")) {
+    if (e.key === "Escape" && !$("conn-screen").classList.contains("hidden") && !document.querySelector("dialog[open]")) {
       closeConnScreen();
     }
   });
@@ -2948,6 +3456,8 @@ function renderConnScreen(force) {
   //    until then the section states that rather than offering a form.
   body.appendChild(csSection("DATA CONNECTION"));
   body.appendChild(csLseCard());
+  personalMarkets.rows(body);
+
 
   // 2) BROKERS.
   body.appendChild(csSection("BROKERS"));
@@ -4032,6 +4542,7 @@ async function csUnlinkBroker(key, hub) {
     renderConnScreen(true);
     return;
   }
+  brokerSidebarDisconnected(key, true);
   delete connScreen.notes[key];
   delete connScreen.errors[key];
   delete connScreen.keysOpen[key];
@@ -4059,6 +4570,7 @@ async function csForgetKeys(key, name) {
       body: JSON.stringify({ broker: key, values: {} }),
     });
     if (!r.ok) throw new Error((await readResult(r)).detail || r.status);
+    brokerSidebarDisconnected(key);
     delete connScreen.errors[key];
     connScreen.notes[key] = "Keys forgotten.";
   } catch (e) {
@@ -4076,37 +4588,15 @@ function csLseCard() {
   card.className = "cs-lse";
   const row = document.createElement("div");
   row.className = "cs-lse-row";
-  // Two candlesticks, not a status light. This connection is not something
-  // you log into and it is never "off": it is the terminal's own data, always
-  // there, so a green/grey indicator was answering a question nobody asks.
-  const dot = document.createElement("span");
-  dot.className = "cs-mark";
-  // The brand mark's own geometry, straight from public/lse-favicon.svg
-  // (same 200x200 viewBox, same coordinates), so this is the logo rather
-  // than a drawing that resembles it: a shorter down candle beside a taller
-  // up candle that opens higher.
-  dot.innerHTML =
-    '<svg viewBox="0 0 200 200" aria-hidden="true">'
-    + '<g class="lg-down" stroke-width="9" stroke-linecap="round">'
-    + '<line x1="72" y1="48" x2="72" y2="72"/>'
-    + '<line x1="72" y1="128" x2="72" y2="156"/>'
-    + '<rect x="52" y="72" width="40" height="56" rx="7" stroke="none"/></g>'
-    + '<g class="lg-up" stroke-width="9" stroke-linecap="round">'
-    + '<line x1="128" y1="38" x2="128" y2="58"/>'
-    + '<line x1="128" y1="122" x2="128" y2="162"/>'
-    + '<rect x="108" y="58" width="40" height="64" rx="7" stroke="none"/></g>'
-    + '</svg>';
-  const tile = document.createElement("span");
-  tile.className = "cs-tile";
-  tile.appendChild(dot);
   const mid = document.createElement("div");
   mid.className = "cs-lse-mid";
-  const name = document.createElement("div");
-  name.className = "cs-lse-name";
-  name.textContent = "London Strategic Edge";
+  const name = document.createElement("span");
+  name.className = "lse-wordmark";
+  name.setAttribute("role", "img");
+  name.setAttribute("aria-label", "London Strategic Edge");
   const st = document.createElement("div");
   st.className = "cs-lse-state";
-  st.textContent = state.lseConfigured ? "Key set \u00b7 live \u00b7 your LSE key" : "No key connected";
+  st.textContent = state.lseConfigured ? "LSE key connected" : "No LSE key connected";
   mid.append(name, st);
   const act = document.createElement("div");
   act.className = "cs-lse-act";
@@ -4131,6 +4621,7 @@ function csLseCard() {
   keyBtn.className = state.lseConfigured ? "cs-act" : "cs-act primary";
   keyBtn.textContent = state.lseConfigured ? "Change key" : "Add key";
   act.appendChild(keyBtn);
+  keyBtn.onclick = () => showLseKeyDialog("", {closeConnections:true});
   if (state.lseConfigured) {
     // Total sign-out: key, live data and the demo account that comes with
     // the key leave together; the view restarts as a no-key boot.
@@ -4140,47 +4631,15 @@ function csLseCard() {
     outBtn.onclick = async () => {
       outBtn.disabled = true;
       try { await fetch("/api/config/lse_key", { method: "DELETE" }); } catch (e) { /* reload shows the truth */ }
+      document.dispatchEvent(new Event("lse-account-changed"));
       location.reload();
     };
     act.append(outBtn);
   }
-  row.append(tile, mid, act);
+  row.append(mid, act);
 
-  const keyline = document.createElement("div");
-  keyline.className = "cs-keyline hidden";
-  // a key box no browser offers to save (csSecretBox)
-  const input = csSecretBox(document.createElement("input"));
-  input.placeholder = "lse_live_...";
-  const save = document.createElement("button");
-  save.textContent = "Save";
-  keyline.append(input, save);
-  const err = document.createElement("div");
-  err.className = "cs-err hidden";
-
-  keyBtn.onclick = () => {
-    keyline.classList.toggle("hidden");
-    if (!keyline.classList.contains("hidden")) input.focus();
-  };
-  const doSave = async () => {
-    const key = input.value.trim();
-    if (!key) return;
-    save.disabled = true;
-    err.classList.add("hidden");
-    try {
-      await saveLseKey(key);   // same save + live proof the dropdown uses
-      renderConnBar();
-      enterLiveSource("lse");
-      renderConnScreen();      // repaint the card as connected
-    } catch (e2) {
-      err.textContent = String(e2.message || e2);
-      err.classList.remove("hidden");
-      save.disabled = false;
-    }
-  };
-  save.onclick = doSave;
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") doSave(); });
-
-  card.append(row, keyline, err);
+  card.append(row);
+  if (!state.hosted) card.append(exchangeBooks.feedSettings());
   return card;
 }
 
@@ -4205,12 +4664,6 @@ function csInquireFoot() {
   return foot;
 }
 
-// Neither LSE door is a row anyone connects: the hosted relay is what a
-// hosted terminal uses, and `lse-sim`, the LSE demo account, comes with the
-// LSE key (connected when the key is saved, gone when the user signs out).
-// Only third-party venues belong in the venue list.
-const LSE_DEMO_KEYS = new Set(["lse-hosted", "lse-sim"]);
-
 /* A directory broker whose adapter is not in this build: the hub says so
    (update_required), or the hub does not know the broker at all, which on an
    older engine means the same thing. Either way the fix is one update. */
@@ -4218,10 +4671,7 @@ function csNeedsUpdate(e) {
   return !!(e.d && (!e.hub || e.hub.update_required));
 }
 
-/* Every venue the user could connect, as {key, label, d, hub} rows. Paper is
-   left out on purpose: it is the built-in local simulator the platform falls
-   back to, not a broker anyone chooses to connect. Ours sorts first; the rest
-   keep the directory's partners-first order. */
+/* Keep the directory order, followed by locally registered brokers. */
 function csBrokerEntries() {
   const out = [];
   const dir = connScreen.dir || [];
@@ -4229,23 +4679,16 @@ function csBrokerEntries() {
   const byKey = {};
   for (const h of hubRows) byKey[h.broker] = h;
   const seen = new Set();
-  // paper is the built-in local simulator the platform falls back to, and
-  // paper-fast is its accelerated-clock twin used for testing; neither is a
-  // venue anyone chooses to connect, and paper-fast's own label ("paper sim,
-  // 20ms ticks") read as a broken row in a list of firms.
-  const hidden = new Set(["paper", "paper-fast"]);
   for (const d of dir) {
-    if (LSE_DEMO_KEYS.has(d.key) || hidden.has(d.key)) continue;
+    if (BUILT_IN_BROKERS.has(d.key)) continue;
     seen.add(d.key);
     out.push({ key: d.key, label: d.label || d.key, d,
                hub: byKey[d.key] || null });
   }
   for (const h of hubRows) {
-    if (seen.has(h.broker) || LSE_DEMO_KEYS.has(h.broker)
-        || hidden.has(h.broker)) continue;
+    if (seen.has(h.broker) || BUILT_IN_BROKERS.has(h.broker)) continue;
     out.push({ key: h.broker, label: h.label || h.broker, d: null, hub: h });
   }
-  out.sort((a, b) => (a.key === "lse-sim" ? -1 : 0) - (b.key === "lse-sim" ? -1 : 0));
   return out;
 }
 
@@ -4956,6 +5399,7 @@ async function csSwitchAccount(key, accountId) {
       const sel = $("tpx-broker");
       if (sel) sel.value = key;
       await tpbSwitch(key);
+      if (typeof personalMarkets !== "undefined") personalMarkets.openSidebar("broker:" + key);
     }
     return res;
   }
@@ -5070,10 +5514,21 @@ async function pickTypedSymbol(input) {
   take(typed);
 }
 
-function setSymbol(symbol) {
+function setSymbol(symbol, verified = false, prepared = null) {
+  if ((!state.provider || state.provider === "lse") && !state.lseConfigured && !state.hosted) {
+    const listing = prepared || exchangeBooks.lookup(symbol) || state.instruments.find(i => i.symbol === symbol);
+    guestMarkets.select(symbol, listing);
+    return;
+  }
+  if (typeof exchangeBooks !== "undefined") {
+    if (!verified && state.provider === "lse" && exchangeBooks.split(symbol)) return exchangeBooks.choose(symbol);
+    exchangeBooks.cancelPick();
+  }
   // Multi-chart mode with symbol-sync off: a sidebar/search pick retargets
   // the SELECTED pane only (the panes have no inputs of their own); the
   // shell's main pair stays put for when the user returns to 1x1.
+  const input = $("symbol");
+  if (input) input.value = symbol;
   const ls = window.LSEChart && window.LSEChart.layoutStore;
   const st = ls ? ls.get() : null;
   if (st && st.layout !== "1x1" && !(st.sync && st.sync.syncSymbol)) {
@@ -5095,12 +5550,16 @@ function setSymbol(symbol) {
     renderTimeframes();
   }
   renderWatchlist();
-  loadChart();
+  const drawn = loadChart(prepared);
   // The websocket streams exactly the charted symbol; retarget it on switch.
   connectStream();
   // One pick, both surfaces: on a venue's own source the sidebar row IS the
   // instrument choice, so the ticket takes it too (see tpbFollowChart).
+  // (An exchange chart too, since 2026-12-04: tpbVenueOption finds the
+  // account's own instrument for CME:ESZ6 or NASDAQ:AAPL, or the note says
+  // the account does not list it.)
   if (typeof tpbFollowChart === "function") tpbFollowChart(symbol);
+  return drawn;
 }
 
 function renderTimeframes() {
@@ -5185,6 +5644,7 @@ async function loadInstruments(query = "") {
   // so only opened groups ever render rows. The search datalist stays 30.
   const limit = query ? 30 : 5000;
   const asked = state.provider;   // the source this answer belongs to
+  const revision = state.lseConnectionRevision;
   const url = `/api/instruments?provider=${encodeURIComponent(state.provider)}` +
               `&query=${encodeURIComponent(query)}&limit=${limit}` +
               (!query && state.provider === "lse" ? "&all_current=true" : "");
@@ -5209,6 +5669,7 @@ async function loadInstruments(query = "") {
     try { res = await fetch(url); if (res.ok) break; } catch (e) { res = null; }
     if (i < tries - 1) await new Promise((r) => setTimeout(r, 400 * (i + 1)));
   }
+  if (asked === "lse" && revision !== state.lseConnectionRevision) return;
   if (query) {
     // The latest text typed wins. Every keystroke asks, and the answers come
     // back in any order: the one for "aap" can land after the one for "aapl"
@@ -5219,21 +5680,33 @@ async function loadInstruments(query = "") {
     if (box && typeof box.value === "string"
         && box.value.trim() !== String(query).trim()) return;
   }
+  if ((!res || !res.ok) && asked === "lse" && state.lseConfigured && !state.hosted && typeof exchangeBooks !== "undefined") {
+    if (query) res = {ok: true, json: async () => []};
+    else { state.instruments = []; renderWatchlist(); return; }
+  }
   if (!res || !res.ok) {
     if (!query) {
       state.instrumentsTotal = 0;
       const wl = $("watchlist");
-      if (wl) {
-        wl.innerHTML = '<div class="empty-actions">' +
-          '<button id="wl-retry" class="md-btn">Retry</button></div>';
-        const b = $("wl-retry");
-        if (b) b.onclick = () => switchProvider(state.provider);
+      if (wl && asked === state.provider) {
+        renderWatchlist();
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "wl-more";
+        retry.textContent = asked === "lse" ? "Retry LSE instruments" : "Retry active source";
+        retry.onclick = () => switchProvider(asked);
+        wl.prepend(retry);
       }
     }
     status("instrument load failed");
     return;
   }
   const items = await res.json();
+  if (asked !== state.provider || (asked === "lse" && revision !== state.lseConnectionRevision)) return;
+  if (query && asked === "lse" && !state.hosted && typeof exchangeBooks !== "undefined") {
+    items.push(...await exchangeBooks.search(query));
+    if (asked !== state.provider || $("symbol").value.trim() !== String(query).trim()) return;
+  }
   if (query) {
     // Everything this block needs is inside it (it is exercised on its own
     // by tests/test_current_catalog.mjs), hence an escape of its own.
@@ -5248,7 +5721,8 @@ async function loadInstruments(query = "") {
     const q = String(query).trim().toUpperCase();
     const rank = (i) => {
       const sy = String(i.symbol || "").toUpperCase();
-      return sy === q ? 0 : sy.startsWith(q) ? 1 : sy.includes(q) ? 2 : 3;
+      const label = String(i.displaySymbol || sy).toUpperCase();
+      return sy === q || label === q ? 0 : label.startsWith(q) ? 1 : sy.includes(q) ? 2 : 3;
     };
     const ranked = items.map((i, n) => [rank(i), n, i])
       .sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
@@ -5290,6 +5764,7 @@ async function loadInstruments(query = "") {
     // broker provider renders correctly unchanged. (Live prices no longer
     // depend on this order: the stream follows the visible rows.)
     state.instruments = items;
+    if (asked === "lse") lseSidebarItems = items;
     // symbol -> category lookup for the tick path (spread pips are FX-only)
     state.catBySym = {};
     // symbol -> the decimals the source declares for it (fmtQuote, spreadText),
@@ -5318,6 +5793,7 @@ async function loadLogos() {
   } catch (e) { /* decoration only; monograms stand in */ }
   if (state.provider !== prov) return; // user switched source mid-flight
   state.logos = map;
+  if (prov === "lse") lseSidebarLogos = map;
   if (Object.keys(map).length) {
     renderWatchlist();
     // The ticket's tile drew a monogram while the map was in flight.
@@ -5348,28 +5824,114 @@ function loadLogoFallback() {
 // click need it: the rail handlers call switchProvider() WITHOUT awaiting,
 // and its tail sets state.symbol to instruments[0], so anything set in the
 // meantime is silently replaced when the switch lands.
-function switchProvider(name) {
-  state.providerReady = runSwitchProvider(name);
+function switchProvider(name, handoff) {
+  state.providerReady = runSwitchProvider(name, handoff);
   return state.providerReady;
 }
 
-async function runSwitchProvider(name) {
+async function runSwitchProvider(name, handoff) {
+  const switchingPersonal = state.provider !== name && (isPersonalChart() || isPersonalChart(name));
+  if (switchingPersonal && isPersonalChart() && typeof personalMarkets !== "undefined") {
+    personalMarkets.clearSavedChart();
+  }
+  if (state.provider !== name) {
+    state.personalHistoryRequest?.abort();
+    if (state.ws) { const socket = state.ws; state.ws = null; socket.close(); }
+    clearInterval(state.personalStreamWatch);
+    state.personalChart = null;
+  }
   state.provider = name;
+  if (switchingPersonal) {
+    state.symbol = null;
+    state.candleKey = "";
+    state.candleData = [];
+    state.lastBar = null;
+    state.engineIndicators = {};
+    if (state.chartMounted) pushToChart();
+    if (typeof tpx !== "undefined" && tpx.sync) tpx.sync();
+    if (typeof exchangeBooks !== "undefined") exchangeBooks.sync(null);
+  }
+  paintPersonalChartFeed();
   // The source is known now: MARKETS's page is decided again from it, if it
-  // is up (marketsDecide).
-  if (marketsMainShowing()) marketsDecide();
+  // is up (marketsShowChart).
+  if (marketsMainShowing()) marketsShowChart();
   syncPricePollBudget();
   state.prices = {};
   state.logos = {};
-  loadPriceCache(); // last session's board paints instantly, dimmed as stale
+  if (name !== "lse" || state.lseConfigured) loadPriceCache(); // last session's board paints instantly, dimmed as stale
   // A timeframe the new source does not list is not asked of it (a broker's
   // adapter serves only what it serves): the nearest one it lists.
   const offered = tfOffered((state.providers || []).find((x) => x && x.name === name));
   if (offered.length) state.timeframe = tfNearest(state.timeframe, offered);
+  if (handoff && offered.includes(handoff.interval)) state.timeframe = handoff.interval;
   renderTimeframes();
+  if (handoff) {
+    // The selection identifies the instrument before the catalogue arrives.
+    const chart = setSymbol(handoff.symbol, true, handoff.item);
+    loadLogos();
+    loadInstruments().catch(() => {});
+    return chart;
+  }
+  const primaryMarket = name === "lse" && state.lsePrimaryMarket;
+  const directoryPick = primaryMarket && sessionStorage.getItem("lse-directory-pick");
+  if (primaryMarket && !exchangeBooks.split(directoryPick)) {
+    sessionStorage.removeItem("lse-directory-pick");
+    sessionStorage.removeItem("lse-directory-interval");
+    const revision = state.lseConnectionRevision;
+    const loadSeq = state.loadSeq;
+    state.groupsOpen[primaryMarket === "cme" ? "CME" : "Nasdaq"] = true;
+    loadLogos();
+    loadInstruments().catch(() => {});
+    try {
+      const opening = await exchangeBooks.openingChart(primaryMarket);
+      if (state.provider !== name || state.lseConnectionRevision !== revision || state.loadSeq !== loadSeq) return;
+      if (offered.includes(opening.interval)) {
+        state.timeframe = opening.interval;
+        renderTimeframes();
+      }
+      return setSymbol(opening.symbol, true);
+    } catch (error) {
+      if (state.provider !== name || state.lseConnectionRevision !== revision || state.loadSeq !== loadSeq) return;
+      state.symbol = null;
+      tpxSyncInstrumentContext();
+      chartNote("fail", error.message);
+      status(error.message);
+      return;
+    }
+  }
   await loadInstruments();
+  if (state.provider !== name) return;
+  if (name === "lse" && !state.lseConfigured) {
+    if (state.ws) { state.ws.close(); state.ws = null; }
+    renderWatchlist();
+    if (typeof guestMarkets !== "undefined") guestMarkets.sync();
+    return;
+  }
   loadLogos();
-  if (state.instruments.length) state.symbol = state.instruments[0].symbol;
+  const requested = name === "lse" && globalThis.sessionStorage?.getItem("lse-directory-pick");
+  if (requested) {
+    sessionStorage.removeItem("lse-directory-pick");
+    const interval = sessionStorage.getItem("lse-directory-interval");
+    sessionStorage.removeItem("lse-directory-interval");
+    if (interval && offered.includes(interval)) { state.timeframe = interval; renderTimeframes(); }
+    if (exchangeBooks.split(requested)) { queueMicrotask(() => exchangeBooks.choose(requested)); return; }
+    if (state.instruments.some(i => i.symbol === requested)) { setSymbol(requested); return; }
+  }
+  let savedGlobalChart = null;
+  if (name === "lse" && !state.hosted && !primaryMarket) {
+    try { savedGlobalChart = JSON.parse(localStorage.getItem(GLOBAL_CHART_KEY)); }
+    catch { /* A missing or malformed preference falls back to the catalogue. */ }
+  }
+  if (typeof savedGlobalChart?.symbol === "string" && !exchangeBooks.split(savedGlobalChart.symbol)
+      && catalogInstrument(savedGlobalChart.symbol)) {
+    state.symbol = savedGlobalChart.symbol;
+    if (offered.includes(savedGlobalChart.interval)) {
+      state.timeframe = savedGlobalChart.interval;
+      renderTimeframes();
+    }
+  } else if (state.instruments.length) {
+    state.symbol = state.instruments[0].symbol;
+  }
   renderWatchlist();
   // The ticket goes to the instrument now, not when its candles have come:
   // a broker can take seconds over the first chart, and for those seconds
@@ -5382,9 +5944,9 @@ async function runSwitchProvider(name) {
   // sit on its catalog's first entry (0001.HK) under a EUR/JPY chart when the
   // broker's catalog landed before this list did.
   if (typeof tpbFollowChart === "function") tpbFollowChart(state.symbol);
-  // The key form's line in the sidebar again, after the list above was
-  // painted under it (the source has not changed since: marketsDecide).
-  if (state.provider === name && marketsMainShowing() && marketsWantsKey()) marketsDecide();
+  // The preview line in the sidebar again, after the list above was
+  // painted under it (the source has not changed since: marketsShowChart).
+  if (state.provider === name && marketsMainShowing() && marketsWantsPreview()) marketsShowChart();
 }
 
 /* Chart an LSE instrument from a surface that is not the watchlist (the
@@ -5499,6 +6061,7 @@ async function applyLayout(row) {
     // that still exist, so a deleted user indicator cannot wedge the layout.
     state.activeIndicators = sh.indicators
       .map((x) => typeof x === "string" ? { name: x } : x)
+      .map(renamedIndicator)
       .filter((i) => i && state.indicatorSpecs.some((s) => s.name === i.name));
     renderActiveIndicators();
     saveShellState();
@@ -5522,10 +6085,26 @@ function engineLabel(item) {
 }
 
 function setupLayouts() {
+  document.addEventListener("keydown", event => {
+    if (!selectedPineId || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!(event.target instanceof HTMLElement) || event.target.isContentEditable ||
+        event.target.closest("input, textarea, select, [role=textbox]") ||
+        !event.target.closest("#ind-active, #chart-pro") || !$("editor").classList.contains("hidden")) return;
+    if (event.key === "Escape") selectPine(null);
+    else if ((event.key === "Delete" || event.key === "Backspace") && !event.repeat) {
+      const item = state.activeIndicators.find(i => i.name === selectedPineId);
+      if (!item) return;
+      removeAppliedIndicator(item);
+    } else return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
   // The sidebar LAYOUTS zone is gone (it duplicated the chart's own
   // "Chart template" right-click menu); this bridge is that menu's data
   // source, so the store and apply path stay.
   window.__lseShell = {
+    // What the chart reports of the depth map it draws (depth-map.js shows it on the button).
+    depthMapStatus: (s) => { if (typeof depthMap !== "undefined") depthMap.status(s); },
     layouts: () => layoutsZone.rows.map((r) => ({ id: r.id, name: r.name })),
     applyLayout: (id) => {
       const row = layoutsZone.rows.find((r) => r.id === id);
@@ -5565,14 +6144,10 @@ function setupLayouts() {
     // both rebuild that label the same way engine/server.py does and match on
     // it. Each returns false when nothing matched, so a label mismatch is
     // visible rather than a silent no-op.
-    removeIndicator: (label) => {
-      const before = state.activeIndicators.length;
-      state.activeIndicators = state.activeIndicators.filter((i) => engineLabel(i) !== label);
-      if (state.activeIndicators.length === before) return false;
-      renderActiveIndicators();
-      loadChart();
-      saveShellState();
-      return true;
+    selectPine,
+    removeIndicator: label => {
+      const item = state.activeIndicators.find(i => engineLabel(i) === label);
+      return item ? removeAppliedIndicator(item, true) : false;
     },
     // Chart right-click trading. The menu (mount.tsx) renders the rows; the
     // ticket owns the broker routing and the result message. tradeInfo says
@@ -5588,6 +6163,12 @@ function setupLayouts() {
     editIndicator: (label) => {
       const idx = state.activeIndicators.findIndex((i) => engineLabel(i) === label);
       if (idx < 0) return false;
+      const spec = state.indicatorSpecs.find(s => s.name === state.activeIndicators[idx].name);
+      if (spec?.kind === "pine") {
+        selectPine(spec.name);
+        editAppliedPine(spec);
+        return true;
+      }
       // Deferred one tick. The caller is the chart's own right-click menu, so
       // the click that got us here is still propagating and will reach
       // setupIndicatorPanel's click-away listener, whose target is neither
@@ -5718,100 +6299,15 @@ function setupBacktest() {
     $("bt-ext").disabled = mode !== "run";
   };
   $("bt-run").onclick = runBacktest;
-  $("bt-algo").onclick = algoStart;
 }
 
-/* ---------- Algo trading (MT5-style attach, paper broker) ----------
-   The editor's Brue strategy runs LIVE against the brue-connect paper
-   adapter, supervised by the engine (/api/algo/*). Each run is a row in
-   #algo-strip: status light, symbol@tf, last journal event, Journal and
-   Stop buttons, plus one kill switch for everything. Poll only while runs
-   exist; the strip stays hidden until the first start. */
-let algoTimer = null;
-
-async function algoStart() {
-  status("starting live paper run…");
-  try {
-    const r = await fetch("/api/algo/start", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ script: $("bt-src").value }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
-    status("live paper run started");
-    algoRefresh();
-  } catch (e) {
-    $("bt-err").textContent = `live run: ${e.message}`;
-    $("bt-err").classList.remove("hidden");
-    status("");
-  }
-}
-
-async function algoRefresh() {
-  let runs = [];
-  try { runs = await fetch("/api/algo/runs").then((r) => r.json()); } catch { /* engine gone */ }
-  const strip = $("algo-strip");
-  strip.classList.toggle("hidden", !runs.length);
-  strip.innerHTML = "";
-  if (runs.length) {
-    const kill = document.createElement("button");
-    kill.className = "algo-kill";
-    kill.textContent = "KILL ALL";
-    kill.title = "Stop every live run and flatten positions";
-    kill.onclick = async () => { await fetch("/api/algo/killswitch", { method: "POST" }); algoRefresh(); };
-    strip.appendChild(kill);
-  }
-  for (const run of runs) {
-    const row = document.createElement("div");
-    row.className = "algo-row";
-    const light = run.running ? "🟢" : (run.exit_code === 0 ? "⚪" : "🔴");
-    let last = "";
-    try { const j = JSON.parse(run.last_journal); last = j.kind || Object.keys(j)[0] || ""; } catch { /* raw */ }
-    row.innerHTML = `<span>${light} <b>${run.symbol}</b>@${run.timeframe}</span>` +
-      `<span class="algo-last">${last}</span>`;
-    const jbtn = document.createElement("button");
-    jbtn.textContent = "Journal";
-    jbtn.onclick = async () => {
-      const j = await fetch(`/api/algo/journal?id=${run.id}`).then((r) => r.json());
-      const lines = j.events.map((e) => JSON.stringify(e)).join("\n") || j.log_tail || "(empty)";
-      alert(lines.slice(-3000));
-    };
-    row.appendChild(jbtn);
-    if (run.running) {
-      const stop = document.createElement("button");
-      stop.textContent = "Stop";
-      stop.onclick = async () => {
-        await fetch("/api/algo/stop", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: run.id }),
-        });
-        algoRefresh();
-      };
-      row.appendChild(stop);
-    }
-    strip.appendChild(row);
-  }
-  clearTimeout(algoTimer);
-  if (runs.some((r) => r.running)) algoTimer = setTimeout(algoRefresh, 3000);
-}
-
-/* ---------- AI rail (full-height, whole terminal) ----------
-   The permanent right-hand panel, open on every tab like the left sidebar
-   (the old Assistant/AI header buttons are gone).
-   The provider dropdown leads with "LSE Assistant", the hosted bot proxied
-   through /api/assistant on the user's LSE API key, then the user's OWN
-   agent CLIs (Claude, ChatGPT/Codex, Gemini, Kimi, Qwen, Copilot, OpenCode;
-   list built from /api/ai/status), cwd'd into a workspace that mirrors the
-   strategy editor: strategy.py <-> #bt-src (two-way, mtime-guarded),
-   backtest.py lets the agent run the engine itself. Agent CLIs get two
-   views: Chat (default) speaks /api/ai/chat, one structured turn per
-   message; Terminal is the agent's own TUI over the /api/ai/pty PTY, still
-   needed once per provider for interactive sign-in. The LSE Assistant is
-   chat-only. The terminal ships no AI and holds no keys; agent sign-in and
-   billing are the user's own subscription. */
+/* The AI rail keeps a conversation per model or agent. Managed models use
+   the hosted IDE, personal endpoints use the local adapter, and CLI agents
+   have their own chat and interactive terminal views. */
 
 // "lse" is a pseudo-provider: it never appears in /api/ai/status and takes
-// the hosted /api/assistant path instead of a local CLI.
-const AI_LABEL = { lse: "Veron",
+// the managed model API instead of a local CLI.
+const AI_LABEL = { lse: "Previous assistant",
                    claude: "Claude", codex: "ChatGPT", gemini: "Gemini",
                    kimi: "Kimi", qwen: "Qwen", copilot: "Copilot",
                    opencode: "OpenCode" };
@@ -5831,30 +6327,111 @@ const AI_LOGO_PATH = {
   kimi: { fill: "", d: "M21.765.351C22.998.351 24 1.353 24 2.586S22.998 4.82 21.765 4.82h-1.974c-.15 0-.26-.12-.26-.26V2.586A2.237 2.237 0 0 1 21.765.35M9.41 13.388l8.447-8.377c.16-.16.07-.471-.14-.471h-4.55s-.1.02-.14.06l-9.099 9.029c-.14.14-.35.02-.35-.21V4.81c0-.15-.1-.27-.221-.27H.22c-.12 0-.22.12-.22.27v18.57c0 .15.1.27.22.27h3.137c.12 0 .22-.12.22-.27v-3.79c0-.08.03-.16.08-.21l2.826-2.796c.07-.07.16-.08.241-.03l7.546 5.551a8.9 8.9 0 0 0 4.018 1.493c.12.01.23-.11.23-.27V19.76c0-.14-.08-.25-.19-.26a5.8 5.8 0 0 1-2.355-.942l-6.533-4.73c-.14-.09-.15-.32-.03-.441" },
 };
 
-// Logo as an inline-SVG span. LSE gets the brand's candlestick pair, not a
-// wordmark tile (no "LSE" lettering, just the candles).
-// Geometry and green are taken from the brand asset (frontend/src/assets/
-// lse-logo-dark.png, body green #0c5e24); the left candle rides currentColor
-// so it is black on light / white on dark, exactly how the PNG pair flips.
-// Providers without a known path (opencode, future registry additions) fall
-// back to a neutral monogram tile so the picker never shows a blank.
-const LSE_CANDLES_SVG =
-  '<svg viewBox="0 0 24 24" aria-hidden="true">' +
-  '<rect x="8.45" y="4.6" width="0.9" height="18.2" fill="currentColor"/>' +
-  '<rect x="6.5" y="8.2" width="4.8" height="10.7" fill="currentColor"/>' +
-  '<rect x="14.65" y="1.9" width="0.9" height="18.7" fill="#0c5e24"/>' +
-  '<rect x="12.7" y="6.2" width="4.8" height="11.1" fill="#0c5e24"/>' +
-  '</svg>';
 function aiLogoHtml(agent) {
-  if (agent === "lse") return `<span class="air-logo lse-candles">${LSE_CANDLES_SVG}</span>`;
+  const provider = TerminalModels.logo(agent);
+  if (provider) return provider;
+  if (agent === "lse") return '<span class="air-logo lse-wordmark" role="img" aria-label="London Strategic Edge"></span>';
   const p = AI_LOGO_PATH[agent];
   if (!p) {
     const mono = agent === "opencode" ? "&gt;_"
-      : aiEscape(((AI_LABEL[agent] || agent) + "?")[0].toUpperCase());
+      : aiEscape(((TerminalModels.label(agent) || AI_LABEL[agent] || agent) + "?")[0].toUpperCase());
     return `<span class="air-logo air-logo-mono">${mono}</span>`;
   }
   return `<span class="air-logo"><svg viewBox="0 0 24 24" aria-hidden="true">` +
     `${p.defs || ""}<path fill="${p.fill || "currentColor"}" d="${p.d}"/></svg></span>`;
+}
+
+/* The chat's rows between two paints. A paint used to empty the conversation and build every row again (every 48 ms
+   while a reply streams): text a person had selected was dropped, a window of reasoning or of source lost its place, and
+   each time a stretch of reasoning folded the whole chat stepped. Now a row whose build is the same as the node already
+   standing in the chat keeps that node, and the scroll position is set so that what was in view stays where it stood. */
+
+// The node to show for a row: the one standing in the chat when the new build is equal to it, else the new build.
+// `holds` is what the row's buttons were given besides the row itself: when that is another thing, the row is built anew.
+function chatRowKeep(box, key, node, holds) {
+  const rows = box.chatRows || (box.chatRows = new WeakMap()), had = rows.get(key);
+  if (had && had.holds === holds && had.node.parentNode === box && had.node.isEqualNode(node)) return had.node;
+  rows.set(key, {node, holds});
+  (box.chatRowOf || (box.chatRowOf = new WeakMap())).set(node, key);
+  return node;
+}
+
+// The chat's children become `rows`, in that order. A node already in its place is not touched.
+function chatRowsPlace(box, rows) {
+  const stay = new Set(rows);
+  for (const old of [...box.childNodes]) if (!stay.has(old)) old.remove();
+  let at = box.firstChild;
+  for (const row of rows) {
+    if (row === at) at = at.nextSibling;
+    else box.insertBefore(row, at);
+  }
+}
+
+// Room under the conversation (--air-hold, assistant.css): a row that folds leaves it, so that the rows above need not move.
+function chatHold(box, px) {
+  box.style.setProperty("--air-hold", Math.max(0, Math.ceil(px)) + "px");
+}
+
+// No more of that room than the place the reader is at needs.
+function chatHoldTrim(box) {
+  const hold = parseFloat(box.style.getPropertyValue("--air-hold")) || 0;
+  if (hold) chatHold(box, box.scrollTop > 0 ? Math.min(hold, box.scrollTop + box.clientHeight - (box.scrollHeight - hold)) : 0);
+}
+
+// The newest line is followed: the room a fold left is used up before the chat moves.
+function chatFollow(box) {
+  chatHoldTrim(box);
+  box.scrollTop = box.scrollHeight;
+}
+
+// Before a paint: where the reader is, and the rows in view with where each stands in the box.
+function chatViewRead(box) {
+  const edge = box.getBoundingClientRect().top, height = box.clientHeight, top = box.scrollTop, seen = [];
+  for (const row of box.children) {
+    const r = row.getBoundingClientRect();
+    if (r.bottom <= edge + 1) continue;
+    if (r.top >= edge + height) break;
+    seen.push({row, key:box.chatRowOf?.get(row), top:r.top - edge});
+  }
+  return {top, stick:top + height >= box.scrollHeight - 40, seen};
+}
+
+// After a paint: the scroll position at which what the reader was looking at stands where it stood.
+// The first row in view keeps its place: a row that folds closes upward and the rows above it do not move. Only a
+// reader following the newest line, with more than half of the view under the fold (an answer already long), keeps
+// that half in place instead. A reader at the newest line still follows it as it grows.
+function chatViewKeep(box, view) {
+  const height = box.clientHeight;
+  chatHold(box, height); // with a whole view of room under it, the conversation's own height can be read however short it is
+  const full = box.scrollHeight - height, natural = Math.max(0, full - height);
+  const edge = box.getBoundingClientRect().top, now = box.scrollTop, moved = new Map();
+  let first = null;
+  for (const was of view.seen) {
+    const row = was.row.parentNode === box ? was.row : box.chatRows?.get(was.key)?.node;
+    if (!row || row.parentNode !== box) continue;
+    const r = row.getBoundingClientRect(), shown = Math.min(was.top + r.height, height) - Math.max(was.top, 0);
+    if (shown <= 1) continue; // a row that folded out of the view is not what stays
+    const by = r.top - edge + now - was.top - view.top, group = Math.round(by);
+    moved.set(group, {by, px:(moved.get(group)?.px || 0) + shown});
+    if (first === null) first = group;
+  }
+  let top = view.stick ? natural : view.top; // a conversation none of whose rows was in view: as it always was
+  if (first !== null) {
+    let by = moved.get(first).by;
+    if (view.stick) {
+      let visible = moved.get(first).px;
+      for (const part of moved.values()) {
+        if (part.px > visible) { visible = part.px; by = part.by; }
+      }
+    }
+    // The scroll position is whole pixels and a row's height is not: the part of a pixel the last paint could not
+    // set is carried, or a window of reasoning growing above the view would creep the text under it.
+    top = (box.chatTop?.[0] === view.top ? box.chatTop[1] : view.top) + by;
+    if (view.stick && top < natural + 1) top = natural;
+  }
+  chatHold(box, first !== null && top > natural ? top + height - full : 0);
+  box.scrollTop = top;
+  box.chatTop = [box.scrollTop, Math.abs(box.scrollTop - top) < 1 ? top : box.scrollTop];
 }
 
 /* Composer "/" menu, mirroring the VS Code Claude composer menu: sectioned
@@ -5892,7 +6469,8 @@ const AIR_MODELS_KEY = "lset-air-models";
 const AIR_MODELS_MAX_AGE_MS = 7 * 86400 * 1000;
 const AIR_CLI_NAME = { claude: "Claude Code", codex: "Codex" };
 const AIR_UPDATE_CMD = { claude: "claude update", codex: "codex update" };
-const AIR_UPDATE_OFFERED_KEY = "lset-air-update-offered";
+const AIR_MODEL_REFRESH_MS = 60000;
+const aiModelChecks = {};
 const aiLiveModels = {};
 const aiCliUpdating = {}; // provider -> true while its updater runs
 
@@ -5902,14 +6480,21 @@ function aiModelsApply(agent, d, at) {
   const models = d.models
     .filter((m) => m && typeof m.id === "string" && m.id.length <= 100 &&
                    typeof m.name === "string" && m.name)
-    .map((m) => ({ id: m.id, name: text(m.name, 80), desc: text(m.desc, 200) }));
+    .map((m) => {
+      const row = { id: m.id, name: text(m.name, 80), desc: text(m.desc, 200) };
+      // The levels a model can be asked to think at, where the CLI says them (Codex).
+      const levels = (Array.isArray(m.levels) ? m.levels : []).filter((l) => typeof l === "string" && /^[a-z]{2,12}$/.test(l)).slice(0, 8);
+      if (levels.length) { row.levels = levels; if (levels.includes(m.level)) row.level = m.level; }
+      return row;
+    });
   if (!models.length) return false;
   const unavailable = (Array.isArray(d.unavailable) ? d.unavailable : [])
     .filter((m) => m && typeof m.name === "string" && m.name)
     .map((m) => ({ name: text(m.name, 80), desc: text(m.desc, 200) }));
   const c = d.cli;
-  // auto: true = the terminal keeps this CLI current, false = the user said
-  // no, null = never chosen. tried: a version an update did not reach.
+  // auto: true = the terminal keeps this CLI current (an engine from 2026-12-04 on says so too when the user never
+  // chose: on by default), false = the user said no, null = an older engine's never chosen. tried: a version an
+  // update did not reach, kept by the engine across launches.
   const auto = c && c.auto === true ? true : c && c.auto === false ? false : null;
   const cli = c && c.outdated === true && typeof c.installed === "string" && c.installed &&
               typeof c.latest === "string" && c.latest
@@ -5941,19 +6526,23 @@ function aiModelsApply(agent, d, at) {
 // menu can redraw; a CLI that cannot answer leaves the rows as they were.
 function aiModelsRefresh(agent, force) {
   if (!agent || agent === "lse") return Promise.resolve(false);
-  const rows = (one) => JSON.stringify(one ? [one.models, one.unavailable, one.cli] : null);
+  const rows = (one) => JSON.stringify(one ? [one.models, one.unavailable, one.cli, one.auto, one.version, one.fresh] : null);
   const before = rows(aiLiveModels[agent]);
+  const offline = () => {
+    if (aiLiveModels[agent]) aiLiveModels[agent].fresh = false;
+    return rows(aiLiveModels[agent]) !== before;
+  };
   return fetch("/api/ai/models?agent=" + encodeURIComponent(agent) + (force ? "&refresh=1" : ""),
                { cache: "no-store" })
     .then((r) => (r.ok ? r.json() : null))
     .then((d) => {
-      if (!aiModelsApply(agent, d)) return false;
+      if (!aiModelsApply(agent, d)) return offline();
       aiLiveModels[agent].fresh = true;
       try { localStorage.setItem(AIR_MODELS_KEY, JSON.stringify(aiLiveModels)); }
       catch (e) { /* cache is optional */ }
       return rows(aiLiveModels[agent]) !== before;
     })
-    .catch(() => false);
+    .catch(offline);
 }
 
 // Bring the CLI to its newest version: the engine runs the CLI's own
@@ -5976,30 +6565,12 @@ function aiCliUpdate(agent, asked) {
     });
 }
 
-// True when the terminal should update this CLI by itself now: the user
-// turned that on (or the terminal installed the CLI), the CLI has just said
-// it is behind, and this version has not already been tried without success.
+// True when the terminal should update this CLI by itself now: keeping it current is on (the default; the user can
+// turn it off), the CLI has just said it is behind, and this version has not already been tried without success.
 function aiShouldAutoUpdate(agent) {
   const live = aiLiveModels[agent];
   const c = live && live.fresh && live.cli;
   return !!c && c.auto === true && c.tried !== c.latest && !aiCliUpdating[agent];
-}
-
-// For a user who has not chosen: one line, once per new version, saying
-// the CLI is behind and how to update it. "" when there is nothing to say.
-function aiUpdateOffer(agent) {
-  const live = aiLiveModels[agent];
-  const c = live && live.fresh && live.cli;
-  if (!c || c.auto !== null) return "";
-  let seen = {};
-  try { seen = JSON.parse(localStorage.getItem(AIR_UPDATE_OFFERED_KEY) || "{}") || {}; }
-  catch (e) { seen = {}; }
-  if (seen[agent] === c.latest) return "";
-  seen[agent] = c.latest;
-  try { localStorage.setItem(AIR_UPDATE_OFFERED_KEY, JSON.stringify(seen)); }
-  catch (e) { /* then it is said again next launch */ }
-  return `${c.name} ${c.latest} is out; this computer has ${c.installed}, so the newest models ` +
-    "may be missing from the model menu. Type /update to update it now and keep it up to date.";
 }
 
 // Model choices per provider: the CLI's own list when it has answered,
@@ -6016,7 +6587,7 @@ function modelsFor(agent) {
 // newer CLI (shown, not selectable), then one click to update the CLI when
 // it is behind, then a typed name for every provider, so no list can ever
 // stand between a user and a model.
-function modelMenuRows(agent) {
+function modelMenuRows(agent, activeTurn = false) {
   const live = aiLiveModels[agent];
   const rows = modelsFor(agent).map((m) => ({ id: m.id, name: m.name, desc: m.desc }));
   ((live && live.unavailable) || []).forEach((m, i) => {
@@ -6026,10 +6597,14 @@ function modelMenuRows(agent) {
     const c = live.cli;
     rows.push(aiCliUpdating[agent]
       ? { id: "__update:cli", name: `Updating ${c.name}…`, needsUpdate: true, cliUpdate: true, busy: true,
-          desc: "A few seconds. The newest models appear here when it is done." }
+          desc: "The catalogue refreshes when the update finishes." }
       : { id: "__update:cli", name: `Update ${c.name} to ${c.latest}`, cliUpdate: true,
-          desc: `This computer has ${c.installed}; new models come with new versions. ` +
-                (c.auto === true ? "Click to update now." : "Click to update now and keep it up to date.") });
+          needsUpdate: activeTurn, busy: activeTurn,
+          desc: activeTurn ? "Available after the current reply finishes." : `Installed: ${c.installed}. Update now and keep it updated.` });
+  }
+  if (live?.fresh && live.version && AIR_CLI_NAME[agent]) {
+    rows.push({ id: "__auto-update", name: live.auto ? "Turn off automatic updates" : `Keep ${AIR_CLI_NAME[agent]} updated`,
+                desc: live.auto ? "Updates are installed between replies." : "Install CLI updates between replies." });
   }
   rows.push({ id: "__custom", name: "Custom model…", desc: "Type a model name" });
   return rows;
@@ -6039,10 +6614,12 @@ function modelMenuRows(agent) {
 // how to act.
 function modelUpdateNote(agent, row) {
   return `${row.name} needs a newer version of ${AIR_CLI_NAME[agent] || "this provider's CLI"}` +
-    (row.desc ? ` (${row.desc})` : "") + ". Type /update to update it now.";
+    (row.desc ? ` (${row.desc})` : "") + ". Open the model menu to see available CLI updates.";
 }
 
 const AIR_EFFORTS = ["default", "low", "medium", "high", "xhigh", "max"];
+// How many of a strategy's trades the assistant's chart marks (the service sends a result's newest 3,000).
+const TOOL_CHART_TRADES = 3000;
 
 /* ── Modes: how the assistant behaves this session ─────────────────
    A slash command sets a standing stance that rides with EVERY turn until
@@ -6129,20 +6706,7 @@ const AIR_HELP =
   AIR_MODES.map((m) => "/" + m.id + " " + m.desc).join("; ") +
   ". Add text after the command to run one turn in that stance without switching.";
 
-const LSE_HELP =
-  "Veron is hosted by London Strategic Edge and answers on " +
-  "your free LSE API key; it is free to use. It sees what is on your " +
-  "screen, and it can read your data library, run backtests, read your " +
-  "positions and fills, load candles, read the economic data and the " +
-  "research feed, read your workspace files, open pages in the app, and " +
-  "search the web (the tool strip above lists every tool).\n\n" +
-  "Commands: /usage today's messages against your daily allowance, /new " +
-  "fresh conversation, /help this text. For an agent that can edit files " +
-  "and run code on this machine, pick Claude or another provider in the " +
-  "dropdown above.\n\n" +
-  "Modes (a standing stance for every turn until /mode off): " +
-  AIR_MODES.map((m) => "/" + m.id + " " + m.desc).join("; ") +
-  ". Add text after the command to run one turn in that stance without switching.";
+const LSE_HELP = "DeepSeek and GLM use your LSE credits. Open the model menu to connect your own API key or your own model and chat without LSE credits. /new starts a new conversation. /usage shows your balance and next reset.";
 
 /* ── More than one window ────────────────────────────────────────────────
    The terminal can be open in several windows at once: MARKETS on one
@@ -6171,6 +6735,23 @@ const LSE_HELP =
 const lseWin = (typeof window !== "undefined" && window.__lseWin) ||
   { id: "main", token: "main.0", view: "" };
 const WIN_ACTIVE_KEY = "lset-win-active";
+const GLOBAL_CHART_KEY = "lse.global-chart." + lseWin.id;
+// The assistant rail's width the user dragged in the main window, kept as a share of the window ("24.50vw") and
+// never opened under the 380 px the default keeps (style.css #ai-rail). Every window opens at it; a drag in an extra
+// window lasts for that window only (a closed window's id is given to the next one, so a width kept per window came
+// back in the wrong one).
+const RAIL_WIDTH_KEY = "lset-air-width.main";
+function railWidthKept() {
+  let kept = "";
+  try { kept = localStorage.getItem(RAIL_WIDTH_KEY) || ""; } catch (e) { /* none */ }
+  return /^\d{1,2}(\.\d+)?vw$/.test(kept) ? "max(380px, " + kept + ")" : "";
+}
+
+// A thought's bold headings ("**Checking the factorization**") without touching ** in formulas or code
+// ("252**0.5", "sigma**2", "**kwargs").
+function stripBold(text) {
+  return String(text || "").replace(/(^|[\s([{"'\u201c\u2018])\*\*(?=[^\s*])([^*\n]*?[^\s*])\*\*(?=$|[\s)\]}.,:;!?"'\u201d\u2019])/gm, "$1$2");
+}
 
 /* The view on screen as "<section>" or "<section>/<sub-view id>": the rail
    tab's id without "rail-", and the lit sub-rail button's id. */
@@ -6518,8 +7099,11 @@ function setupAiPanel(hosted) {
     return;
   }
   const ai = { term: null, fit: null, ws: null, ptyAgent: null, poll: null,
-               push: null, mtime: 0, agent: "lse", mode: "chat",
+               push: null, mtime: 0, agent: TerminalModels.deepseek, mode: "chat",
                meta: {}, sessions: {}, chatsDir: "" };
+  window.addEventListener("theme-change", () => {
+    if (ai.term) ai.term.options.theme = terminalTextTheme();
+  });
   // Pull the on-disk chat log into localStorage once at startup, so history
   // survives a cleared cache or a different browser profile.
   syncChatsFromDisk();
@@ -6536,14 +7120,14 @@ function setupAiPanel(hosted) {
   };
   aiPanelSend = (text) => {
     if (!text) return false;
-    if (rail.classList.contains("collapsed")) $("air-expand").click();
+    revealAssistantRail();
     if (ai.mode !== "chat") setMode("chat");
     $("air-input").value = text;
     sendChat();
     return true;
   };
 
-  const label = (a) => (ai.meta[a] && ai.meta[a].label) || AI_LABEL[a] || a;
+  const label = (a) => TerminalModels.label(a) || (ai.meta[a] && ai.meta[a].label) || AI_LABEL[a] || a;
 
   /* ----- keeping the user's own CLI current -----
      A CLI lists only the models it knows, so the model menus are only as
@@ -6559,11 +7143,16 @@ function setupAiPanel(hosted) {
   }
   function redrawModelMenus() {
     renderModelBtn();
+    renderLevel();
     if (!$("air-model-menu").classList.contains("hidden")) renderModelMenu();
     if (ai.menu && ai.menu.view === "model" && !$("air-slash").classList.contains("hidden")) slashRender(true);
   }
   function cliUpdate(agent, asked) {
     if (aiCliUpdating[agent]) return Promise.resolve(null);
+    if (session(agent).busy) {
+      if (asked) noteTo(agent, "The CLI can be updated after the current reply finishes.");
+      return Promise.resolve(null);
+    }
     const c = (aiLiveModels[agent] || {}).cli;
     const name = (c && c.name) || cliName(agent);
     noteTo(agent, `Updating ${name}${c ? " to " + c.latest : ""}…`);
@@ -6587,17 +7176,22 @@ function setupAiPanel(hosted) {
     });
   }
   function modelsSync(agent, force) {
-    return aiModelsRefresh(agent, force).then((changed) => {
+    if (!AIR_CLI_NAME[agent]) return Promise.resolve(false);
+    const previous = aiModelChecks[agent];
+    if (previous?.pending) return previous.pending;
+    if (!force && previous && Date.now() - previous.at < AIR_MODEL_REFRESH_MS) return Promise.resolve(false);
+    const check = { at: Date.now() };
+    aiModelChecks[agent] = check;
+    check.pending = aiModelsRefresh(agent, force).then((changed) => {
       if (changed && ai.agent === agent) redrawModelMenus();
-      if (aiShouldAutoUpdate(agent) && !session(agent).busy) {
-        cliUpdate(agent, false);
-      } else {
-        const offer = aiUpdateOffer(agent);
-        if (offer) noteTo(agent, offer);
-      }
+      if (aiShouldAutoUpdate(agent) && !session(agent).busy) cliUpdate(agent, false);
       return changed;
-    });
+    }).finally(() => { check.pending = null; });
+    return check.pending;
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") modelsSync(ai.agent);
+  });
   function setAutoUpdate(agent, on) {
     return fetch("/api/ai/auto-update", { method: "POST", headers: { "Content-Type": "application/json" },
                                           body: JSON.stringify({ agent, enabled: !!on }) })
@@ -6606,7 +7200,7 @@ function setupAiPanel(hosted) {
         if (!d) { noteTo(agent, "The setting could not be saved."); return; }
         noteTo(agent, on
           ? `The terminal keeps ${cliName(agent)} up to date from now on.`
-          : `The terminal no longer updates ${cliName(agent)} by itself. /update still does it when you ask.`);
+          : `Automatic updates are off for ${cliName(agent)}. You can update it from the model menu.`);
         return modelsSync(agent, true);
       })
       .catch(() => noteTo(agent, "The setting could not be saved."));
@@ -6632,6 +7226,54 @@ function setupAiPanel(hosted) {
      Each entry also carries `sid`, the agent CLI's own session id, which is
      what makes reopening a chat resume the conversation instead of showing a
      transcript the agent has forgotten. */
+  let leavingChatPage = false;
+  window.addEventListener("pagehide", () => {
+    leavingChatPage = true;
+    for (const [agent, s] of Object.entries(ai.sessions)) {
+      if (!s.busy) continue;
+      s.msgs.push({kind: "note", text: "Reply interrupted when the window closed."});
+      persistChat(agent);
+    }
+  });
+  window.addEventListener("pageshow", () => { leavingChatPage = false; });
+  const pendingImportDrafts = new WeakSet();
+  const strategy = createChatWorkspaceFiles({
+    begin(s, row) {
+      if (!s.id) s.id = chatId();
+      if (s === session(ai.agent)) wsxShowChatRevision(s, row, strategy);
+    },
+    show(s, row) { wsxShowChatRevision(s, row, strategy); },
+    follow: chatFollow,
+    update(row) {
+      if (row.phase === "interrupted" || row.phase === "failed") {
+        for (const [path, draft] of wsx.chatDrafts) {
+          if (draft.row === row) { wsx.chatDrafts.delete(path); repaintLibraryTrees(); }
+        }
+      }
+      if (wsx.review?.row === row) wsxPaintChatRevision();
+    },
+    async save(s, row, previousDigest, copy) {
+      if (!s.id) s.id = chatId();
+      const target = wsxChatPath(s, row);
+      if (!copy && (wsx.bufs[target]?.dirty || py.open === target && py.dirty || editorWrites.has(target))) {
+        throw Object.assign(new Error("You have unsaved edits. Save this revision as a copy to keep both."), {status:409});
+      }
+      const res = await fetch("/api/ws-files/assistant", {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({chat_id:s.id, path:row.path, content:row.source, previous_digest:previousDigest, save_copy:copy})});
+      const result = await res.json();
+      if (!res.ok) throw Object.assign(new Error(result.detail || "Workspace could not save the file."), {status:res.status});
+      return result;
+    },
+    settled(s, row, scope) {
+      const pending = wsxChatPath(scope, {path:row.path});
+      if (wsx.chatDrafts.get(pending)?.row === row) wsx.chatDrafts.delete(pending);
+      refreshLibraryAll().catch(() => {});
+      if (s.id === scope.id && s.msgs.includes(row) && s === session(ai.agent)) persistChat(ai.agent);
+    },
+  });
+  const chatFiles = createChatFiles($, () => session(ai.agent), () => ai.agent,
+    () => focusLseKeyEntry(), () => billingHint());
+
   const CHATS_KEY = "lset-air-chats";
   const chatId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   function loadChats() {
@@ -6652,12 +7294,14 @@ function setupAiPanel(hosted) {
     const s = session(agent);
     // Transient cards (installs, sign-in offers) re-derive from live state,
     // so only real conversation turns are worth archiving.
-    const msgs = s.msgs.filter((m) => ["user", "text", "tool", "toolcard", "note", "error"].includes(m.kind));
+    const msgs = s.msgs.filter((m) => ["user", "text", "tool", "toolcard", "strategy", "thought", "note", "error"].includes(m.kind))
+      .map((m) => m.kind === "thought" && m.text.length > 20000 ? {...m, text:m.text.slice(0, 20000) + "\n…"} : m);
     const first = msgs.find((m) => m.kind === "user");
     if (!first) return; // nothing said yet: no archive entry
     if (!s.id) s.id = chatId();
-    const entry = { id: s.id, agent, ts: Date.now(), title: first.text.slice(0, 80),
-                    model: s.model || "", effort: s.effort || "", sid: s.sid || "",
+    const managed = TerminalModels.managed(agent);
+    const entry = { id: s.id, agent:managed ? "lse" : agent, ts: Date.now(), title: first.text.slice(0, 80),
+                    model: managed ? agent : s.model || "", effort: s.effort || "", sid: s.sid || "",
                     mode: s.mode || "", msgs };
     const list = loadChats().filter((c) => c.id !== s.id);
     list.unshift(entry);
@@ -6667,12 +7311,17 @@ function setupAiPanel(hosted) {
 
   // The durable half of persistChat. Fire and forget: a failed write must never
   // block the chat, and localStorage still holds the conversation either way.
+  const chatWrites = new Map();
   function saveChatToDisk(entry) {
-    fetch(`${API_PREFIX}/api/ai/chats/${encodeURIComponent(entry.id)}`, {
+    const body = JSON.stringify(entry);
+    const previous = chatWrites.get(entry.id) || Promise.resolve();
+    const pending = previous.then(() => fetch(`${API_PREFIX}/api/ai/chats/${encodeURIComponent(entry.id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(entry),
-    }).catch(() => { /* hosted build or engine restarting; localStorage stands */ });
+      body,
+    })).catch(() => { /* hosted build or engine restarting; localStorage stands */ });
+    chatWrites.set(entry.id, pending);
+    pending.then(() => { if (chatWrites.get(entry.id) === pending) chatWrites.delete(entry.id); });
   }
 
   // Merge the on-disk log into localStorage at startup. Disk is authoritative
@@ -6709,9 +7358,15 @@ function setupAiPanel(hosted) {
   // boundary, so just open a blank one. The agent's server-side context is
   // reset so the fresh chat really is fresh.
   function newChat() {
-    const s = session(ai.agent);
-    persistChat(ai.agent);
-    if (ai.agent === "lse" && s.abort) s.abort.abort();
+    resetChat(ai.agent, true);
+  }
+  function resetChat(agent, archive = false) {
+    const s = session(agent);
+    strategy.interrupt(s);
+    closePineRevision(s);
+    if (archive) persistChat(agent);
+    if (TerminalModels.api(agent) && s.abort) { s.abort.abort(); s.abort = null; }
+    s.attachment = null;
     s.msgs = [];
     s.id = chatId();
     s.sid = "";           // a new chat must not inherit the old thread
@@ -6735,10 +7390,23 @@ function setupAiPanel(hosted) {
   // the agent picks up where it stopped. The LSE Assistant needs none of this:
   // it replays the transcript to the model every turn already.
   function openChat(c) {
+    if (c.agent === "lse") {
+      const id = c.model || TerminalModels.deepseek;
+      TerminalModels.rememberManaged(id);
+      c = {...c, agent:id, model:""};
+    }
     const s = session(c.agent);
+    strategy.interrupt(s);
+    closePineRevision(s);
     if (s.id !== c.id) persistChat(c.agent); // keep the live chat before swapping it out
-    if (c.agent === "lse" && s.abort) s.abort.abort();
-    s.msgs = (c.msgs || []).slice();
+    if (TerminalModels.api(c.agent) && s.abort) { s.abort.abort(); s.abort = null; }
+    s.msgs = strategy.restore(c.msgs || []);
+    // A thought saved while it was still coming (a turn cut off) reopens finished, not as a live block.
+    for (const m of s.msgs) if (m && m.kind === "thought" && (m.live || !m.done)) {
+      m.live = false; m.done = true;
+      if (!m.title) m.title = stripBold(String(m.text || "").trim().split("\n")[0]).trim().slice(0, 140);
+    }
+    s.attachment = null;
     s.id = c.id;
     s.sid = c.sid || "";
     s.model = c.model || "";
@@ -6746,7 +7414,7 @@ function setupAiPanel(hosted) {
     s.mode = c.mode || "";
     s.busy = false;
     if (s.ws && s.ws.readyState === 1) {
-      if (c.agent === "lse" || !s.sid) {
+      if (TerminalModels.api(c.agent) || !s.sid) {
         s.ws.send(JSON.stringify({ type: "reset" }));
         s.ws.__sidSynced = "";
       } else {
@@ -6792,14 +7460,26 @@ function setupAiPanel(hosted) {
       del.className = "air-hist-del";
       del.title = "Delete this chat";
       del.innerHTML = "&#215;";
-      del.onclick = (ev) => {
+      del.setAttribute("aria-label", "Delete " + (c.title || "untitled chat"));
+      del.onclick = async (ev) => {
         ev.stopPropagation();
-        saveChats(loadChats().filter((x) => x.id !== c.id));
-        // Delete the file too, or the next syncChatsFromDisk would restore
-        // the chat the user just removed.
-        fetch(`${API_PREFIX}/api/ai/chats/${encodeURIComponent(c.id)}`,
-              { method: "DELETE" }).catch(() => {});
-        renderHist();
+        const open = Object.entries(ai.sessions).find(([, s]) => s.id === c.id);
+        if (open?.[1].busy) { status("Stop this chat before deleting it."); return; }
+        if (!window.confirm(`Delete “${c.title || "Untitled chat"}”?`)) return;
+        del.disabled = true;
+        try {
+          if (!hosted) {
+            await chatWrites.get(c.id);
+            const response = await fetch(`${API_PREFIX}/api/ai/chats/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+            if (!response.ok) throw new Error();
+          }
+          saveChats(loadChats().filter((x) => x.id !== c.id));
+          if (open && open[1].id === c.id) resetChat(open[0]);
+          renderHist();
+        } catch {
+          del.disabled = false;
+          status("Could not delete this chat. Try again.");
+        }
       };
       row.appendChild(del);
       row.onclick = () => openChat(c);
@@ -6822,14 +7502,8 @@ function setupAiPanel(hosted) {
     }
   }
 
-  // Provider picker: the hosted LSE Assistant always leads (it is the
-  // default and needs no local install), then the engine's agent registry,
-  // so a new agent on the server shows up here with no shell change. Every
-  // row carries the provider's logo and its install/sign-in state; the
-  // active row gets a check instead. Re-fetched when returning from the
-  // terminal view, so a completed sign-in flips the chat over.
+  // CLI status comes from the installed agent and its local sign-in.
   function agentStatus(name) {
-    if (name === "lse") return "Hosted";
     const m = ai.meta[name] || {};
     if (m.installed === false) return "Not installed";
     if (m.authed === false) return "Sign in";
@@ -6840,42 +7514,263 @@ function setupAiPanel(hosted) {
     if (m.identity && m.identity.email) return m.identity.email;
     return "Ready";
   }
-  function renderPicker() {
-    $("air-picker-btn").innerHTML = aiLogoHtml(ai.agent) +
-      `<span class="air-pick-cur">${aiEscape(label(ai.agent))}</span>` +
-      `<span class="air-caret">&#9662;</span>`;
-    const menu = $("air-picker-menu");
-    menu.innerHTML = "";
-    for (const name of ["lse"].concat(Object.keys(ai.meta))) {
-      const row = document.createElement("button");
-      row.className = "air-pick-row" + (name === ai.agent ? " active" : "");
-      row.innerHTML = aiLogoHtml(name) +
-        `<span class="air-pick-name">${aiEscape(label(name))}</span>` +
-        (name === ai.agent
-          ? '<span class="air-pick-check">&#10003;</span>'
-          : `<span class="air-pick-status">${aiEscape(agentStatus(name))}</span>`);
-      row.onclick = () => { menu.classList.add("hidden"); selectAgent(name); };
-      menu.appendChild(row);
+  // The thinking level of the LSE-credit models, under the service's own names for its levels;
+  // for Claude Code, its effort. Chosen beside the model and sent with every message.
+  const AIR_LEVELS = [["instant", "Instant", "Answers right away"], ["thinking", "Thinking", "Thinks in short steps as it works"],
+    ["extended", "Extended", "Thinks longer, for harder ideas"]];
+  function managedLevel() {
+    let level = ai.level || "";
+    if (!level) try { level = localStorage.getItem("lset-air-level") || ""; } catch (e) { /* the usual level serves */ }
+    return AIR_LEVELS.some(([id]) => id === level) ? level : "thinking";
+  }
+  // ChatGPT's levels are its CLI's own: those of the model chosen here, or, with none chosen, the ones every listed
+  // model has. Until a level is chosen here none is passed and ChatGPT keeps its own setting ("Level").
+  // An engine that does not say the levels cannot pass one on, and then no list is shown.
+  const levelName = (l) => l === "xhigh" ? "Extra high" : l[0].toUpperCase() + l.slice(1);
+  function codexLevels() {
+    const live = aiLiveModels.codex, s = session("codex");
+    if (!live) return [];
+    if (s.model) return live.models.find((m) => m.id === s.model)?.levels || [];
+    return live.models.filter((m) => m.levels).map((m) => m.levels).reduce((a, b) => a ? a.filter((l) => b.includes(l)) : b, null) || [];
+  }
+  function renderLevel() {
+    const id = ai.agent, box = $("air-level");
+    const managed = TerminalModels.managed(id);
+    const codex = id === "codex" ? codexLevels() : null;
+    box.hidden = !managed && id !== "claude" && !(codex && codex.length);
+    if (box.hidden) return;
+    if (codex) {
+      const s = session(id);
+      if (s.effort && !codex.includes(s.effort)) s.effort = "";
+      box.replaceChildren(...[["", "Level"]].concat(codex.map(l => [l, levelName(l)])).map(([value, name]) => {
+        const option = document.createElement("option");
+        option.value = value; option.textContent = name;
+        return option;
+      }));
+      box.value = s.effort || "";
+      box.setAttribute("aria-label", "Thinking level");
+      box.title = "How hard ChatGPT thinks before it answers";
+      box.onchange = () => { s.effort = box.value; };
+      return;
     }
+    const rows = managed ? AIR_LEVELS
+      : AIR_EFFORTS.map(e => [e, e === "default" ? "Effort" : e[0].toUpperCase() + e.slice(1), ""]);
+    box.replaceChildren(...rows.map(([value, name, says]) => {
+      const option = document.createElement("option");
+      option.value = value; option.textContent = name;
+      if (says) option.title = says;
+      return option;
+    }));
+    box.value = managed ? managedLevel() : session(id).effort || "default";
+    box.setAttribute("aria-label", managed ? "Thinking level" : "Effort");
+    box.title = managed ? "How long the model thinks before it answers" : "How much effort Claude gives a message";
+    box.onchange = () => {
+      if (!managed) { session(id).effort = box.value === "default" ? "" : box.value; return; }
+      ai.level = box.value;
+      try { localStorage.setItem("lset-air-level", box.value); } catch (e) { /* kept for this window */ }
+    };
+  }
+  function billingHint() {
+    renderLevel();
+    const id = ai.agent, st = TerminalModels.state;
+    const managed = TerminalModels.managed(id);
+    const task = $("air-ide-task");
+    task.hidden = false;
+    for (const opt of task.options) opt.hidden = !managed && !["auto","chart"].includes(opt.value);
+    task.value = session(id).ideTask || "auto";
+    task.onchange = () => { session(id).ideTask = task.value; };
+    chatFiles.render();
+    const button = $("air-connection");
+    button.hidden = false;
+    button.textContent = "Usage";
+    button.title = "Usage, credits and model connections";
+    button.onclick = () => {
+      const panel = $("model-connection");
+      if (panel.open && panel.dataset.page === "usage") panel.close();
+      else showConnection("account", id);
+    };
+  }
+  csSecretBox($("model-secret"));
+  const showConnection = TerminalModels.bindDialog(selectAgent, accountChanged => {
+    if (accountChanged) {
+      for (const id of Object.keys(ai.sessions).filter(TerminalModels.managed)) {
+        const previous = ai.sessions[id];
+        if (!previous) continue;
+        strategy.interrupt(previous);
+        persistChat(id);
+        previous.abort?.abort();
+        previous.abort = null;
+        delete ai.sessions[id];
+      }
+    }
+    renderPicker(); chatRender(); updateModeUi();
+  });
+
+  const pickerButton = $("air-picker-btn"), pickerMenu = $("air-picker-menu");
+  function closePicker(restoreFocus = false) {
+    pickerMenu.classList.add("hidden");
+    pickerButton.setAttribute("aria-expanded", "false");
+    if (restoreFocus) pickerButton.focus();
+  }
+  function renderPicker() {
+    pickerButton.innerHTML = aiLogoHtml(ai.agent) +
+      '<span class="air-pick-cur">' + aiEscape(label(ai.agent)) + '</span><span class="air-caret">&#9662;</span>';
+    const focused = pickerMenu.contains(document.activeElement) && document.activeElement.dataset.pickId;
+    const scroll = pickerMenu.scrollTop;
+    pickerMenu.replaceChildren();
+
+    function heading(title) {
+      const head = document.createElement("div");
+      head.className = "air-model-section"; head.textContent = title; pickerMenu.append(head);
+    }
+    function row({key, id, name, status, logo, action, disabled = false, active = false}) {
+      const button = document.createElement("button");
+      button.type = "button"; button.dataset.pickId = key;
+      if (id) button.dataset.provider = id;
+      button.className = "air-pick-row" + (active ? " active" : "");
+      button.disabled = disabled;
+      if (active) button.setAttribute("aria-current", "true");
+      button.innerHTML = logo + '<span class="air-pick-name">' + aiEscape(name) + '</span>' +
+        '<span class="air-pick-status">' + aiEscape(status) + '</span>' + (active ? '<span aria-label="Selected">✓</span>' : '');
+      button.onclick = () => { closePicker(true); action(); };
+      pickerMenu.append(button);
+      return button;
+    }
+    function agent(id, status, name = label(id)) {
+      row({key:id, id, name, status, logo:aiLogoHtml(id), action:() => selectAgent(id),
+           active:id === ai.agent, disabled:TerminalModels.managedUnavailable(id)});
+    }
+
+    const managedIds = TerminalModels.managedIds();
+    if (TerminalModels.managed(ai.agent) && !managedIds.includes(ai.agent)) managedIds.push(ai.agent);
+    if (managedIds.length) {
+      heading("LSE credits");
+      for (const id of managedIds) agent(id, TerminalModels.managedStatus(id));
+    }
+    const refresh = document.createElement("button");
+    refresh.type = "button"; refresh.className = "air-pick-row"; refresh.textContent = "Refresh managed models";
+    refresh.dataset.pickId = "refresh";
+    refresh.onclick = async () => {
+      refresh.disabled = true;
+      try { await refreshManagedCatalogue(true); }
+      finally { renderPicker(); }
+    };
+    pickerMenu.append(refresh);
+    if (TerminalModels.state.profiles.length) {
+      heading("Your connections");
+      for (const profile of TerminalModels.state.profiles) agent(profile.id, profile.model);
+    }
+    heading("Agent accounts");
+    const cliNames = {claude:"Claude", codex:"ChatGPT", gemini:"Gemini CLI", kimi:"Kimi CLI"};
+    const localAgents = ai.agentStatusLoaded ? Object.keys(ai.meta) : ["claude", "codex"];
+    for (const id of localAgents) {
+      const account = ai.meta[id];
+      const status = !account ? "Local CLI" : account.installed === false ? "Install CLI" : agentStatus(id);
+      agent(id, status, cliNames[id] || label(id));
+    }
+    for (const choice of TerminalModels.presetChoices(ai.agent)) {
+      const button = row({key:"preset:" + choice.id, name:choice.label, status:choice.status,
+        active:!!choice.selected && choice.selected === ai.agent, logo:TerminalModels.logo(choice.id),
+        action:() => choice.selected ? selectAgent(choice.selected) : showConnection("preset", choice.id)});
+      button.dataset.preset = choice.id;
+    }
+    const add = document.createElement("button");
+    add.type = "button"; add.className = "air-pick-row"; add.id = "air-add-model"; add.dataset.pickId = "custom";
+    add.innerHTML = '<span class="provider-add" aria-hidden="true">+</span><span><span id="air-add-model-label">Connect your own API</span><small id="air-add-model-hint"></small></span>';
+    add.querySelector("#air-add-model-hint").textContent = $("usage-own-billing").textContent;
+    add.setAttribute("aria-labelledby", "air-add-model-label");
+    add.setAttribute("aria-describedby", "air-add-model-hint");
+    add.onclick = () => { closePicker(true); showConnection("custom"); };
+    pickerMenu.append(add);
+    if (focused && !pickerMenu.classList.contains("hidden")) {
+      const enabled = [...pickerMenu.querySelectorAll("button:not(:disabled)")];
+      (enabled.find(item => item.dataset.pickId === focused) || enabled[0])?.focus({preventScroll:true});
+    }
+    pickerMenu.scrollTop = scroll;
+    billingHint();
   }
   function refreshStatus() {
-    return fetch("/api/ai/status").then((r) => r.json()).then((s) => {
-      ai.meta = s.meta || {};
+    return fetch("/api/ai/status").then((r) => {
+      if (!r.ok) throw new Error("Agent status unavailable");
+      return r.json();
+    }).then((s) => {
+      if (!s.meta || typeof s.meta !== "object" || Array.isArray(s.meta)) return;
+      ai.agentStatusLoaded = true;
+      ai.meta = s.meta;
       ai.paths = s.paths || {};
       renderPicker();
     }).catch(() => { renderPicker(); /* engine briefly away */ });
   }
   renderPicker();
   refreshStatus();
+  let chooseInitialManaged = true;
+  async function refreshManagedCatalogue(force) {
+    const changed = await TerminalModels.refreshCatalogue(force);
+    if (chooseInitialManaged && TerminalModels.state.catalogueStatus === "live") {
+      chooseInitialManaged = false;
+      const initial = TerminalModels.defaultManaged();
+      const current = session(ai.agent);
+      if (initial && ai.agent === TerminalModels.deepseek && !current.busy && !current.id && !current.msgs.length) {
+        selectAgent(initial, {focus:false});
+      }
+    }
+    return changed;
+  }
+  function refreshModelAccount() {
+    TerminalModels.refreshConnections().then(() => {
+      renderPicker(); chatRender();
+      return Promise.all([TerminalModels.refreshCredits(), refreshManagedCatalogue()]);
+    }).then(() => renderPicker()).catch(() => {});
+  }
+  refreshModelAccount();
+  document.addEventListener("lse-account-changed", () => {
+    TerminalModels.setCredits(null);
+    refreshModelAccount();
+    try { localStorage.setItem("lse-model-account-change", String(Date.now())); } catch {}
+  });
+  window.addEventListener("storage", event => {
+    if (event.key === "lse-model-account-change") {
+      TerminalModels.setCredits(null);
+      refreshModelAccount();
+    }
+  });
 
-  $("air-picker-btn").onclick = (e) => {
-    e.stopPropagation();
+  function openPicker() {
     histClose();
-    $("air-picker-menu").classList.toggle("hidden");
+    pickerMenu.classList.remove("hidden");
+    pickerButton.setAttribute("aria-expanded", "true");
+    (pickerMenu.querySelector("button[aria-current]:not(:disabled)") ||
+      pickerMenu.querySelector("button:not(:disabled)"))?.focus();
+    refreshManagedCatalogue().then(changed => { if (changed) renderPicker(); });
+    if (!TerminalModels.state.loaded) TerminalModels.refreshConnections().then(renderPicker).catch(() => {});
+  }
+  pickerButton.onclick = event => {
+    event.stopPropagation();
+    if (pickerMenu.classList.contains("hidden")) openPicker();
+    else closePicker(true);
   };
+  pickerButton.onkeydown = event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    openPicker();
+  };
+  pickerMenu.onkeydown = event => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") { closePicker(true); return; }
+    const buttons = [...pickerMenu.querySelectorAll("button:not(:disabled)")];
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : Math.max(0, Math.min(buttons.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+    buttons[next]?.focus();
+  };
+  pickerMenu.onfocusout = () => queueMicrotask(() => {
+    if (document.activeElement !== pickerButton && !pickerMenu.contains(document.activeElement)) closePicker();
+  });
   $("air-hist-btn").onclick = (e) => {
     e.stopPropagation();
-    $("air-picker-menu").classList.add("hidden");
+    closePicker();
     const menu = $("air-hist-menu");
     if (menu.classList.contains("hidden")) {
       renderHist(); // rebuilt on every open: chats archive as they happen
@@ -6931,7 +7826,7 @@ function setupAiPanel(hosted) {
     e.stopPropagation();
     histClose();
     modelClose();
-    $("air-picker-menu").classList.add("hidden");
+    closePicker();
     const menu = $("air-set-menu");
     if (!menu.classList.contains("hidden")) { setClose(); return; }
     menu.innerHTML = '<div class="air-set-head">loading…</div>';
@@ -6986,13 +7881,14 @@ function setupAiPanel(hosted) {
     for (const id of ["air-picker-menu", "air-hist-menu", "air-set-menu", "air-auto-menu", "air-model-menu"]) {
       const menu = $(id);
       if (!menu.classList.contains("hidden") && !menu.contains(e.target)) {
-        menu.classList.add("hidden");
+        if (id === "air-picker-menu") closePicker();
+        else menu.classList.add("hidden");
       }
     }
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      $("air-picker-menu").classList.add("hidden");
+      closePicker();
       histClose();
       setClose();
       autoClose();
@@ -7210,6 +8106,9 @@ function setupAiPanel(hosted) {
       more: ["read_workspace_file / list_workspace / write_workspace_file"],
       data: () => ({
         open_file: wsx.open, tabs: wsx.tabs || [],
+        // A data tab on screen ("data:<symbol>" in tabs): the library
+        // dataset the person is looking at, which pd.read_csv reads by name.
+        open_dataset: wsx.data ? wsx.data.symbol : null,
         terminal_mode: wsx.mode,
         // wsx tracks dirty per buffer, unlike py's single flag; report the
         // open file's state and every unsaved path, so "do I have unsaved
@@ -7361,8 +8260,8 @@ function setupAiPanel(hosted) {
         top_rows: (scrState.shown || []).slice(0, 10).map((r) => r.symbol),
       }) },
 
-    { id: "lse-connect", label: "LSE Connect",
-      what: "the LSE data key connect form (shown until a key is saved)",
+    { id: "lse-connect", label: "Market preview",
+      what: "the sample chart in Markets when no live source is active",
       more: ["the top-left key manager switches data sources"],
       data: () => ({ lse_key_connected: !!state.lseConfigured,
                      provider: state.provider || null }) },
@@ -7509,6 +8408,7 @@ function setupAiPanel(hosted) {
     // loginNext (set by the chat "Sign in" button) launches the CLI's own
     // sign-in flow instead of its normal TUI, one time.
     const login = ai.loginNext ? "&login=1" : "";
+    const signingIn = !!login;
     ai.loginNext = false;
     const ws = new WebSocket(
       `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${API_PREFIX}` +
@@ -7528,7 +8428,11 @@ function setupAiPanel(hosted) {
         } else if (m.type === "error") {
           ai.term.write(`\r\n  ${m.message}\r\n`);
         } else if (m.type === "exit") {
-          ai.term.write(`\r\n  [${label(ai.agent)} exited - switch views to restart]\r\n`);
+          ai.term.write(`\r\n  [${label(ai.agent)} ended. "Chat" above brings the chat back.]\r\n`);
+          // A sign-in started from the chat ends here, done or not: go back
+          // and ask again whether the machine is signed in, instead of
+          // leaving a finished terminal with no way out.
+          if (signingIn) setTimeout(() => { if (ai.ws === ws && ai.mode === "term") setMode("chat"); }, 1500);
         }
       } else {
         // First bytes of the new session: clear the screen into the
@@ -7720,9 +8624,22 @@ function setupAiPanel(hosted) {
     return w;
   }
 
+  // `codex login` signs the machine out, at OpenAI too, the moment it starts
+  // (seen on 0.169 to 0.173): a click on "Switch account" or on an error's
+  // "Sign in" button, then Cancel, left a signed-in user signed out. Ask first.
+  async function signInAsked() {
+    if (ai.agent === "codex" && (ai.meta.codex || {}).authed === true &&
+        !(await askConfirm("Signing in again signs ChatGPT out on this machine first. " +
+                           "If you then cancel, it stays signed out. Continue?", "Continue", "Not now"))) return;
+    startGuiLogin();
+  }
+
   function startGuiLogin() {
     if (ai.login && ai.login.ws) { try { ai.login.ws.close(); } catch (e) { /* replacing */ } }
-    const st = { agent: ai.agent, ws: null, url: "", codeWanted: false, err: "" };
+    const st = { agent: ai.agent, ws: null, url: "", codeWanted: false, err: "", at: Date.now(),
+                 wasIn: (ai.meta[ai.agent] || {}).authed === true };
+    // No link after 15 s means the CLI has shown nothing: say so (see buildLoginCard).
+    setTimeout(() => { if (ai.login === st && !st.url && !st.err && st.agent === ai.agent) chatRender(); }, 15500);
     ai.login = st;
     ai.cardJump = true; // the card renders above the transcript (see chatRender)
     const ws = new WebSocket(
@@ -7773,15 +8690,66 @@ function setupAiPanel(hosted) {
     chatRender();
   }
 
+  // A live thought ends when the CLI says so, or when its answer, a tool or the turn's end comes first:
+  // it then reads "Thought for N s" with its first line, and opens on a click.
+  // A streamed reply is finished when a tool card or a new stretch of thinking follows it (a chart turn's reply is
+  // finished by turn_end, which then draws its chart): until then it is drawn as unfinished and the status reads
+  // "Writing…".
+  function endOpenText(s, turn) {
+    if (turn?.chartIntent) return;
+    const t = s.msgs.findLast((x) => x.kind === "text" && !x.done);
+    if (t && (!turn || s.msgs.indexOf(t) > s.msgs.indexOf(turn))) t.done = true;
+  }
+
+  function endLiveThought(s) {
+    const t = s.msgs.findLast((x) => x.kind === "thought" && x.live && !x.done);
+    if (!t) return;
+    t.done = true; t.live = false;
+    t.seconds = Math.max(1, Math.round((Date.now() - (t.started || Date.now())) / 1000));
+    const words = t.text.trim();
+    if (!words) { s.msgs.splice(s.msgs.indexOf(t), 1); return; }
+    t.title = stripBold(words.split("\n")[0]).trim().slice(0, 140);
+  }
+
+  let chatRenderTimer = 0;
+  function chatRenderSoon() {
+    if (chatRenderTimer) return;
+    chatRenderTimer = setTimeout(() => { chatRenderTimer = 0; chatRender(); }, 60);
+  }
+
   function chatConnect(agent) {
     const s = session(agent);
     if (s.ws && s.ws.readyState <= 1) return s;
     const ws = new WebSocket(
       `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${API_PREFIX}` +
       `/api/ai/chat?agent=${encodeURIComponent(agent)}`);
-    ws.onmessage = (ev) => {
+    ws.onmessage = async (ev) => {
+      if (s.ws !== ws) return;
       const m = JSON.parse(ev.data);
+      const repair = s.pineRepair;
+      if (repair && repair.ws === ws) {
+        if (m.type === "checkpoint") return;
+        // A revision's thinking belongs to no message of the transcript.
+        if (m.type === "thinking" || m.type === "thinking_end") return;
+        if (m.type === "text") {
+          repair.text += m.text; workFor(repair.reply).draft = repair.text; paintChartStream(repair.reply); return;
+        }
+        if (m.type === "error" || m.type === "missing") {
+          repair.error = m.message || m.hint || "The agent could not complete its revision.";
+          if (m.type === "missing" || m.message === "a turn is already running") {
+            s.pineRepair = null; repair.reject(new Error(repair.error));
+          }
+          return;
+        }
+        if (m.type === "turn_end") {
+          s.pineRepair = null;
+          if (repair.error) repair.reject(new Error(repair.error));
+          else repair.resolve(repair.text);
+          return;
+        }
+      }
       const last = s.msgs[s.msgs.length - 1];
+      const turn = s.msgs.findLast(x => x.kind === 'user');
       if (m.type === "missing") {
         // Mid-conversation the user needs an answer bubble; on a fresh
         // transcript stay silent so the install hero (logo + one-click
@@ -7789,6 +8757,8 @@ function setupAiPanel(hosted) {
         if (s.msgs.length) s.msgs.push({ kind: "install", hint: m.hint || "" });
         refreshStatus().then(chatRender);
       } else if (m.type === "error") {
+        endLiveThought(s);
+        if (turn) turn.chartStopped = true;
         s.busy = false;
         s.msgs.push({ kind: "error", text: m.message || "error" });
         // A model the plan does not include would fail every turn until the
@@ -7803,6 +8773,8 @@ function setupAiPanel(hosted) {
         }
       } else if (m.type === "turn_start") {
         s.busy = true;
+      } else if (m.type === "cli_workspace_change") {
+        strategy.recordLocal(s, {path:m.path, before:m.before, source:m.source, localPath:m.path, phase:"saved"});
       } else if (m.type === "checkpoint") {
         // Pin the pre-turn snapshot to this turn's user message: its hover
         // revert button restores the workspace to before the turn ran.
@@ -7828,11 +8800,27 @@ function setupAiPanel(hosted) {
             "The transcript above is the record; it has not read it." });
           chatRender();
         }
+      } else if (m.type === "thinking" && m.stream) {
+        // Claude's thinking, chunk by chunk (its summaries): one live block that follows it, then folds.
+        if (last && last.kind === "thought" && !last.done && last.live && (last.mid || "") === (m.mid || "")) {
+          if (last.text.length < 200000) last.text += String(m.text || "");
+        } else {
+          endLiveThought(s);
+          endOpenText(s, turn);
+          s.msgs.push({ kind: "thought", text: String(m.text || ""), started: Date.now(), seconds: 0,
+                        done: false, open: false, live: true, mid: String(m.mid || "") });
+        }
+      } else if (m.type === "thinking_retract") {
+        // Claude Code abandoned that try (a dropped connection, its fall-back to a whole message) and starts again.
+        s.msgs = s.msgs.filter((x) => !(x.kind === "thought" && x.mid && x.mid === String(m.mid || "")));
+      } else if (m.type === "thinking_end") {
+        endLiveThought(s);
       } else if (m.type === "text") {
+        endLiveThought(s);
         if (m.stream && last && last.kind === "text" && !last.done) {
           last.text += m.text;
         } else {
-          s.msgs.push({ kind: "text", text: m.text, done: !m.stream });
+          s.msgs.push({ kind: "text", text: m.text, chartOnly:!!turn?.chartIntent, chartLanguage:turn?.chartLanguage, done: !m.stream && !turn?.chartIntent });
         }
         // A broken Windows sandbox turns every ChatGPT command into this
         // failure; offer the consent-gated fix right where it happens.
@@ -7841,9 +8829,18 @@ function setupAiPanel(hosted) {
           s.sandboxOffered = true;
           s.msgs.push({ kind: "sandbox_offer" });
         }
+      } else if (m.type === "thinking") {
+        // An agent's own account of its reasoning (ChatGPT's comes as a heading for each stretch), where it came.
+        const words = String(m.text || "").trim();
+        if (words) {
+          s.msgs.push({ kind: "thought", text: words, title: words.split("\n")[0].replace(/\*\*/g, "").trim().slice(0, 140),
+                        done: true, said: true, open: false });
+        }
       } else if (m.type === "tool") {
         s.msgs.push({ kind: "tool", name: m.name || "tool", detail: m.detail || "" });
       } else if (m.type === "tool_start") {
+        endLiveThought(s);
+        endOpenText(s, turn);
         // Collapsible tool card, VS Code style; a result may arrive for the
         // same id later (upsert: codex re-announces on completion).
         const ex = m.id && s.msgs.find((x) => x.kind === "toolcard" && x.id === m.id);
@@ -7869,14 +8866,46 @@ function setupAiPanel(hosted) {
         s.msgs.push({ kind: "permission", pid: m.pid, tool: m.tool || "tool",
                       detail: m.detail || "", status: "pending" });
       } else if (m.type === "turn_end") {
-        s.busy = false;
-        if (last && last.kind === "text") last.done = true;
+        endLiveThought(s);
+        const reply = s.msgs.findLast(x => x.kind === 'text');
+        if (reply && turn && s.msgs.indexOf(reply) > s.msgs.indexOf(turn)) {
+          reply.done = true;
+          if (turn.chartStopped && turn.chartIntent) storeInterruptedChart(turn,reply,'Stopped');
+          else await finishChart(agent, turn, reply);
+          chartWork.delete(reply);
+        }
+        if (s.ws === ws && s.msgs.includes(turn)) s.busy = false;
+      } else if (m.type === "stopped") {
+        // The engine ended the turn's CLI on the user's Stop (it says so after the CLI's last words).
+        if (s.msgs.at(-1)?.text !== "Stopped.") s.msgs.push({ kind: "note", text: "Stopped." });
       }
       // Archive at turn boundaries (and on errors), not per streamed delta.
       if (m.type === "turn_end" || m.type === "error") persistChat(agent);
-      if (agent === ai.agent) chatRender();
+      // A streamed chunk repaints at most every 60 ms (Claude sends one every few words); anything else at once.
+      if (agent === ai.agent) {
+        if (m.stream && (m.type === "text" || m.type === "thinking")) chatRenderSoon();
+        else chatRender();
+      }
     };
-    ws.onclose = () => { if (s.ws === ws) { s.ws = null; s.busy = false; } };
+    ws.onclose = () => {
+      if (s.pineRepair?.ws === ws) {
+        s.pineRepair.reject(new Error("The agent disconnected during the revision."));
+        s.pineRepair = null;
+      }
+      if (s.ws !== ws) return;
+      endLiveThought(s);
+      if (s.busy) s.msgs.push({kind:'note',text:'The agent disconnected before finishing.'});
+      const turn = s.msgs.findLast(x => x.kind === 'user');
+      if (s.busy && turn) {
+        turn.chartStopped = true;
+        const reply = s.msgs.findLast(x=>x.kind === 'text');
+        if (turn.chartIntent && reply && !reply.done && s.msgs.indexOf(reply)>s.msgs.indexOf(turn)) {
+          reply.done = true; storeInterruptedChart(turn,reply,'Connection interrupted'); persistChat(agent);
+        }
+      }
+      s.ws = null; s.busy = false;
+      if (ai.agent === agent) chatRender();
+    };
     s.ws = ws;
     return s;
   }
@@ -7898,6 +8927,20 @@ function setupAiPanel(hosted) {
       a.rel = "noopener";
       a.textContent = "Browser didn't open? Click here.";
       w.appendChild(a);
+      // The browser that opens is not always the one the account lives in.
+      const copy = document.createElement("button");
+      copy.className = "air-login-alt as-btn";
+      copy.textContent = "Copy the sign-in link";
+      copy.onclick = () => navigator.clipboard.writeText(st.url).then(
+        () => { copy.textContent = "Link copied. Paste it into your browser."; },
+        () => { copy.textContent = st.url; });
+      w.appendChild(copy);
+    } else if (!st.err && Date.now() - (st.at || 0) > 15000) {
+      const slow = document.createElement("div");
+      slow.className = "air-w-sub";
+      slow.textContent = `${label(st.agent)}'s sign-in has shown no page yet. If no browser opened, ` +
+        `press Cancel and use "Advanced: sign in via its terminal" to see what it says.`;
+      w.appendChild(slow);
     }
     if (!st.err && st.codeWanted) {
       const row = document.createElement("div");
@@ -7935,7 +8978,8 @@ function setupAiPanel(hosted) {
       // practice). Re-probe and say so rather
       // than letting the next message fail.
       refreshStatus().then(() => {
-        if ((ai.meta[st.agent] || {}).authed === false) {
+        // Only a user who was signed in has lost anything by cancelling.
+        if (st.wasIn && (ai.meta[st.agent] || {}).authed === false) {
           session(st.agent).msgs.push({ kind: "note",
             text: `Cancelling left ${label(st.agent)} signed out on this ` +
                   `machine. Sign in to continue.` });
@@ -7947,54 +8991,6 @@ function setupAiPanel(hosted) {
     return w;
   }
 
-  // LSE Assistant key card: the hosted assistant answered 401, so the LSE
-  // API key is missing or wrong. Same store as the MARKETS connect form
-  // (/api/config/lse_key); a save retries the message that hit the wall.
-  function buildLseKeyCard() {
-    const s = session("lse");
-    const w = document.createElement("div");
-    w.className = "air-login-card";
-    w.innerHTML = `<div class="air-w-name">${aiLogoHtml("lse")}Connect your LSE API key</div>` +
-      `<div class="air-w-sub">The assistant answers on your free LSE API ` +
-      `key (the same one MARKETS uses). ` +
-      // #api: land on the Databank section that mints the key, not the top
-      // of the catalogue page (same target as the MARKETS connect form).
-      `<a href="https://londonstrategicedge.com/data#api" target="_blank" ` +
-      `rel="noopener">Get one here</a>, then paste it:</div>`;
-    const row = document.createElement("div");
-    row.className = "air-code";
-    // a key box no browser offers to save (csSecretBox)
-    const inp = csSecretBox(document.createElement("input"));
-    inp.placeholder = "lse_live_...";
-    const ok = document.createElement("button");
-    ok.textContent = "Save";
-    ok.onclick = async () => {
-      const key = inp.value.trim();
-      if (!key) return;
-      ok.disabled = true;
-      const r = await fetch("/api/config/lse_key", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key }),
-      }).catch(() => null);
-      if (r && r.ok) {
-        resetPricePollKey();
-        s.needKey = false;
-        state.lseConfigured = true;
-        if (s.pending) { const t = s.pending; s.pending = null; lseSend(t); }
-        else chatRender();
-      } else {
-        ok.disabled = false;
-        s.msgs.push({ kind: "error", text: "could not save the key (engine away?)" });
-        chatRender();
-      }
-    };
-    row.appendChild(inp);
-    row.appendChild(ok);
-    w.appendChild(row);
-    return w;
-  }
-
   // A tool card carries Python when it is the strategy writer, or when the
   // text reads as Python anyway (the cloud names its tools its own way, so
   // the name alone cannot be trusted). Same test the chat fences use.
@@ -8003,24 +8999,693 @@ function setupAiPanel(hosted) {
       /(^|\n)\s*(import |from |def |class |trades\.append)/.test(m.command || "");
   }
 
+  let lastStudyChange = null, editingStudies = false;
+  function chartInventory() {
+    const key = state.provider + ":" + state.symbol;
+    const native = window.LSEChart?.studySettings?.(key);
+    const shell = state.activeIndicators.map((item, index) => {
+      const spec = state.indicatorSpecs.find(s => s.name === item.name);
+      return {id:"study:"+engineLabel(item)+":"+index, title:spec?.title || item.name, name:item.name,
+        kind:spec?.kind === "pine" ? "Pine" : "indicator", item, spec};
+    });
+    const rows = [...shell, ...ChartControls.nativeRows(native)];
+    const scope = JSON.stringify([key, state.timeframe, window.LSEChart?.layoutStore?.get().layout]);
+    return {key, scope, native, shell, rows, signature:JSON.stringify([scope, state.activeIndicators, native])};
+  }
+  function studyBrief() {
+    const {rows} = chartInventory();
+    return ChartControls.instruction + "\nApplied studies on this chart: " +
+      JSON.stringify(rows.map(({id,title,kind}) => ({id,title,kind:kind || "built-in"}))).slice(0,6000) + "\n";
+  }
+  async function applyStudyCommand(command, before, agent, sessionId) {
+    if (editingStudies) throw new Error("A chart change is already in progress.");
+    if (!before.native || !$("chart-pro")?.offsetWidth)
+      throw new Error("Open a single price chart and wait for its studies to load.");
+    if (chartInventory().signature !== before.signature) throw new Error("The chart changed. Ask again for this chart.");
+    editingStudies = true;
+    try {
+      const names = rows => rows.map(r => r.title).join(", ");
+      const chart = state.symbol + " · " + state.timeframe;
+      if (command.op === "style") {
+        const field = $("chart-type");
+        field.value = command.value; field.dispatchEvent(new Event("change"));
+        return "Switched "+chart+" to "+field.selectedOptions[0].textContent+".";
+      }
+      if (command.op === "interval") {
+        const button = [...$("timeframes").querySelectorAll("button")].find(b=>b.textContent === command.value);
+        if (!button || button.disabled) return "This source does not offer "+command.value+" bars for "+state.symbol+".";
+        button.click();
+        return "Set "+state.symbol+" to "+state.timeframe+".";
+      }
+      if (command.op === "book") {
+        const toggle = $("order-book-open");
+        if (!toggle || toggle.classList.contains("hidden")) return "The current data connection has no order book for "+state.symbol+".";
+        if (command.value) exchangeBooks.reveal(); else exchangeBooks.showTrading();
+        return (toggle.getAttribute("aria-expanded") === "true" ? "The order book is open" : "The order book is closed")+" for "+state.symbol+".";
+      }
+      if (command.op === "star") {
+        if (wlIsFav(state.symbol) !== command.value) wlToggleFav(state.symbol);
+        return state.symbol+(command.value ? " is on your watchlist." : " has been removed from your watchlist.");
+      }
+      if (command.op === "list") return before.rows.length
+        ? chart + " shows " + names(before.rows) + "." : chart + " has no indicators.";
+      if (command.op === "pick") return "Which indicators should I remove? " + (names(before.rows) || "This chart has none.");
+      let shell, native, receipt;
+      const old = lastStudyChange;
+      if (command.op === "undo") {
+        if (old?.after !== before.signature || old.agent !== agent || old.session !== sessionId)
+          return "There’s no indicator removal to undo on this chart in this conversation.";
+        shell = old.shell; native = old.native;
+        receipt = "Restored " + names(old.rows) + " on " + chart + ".";
+      } else {
+        const selected = before.shell.find(r => r.item.name === selectedPineId)?.id;
+        const targets = ChartControls.resolve(command, before.rows, selected);
+        if (command.op === "select" || command.op === "edit") {
+          if (targets.length !== 1) return "Choose one study to open.";
+          const row = targets[0];
+          if (row.kind !== "Pine") return row.title + " is a built-in study. Its settings are available in Indicators.";
+          selectPine(row.item.name);
+          if (command.op === "edit") {
+            await editAppliedPine(row.spec);
+            if ($("editor").classList.contains("hidden") || $("ed-name").value !== (row.spec.file || row.spec.name.slice(5)+".pine"))
+              return "The editor kept your current draft.";
+          }
+          return (command.op === "edit" ? "Opened the Pine source for " : "Selected ") + row.title + ".";
+        }
+        if (!targets.length) return before.rows.length ? "That selection is already applied." : chart + " already has no indicators.";
+        const ids = new Set(targets.map(i => i.id));
+        shell = before.shell.filter(i => !ids.has(i.id)).map(i => i.item);
+        native = ChartControls.without(before.native, ids);
+        receipt = "Removed " + names(targets) + " from " + chart + ".";
+        command = {...command, removed:targets.map(({title})=>({title}))};
+      }
+      const currentShell = state.activeIndicators;
+      const changedNative = JSON.stringify(native) !== JSON.stringify(before.native);
+      if (changedNative) await window.LSEChart.applyStudySettings(before.key, JSON.stringify(before.native), native);
+      if (before.scope !== chartInventory().scope || currentShell !== state.activeIndicators)
+        throw new Error("The chart changed during this request. Check the active chart.");
+      state.activeIndicators = shell;
+      try {
+        if (JSON.stringify(currentShell) !== JSON.stringify(shell)) await writeShellState();
+      } catch (err) {
+        if (state.activeIndicators === shell) state.activeIndicators = currentShell;
+        if (changedNative) await window.LSEChart.applyStudySettings(before.key, JSON.stringify(native), before.native);
+        throw err;
+      }
+      renderActiveIndicators(); renderIndicatorList();
+      const retained = new Set(shell.map(engineLabel));
+      state.engineIndicators = Object.fromEntries(Object.entries(state.engineIndicators || {}).filter(([k])=>retained.has(k)));
+      pushToChart();
+      if (indicatorQuery(currentShell) !== indicatorQuery(shell)) void loadChart();
+      const now = chartInventory();
+      lastStudyChange = command.op === "undo" ? null : {agent,session:sessionId,after:now.signature,
+        shell:structuredClone(currentShell), native:before.native, rows:command.removed};
+      return receipt;
+    } finally { editingStudies = false; }
+  }
+  async function runStudyTurn(agent, s, text, command, before) {
+    s.msgs.push({kind:"user",text});
+    persistChat(agent);
+    const id = s.id;
+    try {
+      const result = await applyStudyCommand(command, before, agent, id);
+      if (s.id === id) {
+        const note = {kind:"note", text:result};
+        s.msgs.push(note);
+        if (lastStudyChange?.session === id && result.startsWith("Removed ")) lastStudyChange.note = note;
+      }
+    } catch (err) { if (s.id === id) s.msgs.push({kind:"note",text:err.message || "Could not change the chart."}); }
+    if (s.id === id) persistChat(agent);
+    if (ai.agent === agent) chatRender();
+  }
+
+  const runningCharts = new WeakSet();
+  const chartWork = new WeakMap();
+  function workFor(msg) {
+    if (!chartWork.has(msg)) chartWork.set(msg, {sources: [], stage:'', panel:null, pre:null, draft:null});
+    return chartWork.get(msg);
+  }
+  function chartSources(msg, draft) {
+    const work = workFor(msg);
+    return work.sources.some(Boolean) ? work.sources.filter(Boolean) :
+      msg.chartLanguage === "python" ? ChatPython.livePreview(draft) : ChatCharts.livePreview(draft);
+  }
+  function liveChartPanel(msg) {
+    const work = workFor(msg);
+    if (!work.panel) {
+      work.panel = document.createElement('div');
+      work.panel.className = 'air-chart-work';
+    }
+    const language = msg.chartLanguage === 'python' ? 'Python' : 'Pine Script';
+    if (!work.pre) {
+      work.status = document.createElement('div');
+      work.status.className = 'air-chart-phase';work.status.setAttribute('role','status');
+      work.pre = document.createElement('pre');
+      work.pre.setAttribute('aria-label',language+' source');
+      work.panel.append(work.status, work.pre);
+      work.code = null;
+    }
+    const code = chartSources(msg, work.draft ?? msg.text).join('\n\n');
+    const phase = work.stage || (code ? 'Writing '+language+'…' : 'Thinking…');
+    if (work.status.textContent !== phase) work.status.textContent = phase;
+    work.pre.hidden = !code;
+    if (code !== work.code) {
+      if (language === 'Python') work.pre.innerHTML = pyTokenHTML(code);
+      else ChatCharts.paintPine(work.pre,code);
+      work.code = code;
+    }
+    return work.panel;
+  }
+  function paintChartStream(msg) {
+    const work = workFor(msg);
+    if (work.frame || !work.panel?.isConnected) return;
+    work.frame = requestAnimationFrame(() => {
+      work.frame = 0;
+      if (!work.panel.isConnected || chartWork.get(msg) !== work) return;
+      const box = $('air-msgs'), follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+      liveChartPanel(msg);
+      if (follow) chatFollow(box);
+    });
+  }
+  function chartSourceDelta(msg, event) {
+    const sources = workFor(msg).sources;
+    if (Number.isInteger(event.index) && event.index >= 0 && event.index < ChatCharts.maxStudies &&
+        typeof event.text === 'string' && (sources[event.index]?.length || 0) + event.text.length <= 32000)
+      sources[event.index] = (sources[event.index] || '') + event.text;
+  }
+  function storeInterruptedChart(turn,reply,reason) {
+    const work = workFor(reply);
+    const sources = chartSources(reply, work.draft ?? reply.text);
+    if (sources.length) {
+      reply.chartBase = turn.chartBase;
+      reply.chartLanguage = turn.chartLanguage || 'pine';
+      reply.text = ChatCharts.sourceReply(sources,{},'',reply.chartLanguage);
+      reply.chartResult = {draft:true,message:reason + ' · draft saved'};
+    } else reply.text = reason + '.';
+    delete reply.ideMessages;
+    chartWork.delete(reply);
+  }
+  function parseChartReply(text, language) {
+    return language === 'python' ? ChatPython.parse(text) : ChatCharts.parse(text);
+  }
+  function chartSurfaceVisible() {
+    return !$('charts').classList.contains('hidden') &&
+      ($('rail-markets').classList.contains('active') || $('rail-data').classList.contains('active'));
+  }
+  function onDisplayedChart(result) {
+    const layout = result?.layout;
+    if (!layout || result.error || !chartSurfaceVisible()) return false;
+    const now = ChatCharts.context();
+    return now.source === layout.shell.provider && now.symbol === layout.symbol && now.timeframe === layout.timeframe &&
+      (result.docs || []).every(doc => {
+        const index = layout.shell.indicators?.findIndex(item => item.name === doc.name);
+        const restoredName = ChatCharts.restoredStudyName(result.linkId, index);
+        return state.activeIndicators.some(item => item.name === doc.name || item.name === restoredName);
+      });
+  }
+  function refreshChartReceipts() {
+    const current = session(ai.agent);
+    if (!current.busy && current.msgs.some(m => m.chartResult?.layout && m.el?.isConnected &&
+        onDisplayedChart(m.chartResult) !== !!m.el.querySelector('.air-chart-applied'))) chatRender();
+  }
+  const chartReceiptObserver = new MutationObserver(refreshChartReceipts);
+  document.addEventListener('terminal-chart-restore', refreshChartReceipts);
+  for (const node of [$('ind-active'),document.querySelector('title')]) {
+    if (node) chartReceiptObserver.observe(node,{childList:true,subtree:true,characterData:true});
+  }
+  for (const node of [$('rail-markets'),$('charts')]) {
+    if (node) chartReceiptObserver.observe(node,{attributes:true,attributeFilter:['class']});
+  }
+  function chartTurn(text, task) {
+    const base = ChatCharts.context();
+    const active = new Set(state.activeIndicators.map(i => i.name));
+    const previous = session(ai.agent).msgs.flatMap(m => {
+      const layout = m.chartResult?.layout;
+      if (layout?.symbol !== base.symbol || layout.timeframe !== base.timeframe || layout.shell.provider !== base.source) return [];
+      const docs=(m.chartResult.docs || []).filter(d => active.has(d.name));
+      return docs.length ? [docs] : [];
+    });
+    const byName = new Map(previous.flat().map(d => [d.name,d]));
+    const edit = (!task || task === "auto" || task === "chart") ?
+      ChatCharts.revision(text, [...byName.values()]) || ChatCharts.revision(text, previous.at(-1)) : null;
+    const python = edit?.language === 'python' || typeof ChatPython !== 'undefined' && ChatPython.requested(text,task);
+    // Work on the Level 3 book open now is an ordinary turn, given the book's replay; a chart script cannot read it.
+    const bookWork = (!task || task === "auto") && exchangeBooks.sessionWork(text);
+    return {studyIds:chartInventory().rows.map(r=>r.id), chartBase:base, chartIntent:!bookWork && (python || !!edit || ChatCharts.intent(text, task)),
+      chartLanguage:python ? 'python' : 'pine', chartEdit:edit?.name,
+      chartAuto:!ChatCharts.previewOnly(text), chartCount:ChatCharts.requestedCount(text),
+      chartPage:document.querySelector(".rail-btn.active")?.id || ""};
+  }
+  function chartBrief(turn) {
+    const active = chartInventory().rows.map(r=>r.title);
+    const edit = turn.chartEdit && state.indicatorSpecs.find(s => s.name === turn.chartEdit);
+    const language = turn.chartLanguage === 'python' ? 'Python' : 'Pine';
+    return ["Current chart target: " + JSON.stringify(turn.chartBase), language === 'Python' ? ChatPython.instruction : ChatCharts.instruction,
+      "Active studies: " + active.join(", ").slice(0, 500),
+      turn.chartCount ? "The user requested exactly " + turn.chartCount + " separate indicators. Return that many complete "+language+" blocks. Give each a distinct title. If no periods are specified, use different sensible lookbacks and include the period in each title. A count is not a period." : "",
+      edit ? "Revise this existing study as a complete "+language+" script on the same chart. Preserve the rest of its behavior.\n" + edit.source.slice(0, 4500) : "", studyBrief()].filter(Boolean).join("\n") + "\n";
+  }
+  function sameView(turn) {
+    const now = ChatCharts.context(), base = turn.chartBase;
+    return base.source === now.source && base.symbol === now.symbol && base.timeframe === now.timeframe &&
+      (!turn.chartPage || turn.chartPage === document.querySelector(".rail-btn.active")?.id);
+  }
+  function closePineRevision(s) {
+    if (!s.pineRepair) return;
+    const pending = s.pineRepair;
+    s.pineRepair = null;
+    if (s.ws === pending.ws) s.ws = null;
+    pending.ws.close();
+    pending.reject(new Error("The conversation changed during the revision."));
+  }
+  function syncCliThread(s) {
+    if (!s.sid || s.ws.__sidSynced === s.sid) return;
+    // Reset first so an older engine without resume support cannot continue a different chat.
+    s.ws.send(JSON.stringify({type:"reset"}));
+    s.ws.send(JSON.stringify({type:"resume", sid:s.sid}));
+    s.ws.__sidSynced = s.sid;
+  }
+  const pineRepairLimit = 3;
+  async function requestChartRevision(agent, turn, reply, draft, issue, signal, accountRevision, mode = "repair") {
+    const s = session(agent);
+    const language = turn.chartLanguage === "python" ? "Python" : "Pine";
+    const ending = "Return one lse-chart block and complete "+language+" blocks. The desktop will run them again.";
+    const instruction = (mode === "decide" ? [
+      "The user asked for a study on the chart and expects to see it now, so do not ask a question.",
+      "Choose the most common reading of the request yourself, and say in one short sentence before the blocks what you chose.",
+      "Keep the current instrument and timeframe unless the request names another. " + ending,
+    ] : mode === "simplify" ? [
+      "Your study still does not run on the desktop, which reported: " + issue,
+      "Write the simplest version that still shows the main idea of the request: plot(), hline() and ta calculations on open, high, low, close and volume. Leave out boxes, labels, tables, arrays, loops and request.security.",
+      "Keep the original instrument and timeframe, and include every requested study. " + ending,
+    ] : [
+      "Revise your previous chart reply and return the complete replacement, including every requested study.",
+      "The desktop tested the draft and reported: " + issue,
+      "Keep the original instrument, timeframe, calculation and visual. Use only the available chart inputs.",
+      "Use a simpler supported implementation if necessary. " + ending,
+    ]).join("\n");
+    if (!TerminalModels.api(agent)) {
+      const ws = chatConnect(agent).ws;
+      return new Promise((resolve, reject) => {
+        const repair = {ws, reply, text:"", resolve, reject};
+        s.pineRepair = repair;
+        const send = () => {
+          if (s.pineRepair !== repair) return;
+          if (signal?.aborted || turn.chartStopped) { closePineRevision(s); return; }
+          try {
+            syncCliThread(s);
+            ws.send(JSON.stringify({type:"user", model:s.model || "", effort:s.effort || "", autonomy:autoLevel(),
+              text:instruction + "\nOriginal request: " + turn.text + "\n" + chartBrief(turn) +
+                "\nPrevious draft:\n" + draft.slice(0, 10000)}));
+          } catch (error) { s.pineRepair = null; reject(error); }
+        };
+        if (ws.readyState === WebSocket.OPEN) send();
+        else ws.addEventListener("open", send, {once:true});
+      });
+    }
+    const headers = {"Content-Type":"application/json"};
+    const managed = TerminalModels.managed(agent);
+    if (managed) {
+      if (!accountRevision || TerminalModels.state.account_revision !== accountRevision)
+        throw new Error("The connected account changed during verification.");
+      headers["X-LSE-Account-Revision"] = accountRevision;
+    }
+    const response = await fetch("/api/models/chat", {method:"POST", headers, signal,
+      body:JSON.stringify({provider:agent, task:"chart", mode:"instant", context:chartBrief(turn),
+        messages:[...chatFiles.messages(turn), {role:"assistant", content:draft}, {role:"user", content:instruction}]})});
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(typeof detail.detail === "string" ? detail.detail : "The model connection could not complete the revision.");
+    }
+    let revised = "", finished = false;
+    await TerminalModels.readStream(response, event => {
+      if (managed && event.credits && TerminalModels.state.account_revision === accountRevision) TerminalModels.setCredits(event.credits);
+      if (event.type === "error") throw new Error(event.message || "The model could not finish the revision.");
+      if (event.type === "text") {
+        revised += event.text;
+        workFor(reply).draft = revised;
+        paintChartStream(reply);
+      } else if (event.type === "chart_source") {
+        chartSourceDelta(reply,event);
+        paintChartStream(reply);
+      }
+      if (event.type === "done") {
+        if (managed && event.model !== agent) throw new Error("The model connection changed during the revision.");
+        finished = true;
+      }
+    });
+    if (!finished) throw new Error("The agent disconnected during the revision.");
+    return revised;
+  }
+
+  function chartFailure(message) {
+    const error = new Error(message);
+    error.pineDiagnostic = true;
+    return error;
+  }
+  async function verifyReplyChart(agent, turn, reply, {manual = false, signal, accountRevision} = {}) {
+    const s = session(agent);
+    if (runningCharts.has(reply) || !s.msgs.includes(reply)) return;
+    let draft = reply.text, revisions = 0, requestedChart, knownSources = [];
+    const language = reply.chartLanguage = turn.chartLanguage || reply.chartLanguage || 'pine';
+    const work = workFor(reply);
+    let lastIssue = '';
+    let decided = false;                   // the model was asked once to choose a reading itself
+    let ranBefore = null;                  // a draft that runs and draws, kept while one revision of how it looks is tried
+    let flawNote = '';                     // what the person is told when that draft is the one drawn
+    let lenient = !!turn.chartLocal;       // draw a study whose only fault is how it looks
+    const present = () => s.msgs.includes(reply) && !turn.chartStopped && !signal?.aborted && ai.agent === agent;
+    const inView = manual || sameView(turn);
+    const active = () => present() && (manual || !inView || sameView(turn));
+    const report = stage => {
+      workFor(reply).stage = stage;
+      if (present()) chatRender();
+    };
+    const unavailable = (message, stopped = false) => {
+      if (!s.msgs.includes(reply)) return;
+      if (reply.chartResult?.linkId) {
+        reply.chartResult = {...reply.chartResult, error:true, message};
+        return;
+      }
+      if (knownSources.length) {
+        const target = requestedChart || {};
+        reply.text = ChatCharts.sourceReply(knownSources,target,'',language);
+        reply.chartBase = turn.chartBase;
+        reply.chartResult = {draft:true, message:stopped ? 'Stopped · draft saved' : 'Draft saved',
+          description:message, standardOrderBlocks:!stopped && !turn.chartLocal && language === 'pine' && ChartRequests.orderBlocks(turn.text)};
+      } else {
+        reply.text = message;
+        delete reply.chartBase; delete reply.chartResult;
+      }
+      delete reply.chartError; delete reply.ideMessages;
+    };
+    // No draft passed whole. The terminal still draws what it can, and says which: the studies of a draft that do
+    // run, or its own built-in study of the name the request used. True when something was put on the chart.
+    const drawWhatRuns = async (drafts, question) => {
+      if (!active() || !(manual || (turn.chartIntent && turn.chartAuto !== false && inView))) return false;
+      for (const candidate of language === 'pine' ? new Set(drafts.filter(Boolean)) : []) {
+        let plan;
+        try { plan = parseChartReply(candidate, language); } catch { continue; }
+        if (!plan?.scripts.length) continue;
+        if (requestedChart) plan.target = {symbol:requestedChart.symbol, timeframe:requestedChart.timeframe};
+        else if (!(manual || plan.hasTarget || turn.chartEdit || ChatCharts.onCurrentChart(turn.text, turn.chartBase.symbol))) continue;
+        try {
+          const opened = await ChatCharts.open(plan, turn.chartBase, active, null, turn.chartEdit, report, false, {lenient:true, salvage:true});
+          if (!s.msgs.includes(reply)) return true;
+          const linkId = await ChatCharts.saveLayout(opened.layout).catch(() => null);
+          const all = opened.scripts.length + opened.failed.length;
+          reply.text = ChatCharts.sourceReply(opened.scripts, plan.target, '', language);
+          reply.chartBase = turn.chartBase;
+          reply.chartEdit = turn.chartEdit;
+          reply.chartResult = {docs:opened.docs, layout:opened.layout, linkId, message:"Opened " + opened.symbol + " · " + opened.timeframe, leftOut:opened.failed,
+            description:opened.failed.length ? "Drew " + opened.scripts.length + " of " + all + " studies. The " + (opened.failed.length === 1 ? "other" : "others") + " did not run on the chart engine." : ""};
+          delete reply.chartError; delete reply.ideMessages;
+          return true;
+        } catch (error) { if (!error.pineDiagnostic) throw error; }
+      }
+      const here = !requestedChart || (requestedChart.symbol === (turn.chartBase.symbol || "").toUpperCase() && requestedChart.timeframe === turn.chartBase.timeframe);
+      const builtins = here && language === 'pine' && sameView(turn) && chartSurfaceVisible()
+        ? ChatCharts.builtinFor(turn.text, state.indicatorSpecs).filter(b => !state.activeIndicators.some(i => i.name === b.name)) : [];
+      if (!builtins.length) return false;
+      for (const b of builtins) state.activeIndicators.push({name:b.name, params:b.params});
+      renderActiveIndicators(); renderIndicatorList();
+      await loadChart();
+      saveShellState();
+      const names = builtins.map(b => b.title + (b.params.length ? " " + b.params.length : "")).join(", ");
+      unavailable(knownSources.length ? "The study written for this did not run on the chart engine, so the terminal's own " + names + " is on the chart instead. The draft is below to go on from."
+        : (question ? question + "\n\n" : "") + "For now the terminal's own " + names + " is on the chart. Tell me what to change.");
+      return true;
+    };
+    runningCharts.add(reply);
+    try {
+      while (active()) {
+        try {
+          let plan;
+          const partial = chartSources(reply,draft);
+          if (partial.length && !knownSources.length) knownSources = partial;
+          try { plan = parseChartReply(draft, language); } catch (error) { throw chartFailure(error.message); }
+          if (!plan?.scripts.length && work.sources.some(Boolean)) {
+            draft = ChatCharts.sourceReply(work.sources.filter(Boolean),plan?.target || requestedChart || {},plan?.prose || '',language);
+            plan = parseChartReply(draft,language);
+          }
+          if (plan?.scripts.length) knownSources = plan.scripts;
+          if (!plan) {
+            if (!turn.chartIntent) return;
+            const failure = chartFailure("The reply did not contain a complete chart action and study source.");
+            failure.pineAsked = !/```|~~~/u.test(draft) && /\?\s*$/.test(draft.trim());
+            throw failure;
+          }
+          const symbol = (plan.target.symbol || turn.chartBase.symbol || "").trim().toUpperCase();
+          const timeframe = (plan.target.timeframe || turn.chartBase.timeframe || "").trim();
+          if (requestedChart && (symbol !== requestedChart.symbol || timeframe !== requestedChart.timeframe))
+            throw chartFailure("Keep the original chart target " + requestedChart.symbol + " at " + requestedChart.timeframe + ".");
+          if (!requestedChart && (plan.hasTarget || ChatCharts.onCurrentChart(turn.text, turn.chartBase.symbol)))
+            requestedChart = {symbol, timeframe};
+          if (turn.chartCount && plan.scripts.length !== turn.chartCount)
+            throw chartFailure("The request needs " + turn.chartCount + " studies. The draft contains " + plan.scripts.length + ".");
+          if (!plan.scripts.length && /\b(?:indicator|study|overlay|pine script)s?\b/i.test(turn.text))
+            throw chartFailure("The chart action has no study source for the requested indicator.");
+          const apply = manual || (turn.chartIntent && turn.chartAuto !== false && inView &&
+            (plan.hasTarget || turn.chartEdit || ChatCharts.onCurrentChart(turn.text, turn.chartBase.symbol)));
+          let result = {};
+          if (manual && reply.chartResult?.linkId) {
+            const opened = await ChatCharts.restore(reply.chartResult.linkId);
+            result = {...reply.chartResult, error:false, message:"Opened " + opened.symbol + " · " + opened.timeframe};
+          } else if (apply || plan.scripts.length) {
+            const opened = await ChatCharts.open(plan, turn.chartBase, active, null, turn.chartEdit, report, !apply, {lenient, request:turn.text});
+            if (apply) {
+              const linkId = await ChatCharts.saveLayout(opened.layout).catch(() => null);
+              result = {docs:opened.docs, layout:opened.layout, linkId, message:"Opened " + opened.symbol + " · " + opened.timeframe};
+            } else result.message = "Verified on " + opened.symbol + " · " + opened.timeframe;
+            // The card stands for the whole reply to a request for a drawing, so the one sentence in which the model
+            // says which reading it chose is shown on it; so is what cannot be seen yet in a study drawn as first written.
+            const said = reply.chartOnly !== false && /^[^.!?\n]{8,200}[.!?](?=\s|$)/.exec(oneLine(plan.prose || ""))?.[0];
+            result.description = [turn.chartDescription, said, lenient && draft === ranBefore && flawNote, opened.quiet && "No qualifying breakout in these bars. " +
+              (apply ? "Watching for the next confirmed close." : "The study draws on a confirmed breakout.")].filter(Boolean).join(" ");
+          }
+          if (!s.msgs.includes(reply)) return;
+          reply.text = draft;
+          reply.chartBase = turn.chartBase;
+          reply.chartEdit = turn.chartEdit;
+          reply.chartResult = result;
+          delete reply.chartError;
+          if (revisions) delete reply.ideMessages;
+          return;
+        } catch (error) {
+          if (!active()) break;
+          if (!error.pineDiagnostic) throw error;
+          const issue = oneLine(error.message);
+          if (ranBefore && !lenient) {
+            // The revision of a study that ran did not come out better: the one that ran is drawn.
+            draft = ranBefore; lenient = true; work.draft = draft;
+            continue;
+          }
+          const again = !!error.pineAsked && decided;      // asked to choose a reading itself, it asked again
+          if (turn.chartLocal || again || revisions === pineRepairLimit || (revisions && issue === lastIssue && draft === work.previousDraft)) {
+            const question = again ? ChatCharts.chartAnswer(draft).trim() : "";
+            if (!turn.chartLocal && await drawWhatRuns([draft, work.previousDraft], question)) return;
+            const message = question ? question
+              : !knownSources.length ? "The reply did not include a study. Which price, signal or level should the chart draw?"
+              : /no visible|undefined coordinates|finite output/i.test(issue) ? "The calculation returned no drawable values on these candles. The source is available below."
+              : /original chart target/i.test(issue) ? "The revision switched instruments. The requested chart is still selected."
+              : /studies\. The draft contains/i.test(issue) ? issue
+              : "This version uses a calculation the chart engine could not run. The source is available below.";
+            unavailable(message);
+            return;
+          }
+          if (error.pineCosmetic) { ranBefore = draft; flawNote = error.pineNote || ''; }
+          lastIssue = issue;
+          work.previousDraft = draft;
+          liveChartPanel(reply);
+          work.pre = null; work.sources = []; work.draft = '';
+          const mode = error.pineAsked ? "decide" : language === 'pine' && !error.pineCosmetic && revisions + 1 === pineRepairLimit ? "simplify" : "repair";
+          decided = decided || mode === "decide";
+          revisions++;
+          report(mode === "decide" ? "Choosing a reading and writing the study…" : mode === "simplify" ? "Writing a simpler version · " + revisions : "Revising and testing the indicator · " + revisions);
+          draft = await requestChartRevision(agent, turn, reply, draft, issue, signal, accountRevision, mode);
+          work.draft = draft;
+        }
+      }
+      unavailable("Chart verification stopped.",true);
+    } catch (error) {
+      unavailable(active() ? error.message : "Chart verification stopped.",!active());
+    } finally {
+      runningCharts.delete(reply);
+      chartWork.delete(reply);
+      if (ai.agent === agent) chatRender();
+    }
+  }
+
+  async function openReplyChart(agent, reply, automatic = false) {
+    const s = session(agent), index = s.msgs.indexOf(reply);
+    const original = s.msgs.slice(0, index).findLast(m => m.kind === "user");
+    if (!original || !reply.chartBase || (!automatic && s.busy)) return;
+    const request = {...original, chartBase:reply.chartBase, chartEdit:reply.chartEdit, chartIntent:true, chartStopped:false};
+    const map = ChatCharts.orderMapRequest(original.text, "auto");
+    const controller = new AbortController();
+    s.busy = true; s.abort = controller;
+    try {
+      if (map) {
+        reply.text = await exchangeBooks.openOrderMap(map.symbol, () => s.msgs.includes(reply) && !controller.signal.aborted) || "Opening the order map was interrupted.";
+        delete reply.chartBase; delete reply.chartResult; delete reply.chartError; delete reply.ideMessages;
+      } else {
+        await verifyReplyChart(agent, request, reply, {manual:true, signal:controller.signal, accountRevision:TerminalModels.state.account_revision});
+      }
+    } catch (error) {
+      reply.text = error.message; delete reply.chartBase; delete reply.chartResult;
+    } finally {
+      if (s.abort === controller) { s.abort = null; s.busy = false; }
+      if (s.msgs.includes(reply)) persistChat(agent);
+      if (ai.agent === agent) chatRender();
+    }
+  }
+  // show_chart from an LSE-credit model: the Markets chart on the LSE connection at the instrument and timeframe,
+  // the indicators named added to the chart's own, and the trades of the file named.
+  const runTrades = new WeakMap();
+  let toolCharts = Promise.resolve();
+  function tradesFor(s, spec, symbol) {
+    if (!spec.tradesOf) return null;
+    const same = name => [symbol, spec.symbol].some(wanted => String(name || "").toUpperCase() === wanted.toUpperCase());
+    const rule = title => String(title || "").replace(/\s·\s(?:design|held-back) period$/, "");
+    for (let i = s.msgs.length - 1; i >= 0; i--) {
+      const row = s.msgs[i];
+      if (row.kind !== "toolcard" || row.strategyPath !== spec.tradesOf) continue;
+      let results = runTrades.get(row);
+      if (!results && row.command) {
+        try { results = [JSON.parse(row.command)]; } catch (e) { results = []; }
+      }
+      const traded = (results || []).filter(r => Array.isArray(r?.trades) && r.trades.length && same(r.symbol));
+      if (!traded.length) continue;
+      // One rule shown as two periods is one list of trades; different rules are never joined.
+      const first = rule(traded[0].title), seen = new Set(), trades = [];
+      let total = 0;
+      for (const result of traded.filter(r => rule(r.title) === first)) {
+        total += Number.isFinite(result.trades_total) ? result.trades_total : result.trades.length;
+        for (const t of result.trades) {
+          const key = t.slice(0, 3).join("|");
+          if (!seen.has(key) && Number.isFinite(t[0]) && Number.isFinite(t[3])) { seen.add(key); trades.push(t); }
+        }
+      }
+      trades.sort((a, b) => a[0] - b[0]);
+      return {trades, total:Math.max(total, trades.length), timeframe:traded[0].timeframe || "",
+        periods:traded.filter(r => rule(r.title) === first).length};
+    }
+    return null;
+  }
+  async function toolStudies(key, words) {
+    if (!words.length) return {named:[], left:[]};
+    // A chart that has just changed instrument takes up that instrument's own settings a moment later: when they
+    // moved under the first try they are read and set again.
+    let failure = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let current = null;
+      for (let i = 0; i < 50 && !(current = window.LSEChart?.studySettings?.(key)); i++) await new Promise(r => setTimeout(r, 100));
+      if (!current) return {named:[], left:words};
+      const plan = ChatToolDetails.studies(words, window.LSEChart.indicatorDefaults(), current);
+      if (JSON.stringify(plan.next) === JSON.stringify(current)) return plan;
+      try {
+        await window.LSEChart.applyStudySettings(key, JSON.stringify(current), plan.next);
+        return plan;
+      } catch (e) {
+        failure = e;
+        await new Promise(r => setTimeout(r, 450));
+      }
+    }
+    throw failure;
+  }
+  function openToolChart(agent, s, row) {
+    const spec = row.chart;
+    if (!spec || row.chartOpening) return toolCharts;
+    const repaint = () => { if (ai.agent === agent && ai.sessions[agent] === s) chatRender(); };
+    row.chartOpening = true; row.chartFailed = false; row.chartWaiting = false; row.chartNote = "Opening the chart…";
+    repaint();
+    const open = async () => {
+      try {
+        const marks = tradesFor(s, spec, spec.symbol);
+        const base = {source:"lse", symbol:state.provider === "lse" ? state.symbol || "" : "", timeframe:state.timeframe};
+        const frame = spec.timeframe || (/^\d{1,3}[mhdw]$/.test(marks?.timeframe || "") ? marks.timeframe : "1d");
+        const opened = await ChatCharts.open({target:{symbol:spec.symbol, timeframe:frame}, scripts:[], language:"pine"}, base);
+        const said = ["Open on Markets: " + opened.symbol + " · " + opened.timeframe + "."];
+        // The chart is open from here on: an indicator that cannot be set is said, and is not a chart that failed.
+        try {
+          const studies = await toolStudies("lse:" + opened.symbol, spec.indicators);
+          if (studies.named.length) said.push("Drawn: " + studies.named.join(", ") + ".");
+          if (studies.left.length) said.push("Not drawn: " + studies.left.join(", ") + ".");
+        } catch (e) {
+          said.push("The indicators were not set: " + (oneLine(e.message || e) || "the chart changed") + ".");
+        }
+        if (marks) {
+          const shown = marks.trades.slice(-TOOL_CHART_TRADES);
+          state.chatTrades = {symbol:opened.symbol, marks:shown.map(([entered, left, side, price, out, , pnl]) =>
+            ({time:entered, price, side:side === "short" ? "sell" : "buy", mark:true, pnl:Number.isFinite(pnl) ? pnl : undefined,
+              ...(Number.isFinite(left) && Number.isFinite(out) ? {exitTime:left, exitPrice:out} : {})}))};
+          const count = n => n.toLocaleString("en-GB") + (n === 1 ? " trade" : " trades");
+          // (a test shown as a design period and a held-back period is one list: the run's own card counts the last)
+          const over = marks.periods > 1 ? ", over both periods of the test" : "";
+          said.push(shown.length === marks.total ? count(shown.length) + " of " + spec.tradesOf + " marked, entry and exit" + over + "."
+            : "The newest " + shown.length.toLocaleString("en-GB") + " of " + count(marks.total) + " of " + spec.tradesOf + " marked, entry and exit" + over + ".");
+        } else {
+          state.chatTrades = null;
+          if (spec.tradesOf) said.push("No trades of " + spec.tradesOf + " on this instrument are in this conversation.");
+        }
+        pushToChart();
+        row.chartNote = said.join(" ");
+      } catch (e) {
+        row.chartFailed = true;
+        row.chartNote = oneLine(e.message || e) || "The chart could not be opened.";
+      } finally { row.chartOpening = false; }
+      if (ai.sessions[agent] === s && !s.busy) persistChat(agent);
+      repaint();
+    };
+    return toolCharts = toolCharts.then(open, open);
+  }
+
+  function finishChart(agent, turn, msg, options) {
+    if (!msg || !turn?.chartBase || turn.chartStopped || !session(agent).msgs.includes(turn)) return;
+    const command = ChartControls.proposal(msg.text);
+    const valid = !!command && Array.isArray(turn.studyIds) && (command.targets || []).every(id => turn.studyIds.includes(id));
+    // A reply can hold a study to draw and a change to the studies already on the chart. A study is drawn whatever
+    // else the reply proposes. A change is offered beside it only when it removes something, and in place of it
+    // only when the request asked for a change: a request to draw that is answered with "keep the EMA" has no study yet.
+    let studies = false;
+    try { studies = !!parseChartReply(msg.text, turn.chartLanguage || 'pine')?.scripts.length; } catch { studies = true; }
+    const managing = /\b(?:only|just|keep|remove|delete|hide|clear|drop|except|without|replace|swap|list|which|what)\b/i.test(turn.text || "");
+    const offer = valid && (!turn.chartIntent || managing) && (!studies || command.op === "remove");
+    if (offer) {
+      msg.studyCommand = command;
+      msg.studyView = {chartBase:turn.chartBase,chartPage:turn.chartPage,ids:turn.studyIds};
+      msg.chartOnly = false;
+      if (!studies || !turn.chartIntent) return;
+    } else msg.chartOnly = !!turn.chartIntent;
+    msg.chartLanguage = turn.chartLanguage || msg.chartLanguage;
+    if (!turn.chartIntent && !/`{3,}(?:lse-chart|pine)|~{3,}(?:lse-chart|pine)/i.test(msg.text)) return;
+    const drawn = verifyReplyChart(agent, turn, msg, options);
+    // The offered change still names studies that are on the chart once the new ones are beside them.
+    return offer ? drawn.then(() => { if (session(agent).msgs.includes(msg)) msg.studyView.ids = chartInventory().rows.map(r => r.id); }) : drawn;
+  }
+
   function chatRender() {
     const box = $("air-msgs");
     const s = session(ai.agent);
-    const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-    box.innerHTML = "";
+    const view = chatViewRead(box);
+    // The rows are built as they always were, then put in the chat: a row equal to the node standing there keeps it
+    // (chatRowKeep, chatRowsPlace). The cards and the welcome are built anew each time, as before.
+    const rows = [];
     if (ai.login && ai.login.agent === ai.agent) {
-      box.appendChild(buildLoginCard(ai.login));
+      rows.push(buildLoginCard(ai.login));
     }
     if (ai.installing && ai.installing.agent === ai.agent) {
-      box.appendChild(buildInstallCard(ai.installing));
+      rows.push(buildInstallCard(ai.installing));
     }
     if (ai.accountCard === ai.agent) {
-      box.appendChild(buildAccountCard());
+      rows.push(buildAccountCard());
     }
-    if (ai.agent === "lse" && s.needKey) {
-      box.appendChild(buildLseKeyCard());
-    }
-    if (!s.msgs.length) {
+    // A note is not a conversation. "ChatGPT installed.", the note a cancelled
+    // sign-in leaves, an automatic update's two lines and the signed-out
+    // notice each used to take the place of the only Log in button there is.
+    const meta0 = ai.meta[ai.agent] || {};
+    const mustAct = !TerminalModels.api(ai.agent) && (meta0.installed === false || meta0.authed === false);
+    if (!s.msgs.length || (mustAct && !s.msgs.some((m) => m.kind !== "note"))) {
       // Empty state, in priority order: install the CLI; log in (only when
       // the engine POSITIVELY knows the account is signed out); otherwise a
       // one-line welcome. Sign-in comes FIRST, before any chat. The LSE
@@ -8039,50 +9704,34 @@ function setupAiPanel(hosted) {
           `<div class="air-hero-name">${name}</div>` +
           (sub ? `<div class="air-hero-sub">${sub}</div>` : "");
       };
-      if (ai.agent === "lse") {
-        if (!s.needKey) {
-          // The first-show state was a small tile at the
-          // top of an empty column with a sentence about itself. Now: the
-          // mark and the name, sitting in the middle of the column (CSS
-          // centres a lone #air-welcome), the FACT of what it sees (the
-          // charted symbol and timeframe, no prose; nothing charted =
-          // no line), and three real starts on that symbol, each a click
-          // away from being sent. No filler copy: the placeholder already
-          // says "/".
-          hero("");
-          const sym = state.symbol || "";
-          const tf = state.timeframe || "";
-          if (sym) {
-            const c = document.createElement("div");
-            c.className = "air-hero-ctx";
-            c.textContent = [sym, tf].filter(Boolean).join("  ·  ");
-            w.appendChild(c);
-          }
-          // Quantitative starts (not generic questions):
-          // one on the account (the dock's balance / equity / margin /
-          // positions ride in the context), one on rates, one technical
-          // that ends in a real backtest.
-          const starts = sym
-            ? [`Risk-check my account: exposure, margin, open P&L`,
-               `Where are 2y/10y yields, and what does the curve imply for ${sym}`,
-               `Z-score mean reversion on ${sym}${tf ? " " + tf : ""}: build it and backtest it`]
-            : [`Risk-check my account: exposure, margin, open P&L`,
-               `Where are 2y/10y yields, and what is the curve saying`,
-               `Build a z-score mean-reversion strategy and backtest it`];
-          const list = document.createElement("div");
-          list.className = "air-starts";
-          for (const t of starts) {
-            const b = document.createElement("button");
-            b.className = "air-start";
-            b.type = "button";
-            b.innerHTML = `<span>${aiEscape(t)}</span><span class="air-start-go">&#8629;</span>`;
-            // Same door as typing it: the composer's own send path (busy
-            // guard, context push, screenshot, transcript persistence).
-            b.onclick = () => { $("air-input").value = t; sendChat(); };
-            list.appendChild(b);
-          }
-          w.appendChild(list);
+      if (TerminalModels.api(ai.agent)) {
+        hero("");
+        if (TerminalModels.managed(ai.agent)) w.querySelector(".air-hero-logo").innerHTML = aiLogoHtml("lse");
+        w.querySelector(".air-hero-name").textContent = "What are you working on?";
+        const guest = !state.hosted && !state.lseConfigured && marketsMainShowing() && marketsWantsPreview();
+        const sym = (guest ? guestMarkets.selected() : state.symbol) || "";
+        const tf = guest ? "" : state.timeframe || "";
+        if (sym) {
+          const c = document.createElement("div");
+          c.className = "air-hero-ctx";
+          c.textContent = [sym, tf].filter(Boolean).join("  ·  ");
+          w.appendChild(c);
         }
+        const starts = [
+          ["Make a chart", `Open ${sym || "the current chart"} on ${tf || "1h"} with EMA 20 over price and RSI 14 in a separate pane.`],
+          ["Build a strategy", `Build and backtest a mean-reversion strategy${sym ? " for " + [sym, tf].filter(Boolean).join(" ") : ""}.`],
+          ["Review my exposure", "Review my account exposure, margin and open P&L."],
+        ];
+        const list = document.createElement("div");
+        list.className = "air-starts";
+        for (const [caption, prompt] of starts) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = caption;
+          b.onclick = () => { $("air-input").value = prompt; sendChat(); };
+          list.appendChild(b);
+        }
+        w.appendChild(list);
       } else if (meta.installed === false) {
         if (!(ai.installing && ai.installing.agent === ai.agent)) {
           hero(`${name} is not installed on this machine yet. One click ` +
@@ -8129,13 +9778,22 @@ function setupAiPanel(hosted) {
           `It can work on your strategies, run backtests, and analyze ` +
           `your data. Type <code>/</code> for commands.`);
       }
-      box.appendChild(w);
+      rows.push(w);
     }
+    const toolHistory = ChatToolDetails.history(s.msgs);
+    const settle = [];
     for (const m of s.msgs) {
       const div = document.createElement("div");
+      let holds; // what this row's buttons are given besides the row itself (chatRowKeep)
       if (m.kind === "user") {
         div.className = "air-msg user";
         div.textContent = m.text;
+        if (m.attachment) {
+          const chip = document.createElement("span");
+          chip.className = "sent-attachment"; chip.textContent = m.attachment.name;
+          chip.title = m.attachment.kind === "ide" ? "Attached IDE file" : "Attached computer file";
+          div.appendChild(chip);
+        }
         // A turn sent under a mode carries a small tag, so a transcript
         // reads which stance produced which answer (one-shot or standing).
         if (m.mode && aiModeById(m.mode)) {
@@ -8168,29 +9826,110 @@ function setupAiPanel(hosted) {
         who.innerHTML = aiLogoHtml(ai.agent) + aiEscape(label(ai.agent));
         div.appendChild(who);
         const body = document.createElement("div");
-        aiMarkdownInto(body, m.text);
+        let plan;
+        if (m.chartBase) try { plan = parseChartReply(m.text, m.chartLanguage); } catch { /* original reply remains readable */ }
+        // A proposed change holds the chart's list of studies as it was when drawn: that row is always built anew.
+        // A chart card holds the result it was drawn from.
+        holds = m.studyCommand ? {} : plan ? m.chartResult : undefined;
+        if (m.studyCommand) {
+          const cmd = m.studyCommand, view = m.studyView, inventory = chartInventory();
+          const names = inventory.rows.filter(r => (cmd.targets || []).includes(r.id)).map(r => r.title);
+          const button = document.createElement("button"); button.type = "button"; button.className = "air-study-action";
+          button.textContent = cmd.all ? "Remove all indicators" : cmd.op[0].toUpperCase()+cmd.op.slice(1)+" "+(names.join(", ") || "studies");
+          button.disabled = !!m.studyReceipt || !sameView(view) || JSON.stringify(view.ids) !== JSON.stringify(inventory.rows.map(r=>r.id));
+          button.onclick = async () => {
+            button.disabled = true;
+            const agent = ai.agent;
+            try {
+              m.studyReceipt = await applyStudyCommand(cmd, inventory, agent, s.id);
+              if (lastStudyChange?.session === s.id && m.studyReceipt.startsWith("Removed ")) lastStudyChange.note = m;
+            } catch (e) { m.studyReceipt = e.message; }
+            persistChat(agent); if (ai.agent === agent) chatRender();
+          };
+          body.textContent = m.studyReceipt || "Proposed change for "+view.chartBase.symbol+" · "+view.chartBase.timeframe+" ";
+          if (!m.studyReceipt) body.append(button);
+        } else if (m.chartOnly && (!m.done || runningCharts.has(m)) && s.busy) body.append(liveChartPanel(m));
+        else if (!(plan && m.chartOnly)) aiMarkdownInto(body, plan ? plan.prose : m.chartOnly ? ChatCharts.chartAnswer(m.text) : m.text, m.done !== false);
+        if (plan && !runningCharts.has(m)) {
+          const agent = ai.agent;
+          const card=ChatCharts.card(plan, m.chartBase, {...m.chartResult, onChart:onDisplayedChart(m.chartResult)},
+            () => openReplyChart(agent, m), () => sendChat("Apply standard order blocks to this chart"));
+          const previous=m.el?.querySelector('.air-chart-card');
+          if (previous?.querySelector('details')?.open) {
+            const select=card.querySelector('select'), priorSelect=previous.querySelector('select');
+            if (select && priorSelect) { select.value=priorSelect.value; select.onchange(); }
+          }
+          // Keep the source visible until the reader folds it.
+          const details=card.querySelector('details');
+          if (details) {
+            details.open = !m.sourceFolded;
+            details.addEventListener('toggle', () => { m.sourceFolded = !details.open; });
+          }
+          body.append(card);
+        } else if (runningCharts.has(m) && !body.querySelector('.air-chart-work')) {
+          body.append(liveChartPanel(m));
+        } else if (m.chartError) {
+          const error = document.createElement("p"); error.setAttribute("role","status"); error.textContent = m.chartError; body.append(error);
+        }
         div.appendChild(body);
         m.el = div; // the streaming turn patches this node in place (lsePaint)
       } else if (m.kind === "tool") {
         div.className = "air-tool";
         div.innerHTML = `<span class="air-tool-name">${aiEscape(m.name)}</span>` +
                         (m.detail ? ` <span class="air-tool-detail">${aiEscape(m.detail)}</span>` : "");
+      } else if (m.kind === "strategy") {
+        rows.push(strategy.preview(s, m)); // one lasting node for each file
+        continue;
+      } else if (m.kind === "thought") {
+        // While it comes the reasoning shows in a window that follows it; done, it is one line that opens.
+        // (a saved chat is a file: what it says of the seconds is made a number before it is drawn)
+        const live = !m.done && s.busy, seconds = Math.max(1, Math.round(Number(m.seconds)) || 1);
+        // An agent's own heading for a stretch of reasoning is the whole of it when it is one line: nothing opens.
+        const more = !m.said || m.text.replace(/\*\*/g, "").trim() !== m.title;
+        div.className = "air-tc air-thought" + (m.open && !live ? " open" : "");
+        const head = document.createElement("button");
+        head.type = "button"; head.className = "air-tc-head";
+        head.setAttribute("aria-expanded", String(live || !!m.open));
+        head.innerHTML = `<span class="air-tc-chev">${!more ? "" : live || m.open ? "&#9662;" : "&#9656;"}</span>` +
+          `<span class="air-tool-name">${live ? "Thinking" : m.said || !m.done || !(Number(m.seconds) > 0) ? "Thought" : "Thought for " +
+            (seconds >= 60 ? Math.floor(seconds / 60) + " min " + (seconds % 60) + " s" : seconds + " s")}</span>` +
+          `<span class="air-tool-detail">${aiEscape(m.title || "")}</span>`;
+        if (!live && more) head.onclick = () => { m.open = !m.open; chatRender(); };
+        else if (!live) head.style.cursor = "default";
+        div.appendChild(head);
+        if (live || (m.open && more)) {
+          const body = document.createElement("div"), notes = document.createElement("pre");
+          body.className = "air-tc-body";
+          notes.tabIndex = 0; notes.setAttribute("aria-label", "The model's reasoning");
+          notes.textContent = m.said ? m.text.replace(/\*\*/g, "").trim() : stripBold(m.text).trim();
+          notes.onscroll = () => { m.away = notes.scrollTop + notes.clientHeight < notes.scrollHeight - 14 ? notes.scrollTop : null; };
+          body.appendChild(notes); div.appendChild(body);
+          if (live) settle.push(() => { notes.scrollTop = m.away ?? notes.scrollHeight; });
+        }
       } else if (m.kind === "toolcard") {
+        const toolView = toolHistory.get(m);
+        const summary = toolView?.summary || m.toolSummary;
+        const status = summary?.error || m.chartFailed ? "error" : summary && m.status === "running" ? "ok" : m.status;
         div.className = "air-tc" + (m.open ? " open" : "");
         m.el = div; // a live LSE tool card streams its script into this node
         const head = document.createElement("button");
         head.className = "air-tc-head";
         head.innerHTML = `<span class="air-tc-chev">${m.open ? "&#9662;" : "&#9656;"}</span>` +
-          `<span class="air-tool-name">${aiEscape(m.name)}</span>` +
-          `<span class="air-tool-detail">${aiEscape(m.detail || "")}</span>` +
-          `<span class="air-tc-status ${m.status}">${
-            m.status === "running" ? "&#8943;" : m.status === "error" ? "failed" : "ok"}</span>`;
+          `<span class="air-tool-name">${aiEscape(m.name === "show_chart" ? "Chart" : m.name)}</span>` +
+          `<span class="air-tool-detail">${aiEscape(m.detail || toolView?.detail || "")}</span>` +
+          `<span class="air-tc-status ${status === "error" ? "error" : status === "running" ? "running" : ""}">${
+            status === "running" ? "&#8943;" : status === "error" ? "failed" : "ok"}</span>`;
         head.onclick = () => { m.open = !m.open; chatRender(); };
         div.appendChild(head);
         if (m.open) {
           const body = document.createElement("div");
           body.className = "air-tc-body";
-          if (m.old || m.add) {
+          const agent = ai.agent;
+          const structured = ChatToolDetails.render(body, m, toolView, {openChart:(spec) => {
+            if (!m.chart) m.chart = spec;
+            void openToolChart(agent, s, m);
+          }});
+          if (!structured && (m.old || m.add)) {
             // Edits render as a mini diff straight from the tool input.
             if (m.file) {
               const f = document.createElement("div");
@@ -8210,7 +9949,7 @@ function setupAiPanel(hosted) {
               d2.textContent = m.add;
               body.appendChild(d2);
             }
-          } else if (m.command) {
+          } else if (!structured && m.command) {
             const c = document.createElement("pre");
             c.className = "air-tc-cmd";
             // The strategy being written is code, so it reads as code: the
@@ -8221,13 +9960,13 @@ function setupAiPanel(hosted) {
             else c.textContent = m.command;
             body.appendChild(c);
           }
-          if (m.output) {
+          if (!structured && m.output) {
             const o = document.createElement("pre");
             o.className = "air-tc-out";
             o.textContent = m.output;
             body.appendChild(o);
           }
-          if (!m.command && !m.output && !m.old && !m.add) {
+          if (!structured && !m.command && !m.output && !m.old && !m.add) {
             const n = document.createElement("div");
             n.className = "air-tc-none";
             n.textContent = "no captured output";
@@ -8271,6 +10010,84 @@ function setupAiPanel(hosted) {
       } else if (m.kind === "note") {
         div.className = "air-note";
         div.textContent = m.text;
+        if (m.importDraft && !pendingImportDrafts.has(m) && !m.importEntry && !m.importJob) {
+          const review = document.createElement("button");
+          review.type = "button";
+          review.className = "air-study-action";
+          review.textContent = "Review import";
+          const agent = ai.agent;
+          review.onclick = () => reviewChatImport(agent, s, m);
+          div.append(" ", review);
+        }
+        if (m.importJob && !m.importEntry) {
+          const check = document.createElement("button");
+          check.type = "button";
+          check.className = "air-study-action";
+          check.textContent = "Check import";
+          const agent = ai.agent;
+          check.onclick = async () => {
+            check.disabled = true;
+            try {
+              const job = await lsbRead(await fetch(`/api/lse/databank/import/${encodeURIComponent(m.importJob)}`));
+              if (job.entry) await refreshLibraryAll();
+              recordChatImport(agent, s, m, {
+                text: job.error || job.detail || job.status, entry: job.entry,
+                jobId: ["done", "saved", "failed"].includes(job.status) ? undefined : m.importJob,
+              });
+            } catch (e) {
+              recordChatImport(agent, s, m, {
+                text: e.status === 404 ? "Import job unavailable. Check the library before retrying." : e.message,
+                jobId: e.status === 404 ? undefined : m.importJob,
+              });
+            } finally {
+              check.disabled = false;
+            }
+          };
+          div.append(" ", check);
+        }
+        if (m.importEntry) {
+          const path = m.importPath || ChatImports.savedPath(m.importEntry, state.dataRoot);
+          if (path) {
+            const location = document.createElement("div");
+            location.textContent = path;
+            div.appendChild(location);
+          }
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "air-study-action air-import-open";
+          open.textContent = "Open dataset";
+          open.onclick = async () => {
+            await refreshLibraryAll();
+            await openBacktestDataset(m.importEntry.symbol);
+          };
+          div.appendChild(open);
+          const download = document.createElement("a");
+          download.textContent = "Download CSV";
+          download.className = "air-study-action air-import-download";
+          download.href = `/api/data/${encodeURIComponent(m.importEntry.symbol)}/download`;
+          download.download = "";
+          div.append(" ", download);
+          if (path) {
+            const reveal = document.createElement("button");
+            reveal.type = "button";
+            reveal.className = "air-study-action air-import-reveal";
+            reveal.textContent = "Show in folder";
+            reveal.onclick = async () => {
+              try {
+                const r = await fetch(`/api/data/${encodeURIComponent(m.importEntry.symbol)}/reveal`, { method: "POST" });
+                if (!r.ok) throw new Error();
+              } catch {
+                try { await navigator.clipboard.writeText(path); status("File path copied"); }
+                catch { status(path); }
+              }
+            };
+            div.append(" ", reveal);
+          }
+        }
+        if (lastStudyChange?.note === m && lastStudyChange.after === chartInventory().signature) {
+          const undo = document.createElement("button"); undo.type = "button"; undo.className = "air-study-action";
+          undo.textContent = "Undo"; undo.onclick = () => sendChat("Undo the last removal"); div.append(" ", undo);
+        }
       } else if (m.kind === "sandbox_offer") {
         div.className = "air-note";
         div.textContent = "ChatGPT's command sandbox is broken on this Windows machine, " +
@@ -8287,32 +10104,47 @@ function setupAiPanel(hosted) {
         hint.className = "air-err-hint";
         // Auth-shaped failures get a one-click path to the fix: the agent's
         // own terminal, where its native login flow (browser OAuth) runs.
-        if (/401|403|auth|login|sign[- ]?in|credential|api.?key/i.test(m.text)) {
+        if (TerminalModels.api(ai.agent)) {
+          if (/key|account|expired/i.test(m.text)) {
+            const edit = document.createElement("button");
+            edit.className = "air-signin";
+            edit.textContent = TerminalModels.managed(ai.agent) ? "Manage account" : "Connection settings";
+            edit.onclick = () => showConnection(TerminalModels.managed(ai.agent) ? "account" : "profile", ai.agent);
+            hint.appendChild(edit);
+          }
+        } else if (/401|403|auth|login|sign[- ]?in|credential|api.?key/i.test(m.text)) {
           const b = document.createElement("button");
           b.className = "air-signin";
           b.textContent = `Sign in to ${label(ai.agent)}`;
           b.onclick = AIR_GUI_LOGIN.includes(ai.agent)
-            ? startGuiLogin
+            ? signInAsked
             : () => { ai.loginNext = true; setMode("term"); };
           hint.appendChild(b);
-        } else {
-          hint.textContent = "If this is a sign-in problem, open the Terminal view once and log in there.";
         }
-        div.appendChild(hint);
+        // No sign-in line under other errors: most are not about signing in
+        // (a stopped turn read "claude exited with code 1" with one).
+        if (hint.childNodes.length) div.appendChild(hint);
       } else if (m.kind === "install") {
         div.className = "air-msg install";
         div.innerHTML = `${aiEscape(label(ai.agent))} is not installed on this machine. ` +
           `Install it, sign in with your own account, then reopen this panel:` +
           `<pre>${aiEscape(m.hint)}</pre>`;
       }
-      box.appendChild(div);
+      const row = chatRowKeep(box, m, div, holds);
+      if (m.el === div) m.el = row; // the node that stands in the chat, which may be the one from an earlier paint
+      rows.push(row);
     }
-    if (s.busy) {
+    if (s.busy && !rows.some(row => row.querySelector('.air-chart-work'))) {
       const t = document.createElement("div");
       t.className = "air-typing";
-      t.innerHTML = "<span></span><span></span><span></span>";
-      box.appendChild(t);
+      t.className += " air-working";
+      t.setAttribute("role","status");
+      t.textContent = s.msgs.some(m => m.kind === "text" && !m.done && m.text) ? "Writing…" : "Thinking…";
+      rows.push(chatRowKeep(box, box, t));
     }
+    chatRowsPlace(box, rows);
+    for (const run of settle) run();
+    chatFiles.render();
     $("air-stop").classList.toggle("hidden", !s.busy);
     $("air-send").classList.toggle("hidden", s.busy);
     // Cards (account, login, install) render ABOVE the transcript, so the
@@ -8320,9 +10152,12 @@ function setupAiPanel(hosted) {
     // card lands off-screen and the click looks dead.
     // One-shot flag, not a standing rule, so later re-renders
     // never yank the scrollbar away from the user.
-    if (ai.cardJump) { ai.cardJump = false; box.scrollTop = 0; }
-    else if (stick) box.scrollTop = box.scrollHeight;
+    if (ai.cardJump) { ai.cardJump = false; chatHold(box, 0); box.scrollTop = 0; }
+    else chatViewKeep(box, view);
   }
+  // The room a fold left under a finished conversation goes as the reader scrolls back from it. While a reply comes it
+  // stays, so that a reader who scrolled back is not taken for one at the newest line.
+  $("air-msgs").addEventListener("scroll", () => { if (!session(ai.agent).busy) chatHoldTrim($("air-msgs")); }, {passive:true});
 
   // The composer placeholder names the active mode so a standing stance
   // is never invisible; the mode chip in the "/" menu shows it too.
@@ -8332,7 +10167,7 @@ function setupAiPanel(hosted) {
     const inp = $("air-input");
     if (inp) inp.placeholder = m
       ? `${m.label} mode · ask anything, or / for commands…`
-      : "Ask anything, or type / for commands…";
+      : "Message the assistant…";
   }
 
   function setStance(id, quiet) {
@@ -8383,10 +10218,8 @@ function setupAiPanel(hosted) {
     }
     if (cmd === "/new") {
       newChat(); // archives the current conversation first (clock button)
-    } else if (ai.agent === "lse" && (cmd === "/model" || cmd === "/terminal")) {
-      s.msgs.push({ kind: "note",
-        text: `${cmd} is for the local agent providers; Veron ` +
-              `is hosted and chat-only (see /help)` });
+    } else if (TerminalModels.api(ai.agent) && (cmd === "/model" || cmd === "/terminal")) {
+      s.msgs.push({kind: "note", text: label(ai.agent) + " uses chat. Choose a model in the provider menu."});
     } else if (cmd === "/model") {
       if (arg === "default" || arg === "clear") {
         s.model = "";
@@ -8399,7 +10232,7 @@ function setupAiPanel(hosted) {
           ? `model: ${s.model} (« /model default » clears it)`
           : "usage: /model <name>, e.g. /model opus" });
       }
-    } else if (ai.agent !== "lse" && cmd === "/update") {
+    } else if (!TerminalModels.api(ai.agent) && cmd === "/update") {
       const agent = ai.agent;
       aiModelsRefresh(agent, true).then(() => {
         const live = aiLiveModels[agent];
@@ -8412,7 +10245,7 @@ function setupAiPanel(hosted) {
         }
       });
       return; // async: it renders itself
-    } else if (ai.agent !== "lse" && cmd === "/autoupdate") {
+    } else if (!TerminalModels.api(ai.agent) && cmd === "/autoupdate") {
       const live = aiLiveModels[ai.agent];
       if (arg === "on" || arg === "off") {
         setAutoUpdate(ai.agent, arg === "on");
@@ -8424,10 +10257,10 @@ function setupAiPanel(hosted) {
     } else if (cmd === "/terminal") {
       setMode("term");
     } else if (cmd === "/help") {
-      s.msgs.push({ kind: "note", text: ai.agent === "lse" ? LSE_HELP : AIR_HELP });
-    } else if (cmd === "/usage" && ai.agent === "lse") {
-      lseUsageNote();
-      return; // async: it renders itself
+      s.msgs.push({ kind: "note", text: TerminalModels.api(ai.agent) ? LSE_HELP : AIR_HELP });
+    } else if (cmd === "/usage" && TerminalModels.api(ai.agent)) {
+      showConnection("account", ai.agent);
+      return;
     } else {
       s.msgs.push({ kind: "note", text: `unknown command ${cmd} (try /help)` });
     }
@@ -8471,16 +10304,16 @@ function setupAiPanel(hosted) {
     const modeRows = () => [{ header: "Mode" }].concat(AIR_MODES.map((m) => ({
       id: "mode:" + m.id, label: m.label, desc: m.desc, on: (s.mode || "") === m.id,
     })));
-    if (ai.agent === "lse") {
+    if (TerminalModels.api(ai.agent)) {
       return [
         { header: "Panel" },
-        { id: "usage", label: "Usage today", desc: "messages used of your daily allowance" },
+        { id: "usage", label: "Billing", desc: "credit balance or provider billing" },
         { id: "clear", label: "Clear conversation" },
         { id: "help", label: "Help" },
       ].concat(modeRows());
     }
     if (ai.menu.view === "model") {
-      return [{ header: "Select a model" }].concat(modelMenuRows(ai.agent).map((m) => ({
+      return [{ header: "Select a model" }].concat(modelMenuRows(ai.agent, s.busy).map((m) => ({
         id: "model:" + m.id, label: m.name, desc: m.desc, off: !!m.needsUpdate,
         check: !m.needsUpdate && (s.model || "") === m.id,
       })));
@@ -8568,9 +10401,14 @@ function setupAiPanel(hosted) {
       modelsSync(ai.agent);
     } else if (id.startsWith("model:")) {
       const chosen = id.slice(6);
+      if (chosen === "__auto-update") {
+        menuInsertText("");
+        setAutoUpdate(ai.agent, aiLiveModels[ai.agent]?.auto !== true);
+        return;
+      }
       if (chosen === "__custom") { menuInsertText("/model "); slashRender(); return; }
       if (chosen.startsWith("__update:")) {
-        const row = modelMenuRows(ai.agent).find((m) => m.id === chosen);
+        const row = modelMenuRows(ai.agent, s.busy).find((m) => m.id === chosen);
         menuInsertText("");
         if (row && row.cliUpdate) {
           if (!row.busy) cliUpdate(ai.agent, true);
@@ -8592,6 +10430,7 @@ function setupAiPanel(hosted) {
     } else if (id.startsWith("effort:")) {
       const e = id.slice(7);
       s.effort = e === "default" ? "" : e;
+      renderLevel();
       menuInsertText("");
       s.msgs.push({ kind: "note", text: `Effort: ${e}` });
       chatRender();
@@ -8615,7 +10454,7 @@ function setupAiPanel(hosted) {
       // the terminal view here read as broken.
       // The driver only reports ok when the credentials file is REWRITTEN,
       // so running it while already signed in is exactly an account switch.
-      startGuiLogin();
+      signInAsked();
     } else if (id === "terminal") {
       menuInsertText("");
       setMode("term");
@@ -8692,9 +10531,77 @@ function setupAiPanel(hosted) {
 
   // `given`/`oneShot` come from runSlash for `/audit <text>`: the text is
   // already out of the composer and the stance applies to this turn only.
+  function recordChatImport(agent, s, message, { text, entry, jobId }) {
+    if (!s.msgs.includes(message) || (message.importEntry && !entry) ||
+        (message.text === text && !entry && message.importJob === jobId)) return;
+    message.text = entry && entry.folder ? `${text} My Data / ${entry.folder}.` : text;
+    if (entry) {
+      message.importEntry = entry;
+      message.importPath = ChatImports.savedPath(entry, state.dataRoot);
+    }
+    message.importJob = jobId;
+    persistChat(agent);
+    if (ai.agent === agent) chatRender();
+  }
+
+  async function reviewChatImport(agent, s, message, automatic = false) {
+    const notify = (update) => recordChatImport(agent, s, message, update);
+    await openLsbModal(message.importDraft, notify, automatic);
+    if (pendingImportDrafts.delete(message)) {
+      if (ai.agent === agent) chatRender();
+    }
+  }
+
+  async function runRequestedChart(agent, s, text, request) {
+    const turn = {kind:"user", text, ...chartTurn(text, s.ideTask)};
+    const reply = {kind:"text", text:"", done:false, chartOnly:true};
+    const controller = new AbortController(), accountRevision = TerminalModels.state.account_revision;
+    s.msgs.push(turn, reply);
+    s.abort = controller; s.busy = true;
+    const present = () => ai.agent === agent && s.abort === controller && s.msgs.includes(turn) &&
+      !turn.chartStopped && !controller.signal.aborted;
+    const note = message => { reply.chartOnly = false; reply.text = message; };
+    try {
+      const study = request.standard && state.indicatorSpecs.find(spec => spec.bundled && spec.name === "pine_order_blocks");
+      if (study?.source) reply.text = ChatCharts.sourceReply([study.source]);
+      workFor(reply).stage = request.venue ? "Opening the CME chart…" : "Checking order blocks…";
+      chatRender();
+      persistChat(agent);
+      const target = request.venue && await exchangeBooks.openChartRequest(request, present, controller.signal);
+      if (!present() || (request.venue && !target)) {
+        note("Chart request stopped.");
+        return true;
+      }
+      if (request.navigationOnly) {
+        note(["Opened " + target.symbol + " · " + state.timeframe + ".", target.book].filter(Boolean).join(" "));
+        return true;
+      }
+      if (!request.standard) {
+        // The normal model turn captures the resolved market and the current editor and study context.
+        s.msgs.splice(s.msgs.indexOf(turn), 2);
+        if (target.book) s.msgs.push({kind:"note",text:target.book});
+        return false;
+      }
+      if (!study?.source) throw new Error("The terminal could not load the bundled Order blocks Pine source.");
+      Object.assign(turn, chartTurn(text, s.ideTask), {chartIntent:true, chartEdit:undefined, chartLocal:true});
+      turn.chartDescription = ["Zones use the last opposite candle before a confirmed breakout of the previous 12 bars.", target?.book].filter(Boolean).join(" ");
+      reply.text = ChatCharts.sourceReply([study.source], {symbol:turn.chartBase.symbol, timeframe:turn.chartBase.timeframe});
+      await verifyReplyChart(agent, turn, reply, {signal:controller.signal, accountRevision});
+      return true;
+    } catch (error) {
+      note(present() ? error.message : "Chart request stopped.");
+      return true;
+    } finally {
+      reply.done = true;
+      if (s.abort === controller) { s.abort = null; s.busy = false; }
+      if (s.msgs.includes(turn)) persistChat(agent);
+      if (ai.agent === agent) chatRender();
+    }
+  }
+
   async function sendChat(given, oneShot) {
     const input = $("air-input");
-    const text = given != null ? String(given).trim() : input.value.trim();
+    const text = given != null ? String(given).trim() : input.value.trim() || (session(ai.agent).attachment ? "Review the attached file." : "");
     if (!text) return;
     if (given == null && text.startsWith("/")) {
       input.value = "";
@@ -8705,21 +10612,103 @@ function setupAiPanel(hosted) {
     }
     // The stance for this turn: the one-shot mode if given, else the
     // session's standing mode. Same brief on both channels below.
-    const stance = oneShot || aiModeById(session(ai.agent).mode);
-    if (ai.agent === "lse") {
-      if (session("lse").busy) return; // keep the draft in the composer
+    const activeSession = session(ai.agent);
+    const importDraft = !state.hosted && !activeSession.attachment && !activeSession.busy
+      ? ChatImports.draft(text) : null;
+    if (importDraft) {
       if (given == null) { input.value = ""; input.style.height = ""; }
       $("air-slash").classList.add("hidden");
-      lseSend(text, stance);
+      const agent = ai.agent;
+      const automatic = ChatImports.canAutoImport(importDraft);
+      const message = { kind: "note", importDraft,
+        text: automatic ? "Checking import availability…" : "Review the source, instrument and dates before downloading." };
+      if (automatic) pendingImportDrafts.add(message);
+      activeSession.msgs.push({ kind: "user", text }, message);
+      persistChat(agent);
+      chatRender();
+      reviewChatImport(agent, activeSession, message, automatic);
+      return;
+    }
+    if (!activeSession.attachment && !activeSession.busy && (!activeSession.ideTask || ["auto","chart"].includes(activeSession.ideTask))) {
+      const chartRequest = ChartRequests.parse(text, activeSession.ideTask);
+      if (chartRequest && (chartRequest.standard || chartRequest.venue) && !ChatCharts.previewOnly(text)) {
+        if (given == null) { input.value = ""; input.style.height = ""; }
+        $("air-slash").classList.add("hidden");
+        if (await runRequestedChart(ai.agent, activeSession, text, chartRequest)) return;
+        given = text;
+      }
+      const map = !chartRequest?.orderBlocks && ChatCharts.orderMapRequest(text, activeSession.ideTask);
+      if (map) {
+        if (given == null) { input.value = ""; input.style.height = ""; }
+        $("air-slash").classList.add("hidden");
+        const agent = ai.agent, turn = {kind:"user", text};
+        const note = {kind:"note", text:"Opening the Level 3 order map…"};
+        activeSession.msgs.push(turn, note);
+        activeSession.busy = true;
+        const active = () => ai.agent === agent && activeSession.msgs.includes(turn) && !turn.chartStopped;
+        chatRender();
+        try {
+          note.text = map.preview ? "Live order maps use the Terminal’s Order book and Depth map controls. The Pine editor receives candle data."
+            : await exchangeBooks.openOrderMap(map.symbol, active) || "Opening the order map was interrupted.";
+        } catch (error) { note.text = error.message; }
+        finally {
+          if (activeSession.msgs.includes(turn)) { activeSession.busy = false; persistChat(agent); if (ai.agent === agent) chatRender(); }
+        }
+        return;
+      }
+      const last = activeSession.msgs.at(-1);
+      if (/^(?:please )?(?:add|apply|plot|open) (?:it|that|them|those)(?: (?:to|on|onto) (?:my|this|the) chart)?[.!]?$/i.test(text) &&
+          last?.chartBase && !last.chartResult?.invalidCount && sameView({chartBase:last.chartBase})) {
+        const plan = parseChartReply(last.text, last.chartLanguage);
+        if (plan) {
+          if (given == null) { input.value = ""; input.style.height = ""; }
+          const turn={kind:"user",text,chartBase:last.chartBase};
+          activeSession.msgs.push(turn);
+          const agent = ai.agent;
+          activeSession.busy = true;
+          try {
+            if (!onDisplayedChart(last.chartResult)) await openReplyChart(agent, last, true);
+            if (!activeSession.msgs.includes(turn)) return;
+            activeSession.msgs.push({kind:"note",text:onDisplayedChart(last.chartResult) ? "On chart · " + state.symbol + " · " + state.timeframe : last.chartResult?.message || "The chart could not be opened."});
+          } finally {
+            if (activeSession.msgs.includes(turn)) { activeSession.busy = false; persistChat(agent); if (ai.agent===agent) chatRender(); }
+          }
+          return;
+        }
+      }
+      const before = chartInventory();
+      const command = ChartControls.parse(text, before.rows);
+      if (command) {
+        if (given == null) { input.value = ""; input.style.height = ""; }
+        $("air-slash").classList.add("hidden");
+        await runStudyTurn(ai.agent, activeSession, text, command, before);
+        return;
+      }
+    }
+    const stance = oneShot || aiModeById(activeSession.mode);
+    if (TerminalModels.api(ai.agent)) {
+      if (session(ai.agent).busy) return; // keep the draft in the composer
+      if (given == null) { input.value = ""; input.style.height = ""; }
+      $("air-slash").classList.add("hidden");
+      modelSend(text, stance);
       return;
     }
     const s = chatConnect(ai.agent);
     if (s.busy) return; // keep the draft in the composer
+    if (aiCliUpdating[ai.agent]) {
+      noteTo(ai.agent, "The CLI is updating. Your draft is still in the composer.");
+      return;
+    }
+    modelsSync(ai.agent);
     if (given == null) { input.value = ""; input.style.height = ""; }
     $("air-slash").classList.add("hidden");
-    s.msgs.push({ kind: "user", text, mode: stance ? stance.id : "" });
+    const turn = {kind: "user", text, mode: stance ? stance.id : "", ...chartTurn(text,s.ideTask)};
+    chatFiles.take(s, turn);
+    s.msgs.push(turn);
     persistChat(ai.agent); // a reload mid-turn keeps at least the question
     s.busy = true; // optimistic; the server echoes turn_start
+    s.sending = true; s.cancelSend = false;   // until fire(): a Stop meanwhile keeps the message from leaving
+    chatRender();
     // The brokers' terms of this moment, which the account and screen map
     // below are cleaned by (SPEC 3.3).
     await brokerRowsFresh();
@@ -8747,26 +10736,21 @@ function setupAiPanel(hosted) {
       } catch (e) { console.warn("screen capture:", e); }
     }
     const fire = () => {
-      // Make sure THIS connection knows which thread to continue before the
-      // turn goes out. openChat sends a resume too, but only if the socket
-      // happened to be open at that moment; it also has to be re-sent after a
-      // reconnect, since the session id lives in per-connection server state.
-      // Missing it means a silent fresh session under an old transcript.
-      if (s.sid && s.ws.__sidSynced !== s.sid) {
-        // reset THEN resume, always in that order. An older engine
-        // has no resume handler and would silently ignore it,
-        // leaving whatever session that connection last held: the next turn
-        // would continue the WRONG conversation under this chat's transcript.
-        // The leading reset makes an old engine fall back to a fresh session
-        // (its previous behaviour), while a current engine just has its sid
-        // cleared and immediately set again.
-        s.ws.send(JSON.stringify({ type: "reset" }));
-        s.ws.send(JSON.stringify({ type: "resume", sid: s.sid }));
-        s.ws.__sidSynced = s.sid;
+      s.sending = false;
+      if (s.cancelSend) {
+        // Stop was pressed before the message left (the workspace sync and the screenshot come first): it never
+        // leaves, and nothing ran.
+        s.cancelSend = false; s.busy = false;
+        s.msgs.push({ kind: "note", text: "Stopped." });
+        persistChat(ai.agent); chatRender();
+        return;
       }
+      syncCliThread(s);
       // A local CLI takes only the turn text, so the mode brief rides as a
       // prefix; the transcript shows the user's own words (pushed above).
-      const wire = stance ? `[${stance.brief}]\n\n${text}` : text;
+      const words = chatFiles.messages(turn).map(m => m.content).join("\n\n");
+      const brief = (turn.chartIntent ? chartBrief(turn) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + (stance?.brief || "");
+      const wire = brief ? brief + "\n\n" + words : words;
       s.ws.send(JSON.stringify(
         { type: "user", text: wire, model: s.model || "", effort: s.effort || "",
           autonomy: autoLevel() }));
@@ -8776,215 +10760,212 @@ function setupAiPanel(hosted) {
     chatRender();
   }
 
-  /* Hosted LSE Assistant turn: POST /api/assistant (the engine proxies with
-     the local LSE key), reply is an OpenAI-shaped SSE stream; deltas append
-     live into the bot bubble. 401 = missing/bad key: the turn is unwound
-     into s.pending and the key card renders instead. */
-  async function lseSend(text, stance) {
-    const s = session("lse");
-    s.msgs.push({ kind: "user", text, mode: stance ? stance.id : "" });
-    persistChat("lse"); // a reload mid-turn keeps at least the question
-    const bot = { kind: "text", text: "", done: false };
-    s.msgs.push(bot);
-    s.busy = true;
-    s.abort = new AbortController();
-    // Live trace of the model's work while it "types nothing".
-    // Measured on a strategy ask: 19 of 30 seconds pass before
-    // the first visible character, and that time is the model calling
-    // list_datasets / preview_dataset, WRITING THE STRATEGY inside its
-    // run_backtest call, and the backtest running. Those frames already
-    // reach the panel (lse_tool notes from the engine and the cloud;
-    // lse_tool_delta argument deltas from the cloud) and
-    // were dropped on the floor. Now each becomes a tool card ahead of the
-    // answer: the card for a run_backtest call shows the script as it is
-    // written; the card's status flips to ok when the next event arrives
-    // (nothing reports "done" explicitly); every card collapses the moment
-    // the answer starts so the transcript ends tidy.
-    let draft = null;              // the tool card still receiving argument deltas
-    let structural = false;        // a card was added/changed: full re-render
-    const cardsBefore = () => s.msgs.slice(0, s.msgs.indexOf(bot))
-      .filter((m) => m.kind === "toolcard" && m.lse);
-    const settleRunning = () => {
-      for (const c of cardsBefore()) {
-        if (c.status === "running") { c.status = "ok"; structural = true; }
-      }
-    };
-    const collapseAll = () => {
-      for (const c of cardsBefore()) if (c.open) { c.open = false; structural = true; }
-    };
-    const addCard = (name, detail) => {
-      const c = { kind: "toolcard", lse: true, id: "", name, detail,
-                  status: "running", open: false };
-      s.msgs.splice(s.msgs.indexOf(bot), 0, c);
-      structural = true;
-      return c;
-    };
-    // The arguments arrive as a JSON object typed one token at a time.
-    // For run_backtest that is {"script": "..."}: pull the string out of
-    // the unfinished JSON and unescape what is complete so far, so the
-    // panel shows the strategy itself, not backslash-n soup.
-    const draftScript = (raw) => {
-      const m = /"script"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(raw);
-      if (!m) return "";
-      let body = m[1];
-      if (/(^|[^\\])(\\\\)*\\$/.test(body)) body = body.slice(0, -1); // half an escape
-      try { return JSON.parse('"' + body + '"'); } catch (e) { return ""; }
-    };
-    const attempts = {};           // tool name -> how many calls this turn
-    const onToolDelta = (f) => {
-      if (!draft || draft.name !== f.name || draft.sealed) {
-        settleRunning();
-        collapseAll();             // one open card at a time: the current one
-        const n = (attempts[f.name] = (attempts[f.name] || 0) + 1);
-        // A retried run reads as what it is (the model rewriting after a
-        // failed or empty backtest), not as nine identical rows.
-        const label = f.name === "run_backtest"
-          ? (n === 1 ? "Writing the strategy..." : `Rewriting the strategy (attempt ${n})...`)
-          : "Preparing...";
-        draft = addCard(f.name, label);
-        draft.open = f.name === "run_backtest";
-        draft.raw = "";
-        draft.attempt = n;
-      }
-      draft.raw += f.d || "";
-      if (f.name === "run_backtest") {
-        const script = draftScript(draft.raw);
-        if (script) {
-          draft.command = script;
-          // Fast path: grow the open card's <pre> in place.
-          const pre = !structural && draft.el && draft.el.querySelector(".air-tc-cmd");
-          // Re-highlight the whole script each delta rather than appending:
-          // the tail token is usually half-typed (an unclosed string, a
-          // partial keyword), so only a full pass gets its colour right once
-          // the next characters land.
-          if (pre) { pre.innerHTML = pyTokenHTML(script); pre.scrollTop = pre.scrollHeight; }
-          else structural = true;
-        }
-      }
-    };
-    const onToolNote = (f) => {
-      // The engine (local tools) or the cloud (web tools) is about to run a
-      // call. If it is the call whose arguments just streamed, the same card
-      // carries on: label swaps to the action, script stays visible.
-      if (draft && draft.name === f.name && !draft.sealed) {
-        draft.sealed = true;
-        draft.detail = (f.label || f.name) +
-          (draft.attempt > 1 ? ` (attempt ${draft.attempt})` : "");
-        draft.status = "running";
-        structural = true;
-        return;
-      }
-      settleRunning();
-      addCard(f.name || "tool", f.label || f.name || "");
-    };
-    const box = $("air-msgs");
-    const lsePaint = () => {
-      const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-      if (structural || !bot.el || !bot.el.isConnected) {
-        structural = false;
-        chatRender();
-        return;
-      }
-      // Text-only delta: re-render just the answer bubble's body, not the
-      // whole transcript (a full rebuild per network chunk made long chats
-      // type visibly slower than the model streams).
-      const nb = document.createElement("div");
-      aiMarkdownInto(nb, bot.text);
-      bot.el.replaceChild(nb, bot.el.lastElementChild);
-      if (stick) box.scrollTop = box.scrollHeight;
-    };
-    chatRender();
-    try {
-      const history = s.msgs.slice(0, -1)
-        .filter((m) => m.kind === "user" || m.kind === "text")
-        .map((m) => ({ role: m.kind === "user" ? "user" : "assistant", content: m.text }));
-      // Paper grounding for questions TYPED with a paper open: the engine
-      // attaches the PDF's full text only when a USER message carries a
-      // "Link:" line, which used to exist only via the reader's Ask AI
-      // prefill. Append the open paper to the outgoing copy of this turn
-      // (never the stored/displayed message) so "explain this paper",
-      // typed straight into the panel, is grounded too. Wire-copy-only
-      // also means old frozen sidecars get this for free: their engine
-      // already scans user messages. Skip when the user's text already
-      // names a link (the Ask AI path), so the paper is never doubled.
-      const paper = aiOpenPaperNow();
-      const lastMsg = history[history.length - 1];
-      if (paper && lastMsg && lastMsg.role === "user"
-          && !/^Link: https?:\/\//m.test(lastMsg.content)) {
-        lastMsg.content += "\n\n[Attached by the terminal: the research " +
-          "paper open on my screen]\n" + aiPaperLines(paper);
-      }
-      // The context below leaves out a broker's prices when its terms keep
-      // them on this computer (SPEC 3.3), by the engine's rows of now.
-      await brokerRowsFresh();
-      const r = await fetch("/api/assistant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: s.abort.signal,
-        body: JSON.stringify({
-          // The mode brief is its own system message: brue_cloud joins every
-          // client system message into the prompt head (client_system), so
-          // the stance lands next to the screen context with no server
-          // change and old sidecars are unaffected.
-          messages: [{ role: "system", content: aiContext() }]
-            .concat(stance ? [{ role: "system", content: stance.brief }] : [])
-            .concat(history),
-        }),
-      });
-      if (!r.ok) {
-        let detail = `assistant HTTP ${r.status}`;
-        try { detail = (await r.json()).detail || detail; } catch (e) { /* keep */ }
-        s.msgs.splice(s.msgs.length - 2, 2); // unwind the failed turn
-        if (r.status === 401) {
-          s.pending = text; // retried automatically after the key lands
-          s.needKey = true;
-        } else {
-          s.msgs.push({ kind: "error", text: detail });
-        }
-        return;
-      }
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop();
-        for (const line of lines) {
-          if (!line.startsWith("data:")) continue;
-          const d = line.slice(5).trim();
-          if (!d || d === "[DONE]") continue;
-          try {
-            const j = JSON.parse(d);
-            if (j.error) { s.msgs.push({ kind: "error", text: j.error }); structural = true; }
-            if (j.lse_usage) { ai.lseUsage = j.lse_usage; ai.lseUsageAt = Date.now(); continue; }
-            if (j.lse_tool_delta) { onToolDelta(j.lse_tool_delta); continue; }
-            if (j.lse_tool) { onToolNote(j.lse_tool); continue; }
-            const delta = j.choices && j.choices[0].delta.content;
-            if (delta) {
-              if (!bot.text) { settleRunning(); collapseAll(); }
-              bot.text += delta;
-            }
-          } catch (e) { /* partial line; next chunk completes it */ }
-        }
-        lsePaint();
-      }
-    } catch (e) {
-      if (!(e && e.name === "AbortError")) {
-        s.msgs.push({ kind: "error", text: oneLine(e) || "error" });
-      }
-    } finally {
-      bot.done = true;
-      settleRunning(); collapseAll(); // whatever was still "running" is over
-      if (!bot.text && s.msgs.includes(bot)) {
-        s.msgs.splice(s.msgs.indexOf(bot), 1); // empty bubble (aborted early)
-      }
-      s.busy = false;
-      s.abort = null;
-      persistChat("lse"); // turn boundary: archive the finished exchange
+  async function modelSend(text, stance) {
+    const id = ai.agent, managed = TerminalModels.managed(id);
+    const input = $("air-input");
+    if (session(id).busy) return;
+    if (managed && (!TerminalModels.state.loaded || (!TerminalModels.state.connected && state.lseConfigured))) {
+      try { await TerminalModels.refreshConnections(); } catch { /* Usage can retry the connection. */ }
+    }
+    const s = session(id);
+    if (ai.agent !== id || s.busy) return;
+    const accountRevision = TerminalModels.state.account_revision;
+    if (managed && (state.lseKeyStatus === "unverified" || !accountRevision || !TerminalModels.state.connected || TerminalModels.state.expired)) {
+      input.value = text;
+      if (hasGlobalLseKey() && !TerminalModels.state.expired) showConnection("account");
+      else focusLseKeyEntry();
+      return;
+    }
+    if (TerminalModels.managedUnavailable(id)) {
+      input.value = text;
+      s.msgs.push({kind:"note",text:TerminalModels.label(id) + " is unavailable on LSE. Choose another model or refresh the model list."});
       chatRender();
+      return;
+    }
+    if (!managed && !TerminalModels.profile(id)) { input.value = text; showConnection("new"); return; }
+    const previous = s.msgs.flatMap(m => m.kind === "user" ? chatFiles.messages(m) :
+      m.kind === "text" ? (m.ideMessages?.length ? m.ideMessages : m.text ? [{role:"assistant", content:m.text}] : []) : []);
+    const controller = new AbortController();
+    const bot = {kind:"text", text:"", done:false};
+    const user = {kind:"user", text, mode:stance?.id || "", ...chartTurn(text,s.ideTask)};
+    bot.chartOnly = user.chartIntent;
+    bot.chartLanguage = user.chartLanguage;
+    chatFiles.take(s, user);
+    s.abort = controller; s.busy = true;
+    s.msgs.push(user, bot);
+    const cards = new Map();
+    const files = strategy.track(s, bot);
+    const note = (kind, text) => s.msgs.push({kind, text});
+    const active = () => s.abort === controller;
+    const paint = () => { if (active() && ai.agent === id) chatRender(); };
+    const card = (key, name, detail) => {
+      if (!cards.has(key)) {
+        const row = {kind:"toolcard", id:key || "", name, detail, status:"running", open:false};
+        cards.set(key, row); s.msgs.splice(s.msgs.indexOf(bot), 0, row);
+      }
+      return cards.get(key);
+    };
+    // The model's reasoning, one row for each stretch of it, where it came in the turn.
+    let thought = null;
+    const think = text => {
+      if (!thought) {
+        thought = {kind:"thought", text:"", started:Date.now(), seconds:0, done:false, open:false};
+        s.msgs.splice(s.msgs.indexOf(bot), 0, thought);
+      }
+      if (typeof text === "string" && thought.text.length < 200000) thought.text += text;
+    };
+    const settleThought = () => {
+      if (!thought) return;
+      thought.seconds = Math.max(1, Math.round((Date.now() - thought.started) / 1000));
+      thought.done = true;
+      if (!thought.text.trim() && s.msgs.includes(thought)) s.msgs.splice(s.msgs.indexOf(thought), 1);
+      thought = null;
+    };
+    let timer, completed = false, failed = false;
+    const schedule = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!active() || ai.agent !== id) return;
+        if (bot.chartOnly && workFor(bot).panel?.isConnected && !cards.size) {
+          const box = $('air-msgs');
+          const follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+          liveChartPanel(bot);
+          if (follow) chatFollow(box);
+        } else paint();
+      }, 48);
+    };
+    const setCredits = credits => {
+      if (!managed || !credits || accountRevision !== TerminalModels.state.account_revision) return;
+      TerminalModels.setCredits(credits);
+    };
+    paint();
+    try {
+      if (managed && !user.chartIntent) await brokerRowsFresh();
+      const context = managed && !user.chartIntent ? aiContext() : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + ".";
+      if (!active()) {
+        if (managed && accountRevision !== TerminalModels.state.account_revision && ai.agent === id && !input.value) input.value = text;
+        return;
+      }
+      const headers = {"Content-Type":"application/json"};
+      if (managed) headers["X-LSE-Account-Revision"] = accountRevision;
+      const whole = [...previous, ...chatFiles.messages(user)], recent = chatRecentMessages(whole);
+      if (recent.length < whole.length && !s.trimNoted) {
+        s.trimNoted = true;
+        s.msgs.splice(s.msgs.indexOf(user), 0, {kind:"note", text:"This conversation is long: its oldest messages are no longer sent to the model. Start a new chat to begin afresh."});
+      }
+      const response = await fetch("/api/models/chat", {method:"POST", headers, signal:controller.signal,
+        body:JSON.stringify({provider:id, messages:recent,
+          // First, so that the 8,000 characters the service reads never cut it: the open Level 3 book's replay,
+          // when the message is about the book (exchangeBooks.sessionBrief).
+          context:(user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance ? "\nRequested analysis style: " + stance.brief : ""),
+          task:user.chartIntent ? "chart" : managed ? (s.ideTask || "auto") : undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        if (!active()) return;
+        s.msgs.splice(s.msgs.indexOf(user), 2);
+        if (user.attachment && !s.attachment) s.attachment = user.attachment;
+        if (ai.agent === id && !input.value) input.value = text;
+        if (response.status === 412 && managed) {
+          await TerminalModels.refreshConnections();
+          if (ai.agent === id) showConnection("account", id);
+          return;
+        }
+        if (response.status === 404 && managed) await refreshManagedCatalogue(true).then(renderPicker);
+        if (response.status === 401 && managed) TerminalModels.state.expired = true;
+        if (response.status === 402 && managed) await TerminalModels.refreshCredits();
+        throw new Error(error.detail || "The model request failed (HTTP " + response.status + ").");
+      }
+      await TerminalModels.readStream(response, ev => {
+        if (!active()) return;
+        if (ev.type === "thinking") { think(ev.text); schedule(); return; }
+        if (ev.type !== "slow") settleThought();
+        if (ev.type === "chart_source" && user.chartIntent) {
+          chartSourceDelta(bot,ev);
+        } else if (ev.type === "text") bot.text += ev.text;
+        else if (ev.type === "tool") {
+          const run = managed && ev.name === "run_file";
+          const tool = card(ev.id, run ? "Backtest" : ev.name, "");
+          tool.detail = ev.args?.path || ChatToolDetails.input(ev.name, ev.args) || "";
+          if (run) tool.strategyPath = tool.detail;
+          if (managed && ev.name === "show_chart") tool.chart = ChatToolDetails.chart(ev.args);
+        }
+        else if (ev.type === "tool_result") {
+          const row = card(ev.id, ev.name, "");
+          const summary = ChatToolDetails.result(row.name, ev.result ?? ev.output);
+          if (summary) row.toolSummary = summary;
+          if (ev.ok === false || summary?.error) row.status = "error";
+          else if (ev.ok === true || summary) row.status = "ok";
+          // The service only makes sure there is something to open: the chart itself is opened here.
+          // One chart is opened unasked for each reply; a reply that names more leaves each further one to its button.
+          if (managed && row.name === "show_chart" && row.chart && ev.ok === true) {
+            if (!bot.chartOpened) { bot.chartOpened = true; void openToolChart(id, s, row); }
+            else { row.chartWaiting = true; row.chartNote = "Not opened by itself: a reply opens one chart."; }
+          }
+        }
+        else if (files.accept(ev)) {
+          if (ev.type === "file_delta") {
+            if (ai.agent === id) files.paintDelta();
+            return;
+          }
+        } else if (ev.type === "run") {
+          const data = ev.event || {};
+          const run = card(ev.id, "Backtest", "Running");
+          if (data.t === "start") {
+            run.strategyPath = data.file || run.strategyPath || "";
+            run.detail = data.file || "Running";
+            if (data.run) run.file = "Run ID " + data.run;
+          } else if (data.t === "emit" && data.kind === "result") {
+            const stats = data.stats || {};
+            run.command = JSON.stringify(data, null, 2);
+            if (Array.isArray(data.trades) && data.trades.length) {
+              runTrades.set(run, [...(runTrades.get(run) || []), data]);
+            }
+            const summary = [];
+            if (Number.isFinite(stats.total_return_pct)) summary.push(stats.total_return_pct + "% return");
+            if (Number.isFinite(stats.trades)) summary.push(stats.trades + (stats.trades === 1 ? " trade" : " trades"));
+            if (Number.isFinite(stats.bars)) summary.push(stats.bars + " bars");
+            if (summary.length) run.detail = summary.join(" · ");
+          } else if (data.t === "end") {
+            run.status = data.ok ? "ok" : "error";
+            if (!data.ok) run.detail = data.error || "Failed";
+          }
+        } else if (ev.type === "backtest") {
+          const run = card(ev.id, "Backtest", "");
+          run.name = "Backtest";
+          run.detail = ev.result.trades + " trades · " + ev.result.bars + " bars";
+          run.status = "ok"; run.command = JSON.stringify(ev.result, null, 2);
+        } else if (ev.type === "error") {
+          failed = true; setCredits(ev.credits); note("error", ev.message || "The model could not finish.");
+        } else if (ev.type === "done") {
+          if (managed && ev.model !== id) throw new Error("The IDE reported a different model for this turn.");
+          completed = true;
+          if (ev.messages?.length) bot.ideMessages = ev.messages;
+          setCredits(ev.credits);
+        }
+        schedule();
+      });
+    } catch (e) {
+      if (!leavingChatPage && active() && e.name !== "AbortError") note("error", oneLine(e.message || e) || "The conversation was interrupted.");
+    } finally {
+      clearTimeout(timer);
+      settleThought();
+      paint();
+      await files.finish();
+      if (active()) {
+        for (const row of cards.values()) if (row.status === "running") { row.status = "error"; row.detail = "Interrupted"; }
+        strategy.interrupt(s);
+        bot.done = true;
+        if (completed && !failed && !controller.signal.aborted) await finishChart(id,user,bot,{signal:controller.signal, accountRevision});
+        else if (user.chartIntent && s.msgs.includes(bot)) {
+          storeInterruptedChart(user,bot,controller.signal.aborted ? 'Stopped' : 'Connection interrupted');
+        }
+        if (!active()) return;
+        s.busy = false; s.abort = null; chartWork.delete(bot);
+        if (!bot.text && !bot.ideMessages?.length && s.msgs.includes(bot)) s.msgs.splice(s.msgs.indexOf(bot), 1);
+        persistChat(id);
+        if (ai.agent === id) { billingHint(); chatRender(); }
+      }
     }
   }
 
@@ -9023,10 +11004,7 @@ function setupAiPanel(hosted) {
     ai.term = new Terminal({
       fontSize: 12.5, cursorBlink: true, scrollback: 5000,
       fontFamily: "ui-monospace, SFMono-Regular, Consolas, monospace",
-      theme: { background: themeVar("--bg", "#212121"),
-               foreground: themeVar("--text", "#e6e8ea"),
-               cursor: themeVar("--text", "#e6e8ea"),
-               selectionBackground: themeVar("--edge", "#26282c") },
+      theme: terminalTextTheme(),
     });
     ai.fit = new FitAddon.FitAddon();
     ai.term.loadAddon(ai.fit);
@@ -9047,106 +11025,13 @@ function setupAiPanel(hosted) {
   // the manual toggle is gone. The autonomy selector shows for local agent
   // providers only (the hosted LSE Assistant has no tools to approve).
   function updateModeUi() {
-    $("air-mode").classList.add("hidden");
-    $("air-auto").classList.toggle("hidden", ai.agent === "lse");
+    $("air-mode").classList.toggle("hidden", ai.mode !== "term");
+    $("air-auto").classList.toggle("hidden", TerminalModels.api(ai.agent));
     renderAuto();
-    $("air-model").classList.toggle("hidden", ai.agent === "lse");
+    $("air-model").classList.toggle("hidden", TerminalModels.api(ai.agent));
     renderModelBtn();
     renderToolsBar(); // the strip's list depends on the agent
-    infoClose();
   }
-
-  /* ----- LSE Assistant usage (/usage) -----
-     Two sources, freshest wins: the engine's GET /api/assistant/usage
-     (asks the LSE side for the key's count right now; an engine without
-     the route answers 404) and the lse_usage frame the LSE side puts at the
-     head of every reply stream (so a frozen older engine still yields a
-     figure after the first message of the day). Nothing is invented: no
-     figure yet = say so. */
-  ai.lseUsage = null;
-  ai.lseUsageAt = 0;
-  async function lseUsageFetch() {
-    try {
-      const r = await fetch("/api/assistant/usage");
-      if (r.ok) {
-        const d = await r.json();
-        if (d && d.ok) { ai.lseUsage = d; ai.lseUsageAt = Date.now(); return d; }
-      }
-    } catch (e) { /* fall through to the frame */ }
-    return ai.lseUsage;
-  }
-  function lseUsageText(u) {
-    if (!u) return null;
-    const when = u.resets_at ? new Date(u.resets_at) : null;
-    const reset = when && !isNaN(when)
-      ? `resets ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
-    if (u.unlimited || u.cap < 0) return `Today: ${u.used} messages. No daily cap on this key.`;
-    return `Today: ${u.used} of ${u.cap} messages used, ${u.remaining} left` +
-           (reset ? ` (${reset}).` : ".");
-  }
-  async function lseUsageNote() {
-    const s = session("lse");
-    const u = await lseUsageFetch();
-    const t = lseUsageText(u);
-    s.msgs.push({ kind: "note", text: t
-      ? t + (ai.lseUsageAt && !u.ok ? " (as of your last message)" : "")
-      : "No usage figure yet: it arrives with your first reply of the day." });
-    chatRender();
-  }
-
-  /* ----- the "i" beside the picker: free, allowance, what a message sends -- */
-  // Looked up per call, not captured: updateModeUi (which closes this) can
-  // run before this block during setup, and a const here would be in TDZ.
-  function infoClose() {
-    $("air-info-pop").classList.add("hidden");
-    $("air-info-btn").classList.remove("active");
-  }
-  async function infoOpen() {
-    const infoBtn = $("air-info-btn");
-    const infoPop = $("air-info-pop");
-    infoBtn.classList.add("active");
-    infoPop.innerHTML = "";
-    const title = document.createElement("div");
-    title.className = "air-info-title";
-    title.textContent = label("lse");
-    infoPop.appendChild(title);
-    const free = document.createElement("div");
-    free.className = "air-info-free";
-    free.textContent = "Free to use. Included with your free LSE data key: no charge, no card, no paid tier.";
-    infoPop.appendChild(free);
-    const rows = document.createElement("div");
-    infoPop.appendChild(rows);
-    const row = (k, v) => {
-      const r = document.createElement("div");
-      r.className = "air-info-row";
-      r.innerHTML = `<span>${aiEscape(k)}</span><span>${aiEscape(v)}</span>`;
-      rows.appendChild(r);
-    };
-    const u = ai.lseUsage;
-    if (u) {
-      row("Daily allowance", u.unlimited || u.cap < 0 ? "no cap" : `${u.cap} messages`);
-      row("Used today", String(u.used));
-    } else {
-      row("Daily allowance", "shown by /usage");
-    }
-    row("Runs on", "LSE's own model server");
-    const note = document.createElement("div");
-    note.className = "air-info-note";
-    note.textContent = "Each message sends your chat, what is on your screen, and the results of the tools it uses (dataset previews, backtest numbers, positions when asked).";
-    infoPop.appendChild(note);
-    infoPop.classList.remove("hidden");
-    // Refresh the allowance in the background; repaint if it lands.
-    const before = ai.lseUsageAt;
-    lseUsageFetch().then(() => { if (ai.lseUsageAt !== before && !infoPop.classList.contains("hidden")) infoOpen(); });
-  }
-  $("air-info-btn").onclick = (e) => {
-    e.stopPropagation();
-    if ($("air-info-pop").classList.contains("hidden")) infoOpen(); else infoClose();
-  };
-  document.addEventListener("click", (e) => {
-    const infoPop = $("air-info-pop");
-    if (!infoPop.classList.contains("hidden") && !infoPop.contains(e.target)) infoClose();
-  });
 
   /* ----- tool browser strip -----
      The bar under the header lists every native function the active agent
@@ -9156,26 +11041,20 @@ function setupAiPanel(hosted) {
      tools); an engine without that route gets the older fixed set. Click a
      chip for the tool's description + parameters. */
   ai.tools = [];
-  ai.lseTools = [
-    { name: "list_datasets", description: "The user's MY DATA library: every dataset's symbol, kind, timeframe, rows, columns and time range.", params: [] },
-    { name: "preview_dataset", description: "First rows of one dataset with its column names.", params: ["symbol", "rows", "part"] },
-    { name: "run_backtest", description: "Run a strategy script on the local backtest engine; returns the real stats or the exact error.", params: ["script", "symbol", "timeframe"] },
-    { name: "read_guide", description: "A section of the terminal's built-in guide.", params: ["section"] },
-    { name: "web_search", description: "Search the web (runs on the LSE side, in a sandbox).", params: ["query"] },
-    { name: "fetch_url", description: "Read a web page, PDF or text/data file (LSE-side sandbox).", params: ["url"] },
-    { name: "browse", description: "Open a page and follow links (LSE-side sandbox).", params: ["url"] },
-  ];
   fetch("/api/ai/tools").then((r) => r.json()).then((d) => {
     ai.tools = (d && d.tools) || [];
     renderToolsBar();
   }).catch(() => {});
-  fetch("/api/assistant/tools").then((r) => r.ok ? r.json() : null).then((d) => {
-    if (d && Array.isArray(d.tools) && d.tools.length) { ai.lseTools = d.tools; renderToolsBar(); }
-  }).catch(() => {});
+  function activeTools() {
+    if (!TerminalModels.api(ai.agent)) return ai.tools;
+    if (!TerminalModels.personal(ai.agent) || !TerminalModels.profile(ai.agent)?.tools) return [];
+    return ai.tools.filter(t => ["read_guide","get_candles","get_economics","list_datasets","get_positions","get_fills"].includes(t.name))
+      .concat([{name:"backtest_strategy", description:"Test a built-in strategy on local or demo data.", params:["strategy","provider","symbol","timeframe"]}]);
+  }
   function renderToolsBar() {
     const strip = $("air-tools-strip");
     strip.innerHTML = "";
-    for (const t of (ai.agent === "lse" ? ai.lseTools : ai.tools)) {
+    for (const t of (activeTools())) {
       const chip = document.createElement("button");
       chip.className = "air-tool-chip";
       chip.textContent = t.name;
@@ -9185,9 +11064,8 @@ function setupAiPanel(hosted) {
     updateToolsBar();
   }
   function updateToolsBar() {
-    const list = ai.agent === "lse" ? ai.lseTools : ai.tools;
+    const list = activeTools();
     $("air-tools").classList.toggle("hidden", !list.length);
-    $("air-info").classList.toggle("hidden", ai.agent !== "lse");
   }
   function toolsClose() {
     $("air-tools-menu").classList.add("hidden");
@@ -9235,6 +11113,12 @@ function setupAiPanel(hosted) {
     { id: "edits", name: "Auto-edit", desc: "File edits run freely; commands still ask" },
     { id: "full", name: "Full auto", desc: "No prompts at all; the agent acts on its own" },
   ];
+  // ChatGPT's CLI cannot stop and ask, so for it each level is what its own commands may touch.
+  const AUTO_CODEX = {
+    ask: "Reads only; the terminal's code-running tools ask first",
+    edits: "May write files in your folder; its commands get no network",
+    full: "Full control: commands and edits with no prompts",
+  };
   const autoLevel = () => {
     let v = "";
     try { v = localStorage.getItem("lset-air-auto-" + ai.agent) || ""; } catch (e) {}
@@ -9257,7 +11141,7 @@ function setupAiPanel(hosted) {
         ? "Click again to confirm" : l.name}</span>` +
         `<span class="air-auto-desc">${confirming
           ? "Full auto = the agent runs commands and edits with no prompts"
-          : l.desc}</span>`;
+          : ai.agent === "codex" ? AUTO_CODEX[l.id] : l.desc}</span>`;
       row.onclick = (e) => {
         e.stopPropagation();
         let ok = true;
@@ -9306,11 +11190,12 @@ function setupAiPanel(hosted) {
     menu.innerHTML = "";
     // Same rows as the "/" menu: the CLI's own models, the ones that need
     // a newer CLI, and the typed-name row for every provider.
-    for (const m of modelMenuRows(ai.agent)) {
+    for (const m of modelMenuRows(ai.agent, s.busy)) {
       const row = document.createElement("button");
       row.className = "air-auto-row" +
         (m.needsUpdate ? " needs-update" : (s.model || "") === m.id ? " active" : "");
       row.dataset.model = m.id;
+      row.disabled = !!m.needsUpdate;
       row.innerHTML = `<span class="air-auto-name">${aiEscape(m.name)}</span>` +
         `<span class="air-auto-desc">${aiEscape(m.desc || "")}</span>`;
       row.onclick = (e) => {
@@ -9320,6 +11205,10 @@ function setupAiPanel(hosted) {
           const input = $("air-input");
           input.value = "/model ";
           input.focus();
+          return;
+        }
+        if (m.id === "__auto-update") {
+          setAutoUpdate(ai.agent, aiLiveModels[ai.agent]?.auto !== true);
           return;
         }
         if (m.cliUpdate) {
@@ -9333,6 +11222,7 @@ function setupAiPanel(hosted) {
         }
         s.model = m.id;
         renderModelBtn();
+        renderLevel();
       };
       menu.appendChild(row);
     }
@@ -9357,9 +11247,11 @@ function setupAiPanel(hosted) {
     modelsSync(ai.agent);
   };
 
-  function setMode(mode) {
-    if (mode === "term" && (ai.agent === "lse" || !window.Terminal)) mode = "chat";
+  function setMode(mode, {focus = true} = {}) {
+    if (mode === "term" && (TerminalModels.api(ai.agent) || !window.Terminal)) mode = "chat";
     ai.mode = mode;
+    // The switch is shown only in the terminal view, where it is the way back.
+    $("air-mode").classList.toggle("hidden", mode !== "term");
     $("air-mode-chat").classList.toggle("active", mode === "chat");
     $("air-mode-term").classList.toggle("active", mode === "term");
     $("air-md").classList.add("hidden"); // leaving the instruction editor
@@ -9371,13 +11263,13 @@ function setupAiPanel(hosted) {
       if (!ai.ws || ai.ws.readyState > 1 || ai.ptyAgent !== ai.agent ||
           ai.loginNext) ptyConnect();
       sendSize();
-      ai.term.focus();
+      if (focus) ai.term.focus();
     } else {
       // Returning from the terminal: a sign-in may have just completed
       // there, so re-check auth state before painting the empty state.
       refreshStatus().then(chatRender);
       chatRender();
-      $("air-input").focus();
+      if (focus) $("air-input").focus();
     }
   }
 
@@ -9396,19 +11288,19 @@ function setupAiPanel(hosted) {
   // with the newly chosen agent (each is its own sign-in). Picking the LSE
   // Assistant forces the chat view (it has no terminal) and kills a live
   // PTY the same way closing the panel used to.
-  function selectAgent(name) {
+  function selectAgent(name, {focus = true} = {}) {
     if (name === ai.agent) { renderPicker(); return; }
     ai.agent = name;
     renderPicker();
     // Ask this provider's CLI for its models now, so the menu is already
     // current when it is first opened (and the CLI itself, where the user
     // turned that on).
-    modelsSync(name);
+    if (!TerminalModels.api(name)) modelsSync(name);
     updateModeUi();
     renderModeHint(); // each provider keeps its own stance
-    if (name === "lse") {
+    if (TerminalModels.api(name)) {
       if (ai.ws) { try { ai.ws.close(); } catch (err) { /* already down */ } ai.ws = null; }
-      setMode("chat");
+      setMode("chat", {focus});
       chatRender();
       return;
     }
@@ -9431,7 +11323,6 @@ function setupAiPanel(hosted) {
     // Same menu as typing "/", VS Code style.
     const input = $("air-input");
     if ($("air-slash").classList.contains("hidden")) {
-      if (!input.value.startsWith("/")) input.value = "/";
       input.focus();
       slashRender(true);
     } else {
@@ -9441,10 +11332,17 @@ function setupAiPanel(hosted) {
   $("air-send").onclick = () => sendChat();
   $("air-stop").onclick = () => {
     const s = session(ai.agent);
-    if (ai.agent === "lse") {
-      if (s.abort) s.abort.abort(); // cuts the SSE stream mid-turn
+    const turn = s.msgs.findLast(m => m.kind === 'user');
+    if (turn && s.busy) turn.chartStopped = true;
+    if (s.abort) s.abort.abort();
+    if (TerminalModels.api(ai.agent)) {
+      // What was stopped is said, where the answer would have gone on.
+      if (s.busy && s.msgs.at(-1)?.text !== "Stopped.") s.msgs.push({ kind: "note", text: "Stopped." });
       return;
     }
+    // Claude and ChatGPT: a message that has not left yet never will; otherwise the engine ends the CLI and says
+    // "stopped", and only then does the chat write "Stopped." (a Stop the engine could not act on writes nothing).
+    if (s.sending) { s.cancelSend = true; return; }
     if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "stop" }));
   };
   $("air-input").addEventListener("keydown", (e) => {
@@ -9481,7 +11379,7 @@ function setupAiPanel(hosted) {
   $("air-input").addEventListener("paste", async (e) => {
     const item = [...(e.clipboardData?.items || [])].find(
       (i) => i.type && i.type.startsWith("image/"));
-    if (!item || ai.agent === "lse") return;
+    if (!item || TerminalModels.api(ai.agent)) return;
     e.preventDefault();
     const blob = item.getAsFile();
     if (!blob || blob.size > 8 * 1024 * 1024) return;
@@ -9516,16 +11414,23 @@ function setupAiPanel(hosted) {
   (function () {
     const handle = $("air-resize");
     if (!handle) return;
-    let dragging = false;
-    handle.addEventListener("mousedown", (e) => { dragging = true; e.preventDefault(); document.body.style.userSelect = "none"; rail.classList.add("dragging"); });
+    let dragging = false, moved = false;
+    handle.addEventListener("mousedown", (e) => { dragging = true; moved = false; e.preventDefault(); document.body.style.userSelect = "none"; rail.classList.add("dragging"); });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
+      moved = true;
       const w = Math.min(window.innerWidth * 0.7, Math.max(320, window.innerWidth - e.clientX));
-      rail.style.width = w + "px";
+      // A share of the window, so the rail keeps its proportion when the window changes size.
+      rail.style.width = (w / window.innerWidth * 100).toFixed(2) + "vw";
     });
     window.addEventListener("mouseup", () => {
       if (!dragging) return;
       dragging = false; document.body.style.userSelect = ""; rail.classList.remove("dragging");
+      // Only a real drag in the main window is kept (a click on the handle is not a choice), as the share the user
+      // dragged to: the order book's cap (exchange-book.css, 23vw on a small window) can hold the rail narrower.
+      if (moved && lseWin.id === "main" && /^\d{1,2}(\.\d+)?vw$/.test(rail.style.width)) try {
+        localStorage.setItem(RAIL_WIDTH_KEY, rail.style.width);
+      } catch (e) { /* best effort */ }
       if (ai.fit && !rail.classList.contains("hidden")) { ai.fit.fit(); sendSize(); }
     });
   })();
@@ -9537,21 +11442,26 @@ function setupAiPanel(hosted) {
   // bottom of this file, so a collapsed rail never flashes open at boot).
   function setCollapsed(on) {
     if (on === rail.classList.contains("collapsed")) return;
+    // The width animates for the fold only (style.css, #ai-rail.folding).
+    rail.classList.add("folding");
+    clearTimeout(setCollapsed.folding);
+    setCollapsed.folding = setTimeout(() => rail.classList.remove("folding"), 300);
     if (on) {
-      ai.railW = rail.getBoundingClientRect().width;
+      ai.railW = rail.style.width;   // "" is the default rule (24vw, at least 380 px); else the user's share
       rail.style.width = "";           // hand the width to the .collapsed rule
       rail.classList.add("collapsed");
     } else {
       rail.classList.remove("collapsed");
-      if (ai.railW) rail.style.width = ai.railW + "px";
+      rail.style.width = ai.railW !== undefined ? ai.railW : railWidthKept();
       // Refit the terminal (or refocus chat) once the width animation lands;
       // fitting mid-animation would size xterm to a half-open rail.
       setTimeout(() => {
-        if (rail.classList.contains("collapsed")) return; // re-folded meanwhile
+        if (rail.classList.contains("collapsed") || rail.hasAttribute("data-order-book")) return;
         if (ai.mode === "term" && ai.fit) { ai.fit.fit(); sendSize(); }
         else $("air-input").focus();
       }, 240);
     }
+    tpxSyncInstrumentContext();
     try { localStorage.setItem("lset-air-collapsed", on ? "1" : "0"); } catch (e) { /* best effort */ }
   }
   $("air-collapse").onclick = () => setCollapsed(true);
@@ -9732,6 +11642,7 @@ function renderBacktest(r) {
   // Trades are drawn by the ported engine as labelled position lines.
   // Same trades for the pro engine, which draws them as price lines rather
   // than bar markers, so a backtest is readable on either engine.
+  state.chatTrades = null;
   state.trades = r.trades.map((t) => ({
     time: t.entry_ts,
     price: t.entry_price,
@@ -9778,7 +11689,7 @@ async function refreshDatasets() {
   py.files = state.wsFiles;
   wsx.files = state.wsFiles;
   // Data may have changed under a cached preview; rebuild on next open.
-  py.previewCache = {};
+  py.preview = null;
   renderDatasetAttach();
 }
 
@@ -9788,6 +11699,7 @@ async function refreshDatasets() {
 async function refreshLibraryAll() {
   await refreshDatasets();
   pyPruneTabs();
+  wsxPruneDataTabs();
   renderDataSidebar();
   repaintLibraryTrees();
   if ($("wsx-root")) $("wsx-root").textContent = state.wsRoot || "";
@@ -9801,8 +11713,6 @@ const TREE_ICO = {
   folderNew: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 3.8h4.1l1.4 1.8h6.9v6.6H1.8z"/><path d="M11 8.2v2.6"/><path d="M9.7 9.5h2.6"/></svg>`,
   data: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.6 11.6V9.4"/><path d="M8 11.6V7.8"/><path d="M10.4 11.6v-2.9"/></svg>`,
   script: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 4.8 3.2 8l3 3.2"/><path d="M9.8 4.8 12.8 8l-3 3.2"/></svg>`,
-  // Database cylinder + pull-down arrow: the LSE databank import.
-  lse: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6.6" cy="3.6" rx="4.4" ry="1.8"/><path d="M2.2 3.6v6.6c0 1 1.9 1.8 4.4 1.8.5 0 1-.03 1.4-.09"/><path d="M11 3.6v3.1"/><path d="M12.6 8.6v4.2"/><path d="M10.8 11.1l1.8 1.9 1.8-1.9"/></svg>`,
   // Bound pad with a margin line: the NOTEBOOKS rows.
   notebook: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.2" y="2" width="9.6" height="12" rx="1.2"/><path d="M5.8 2v12"/><path d="M8 5.2h3.2"/><path d="M8 8h3.2"/><path d="M8 10.8h2.2"/></svg>`,
 };
@@ -9922,6 +11832,13 @@ const fmtCount = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
   : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
 const isoDay = (ts) => new Date(ts * 1000).toISOString().slice(0, 10);
 
+const MARKET_IMPORT_BUTTON_CONTENT =
+  '<span>Import market data</span><span class="import-provider-marks" aria-hidden="true">' +
+  '<span class="import-provider-mark" data-import-mark="lse"></span>' +
+  '<span class="import-provider-mark" data-import-mark="massive"></span>' +
+  '<span class="import-provider-mark" data-import-mark="databento"></span>' +
+  '<span class="import-provider-mark" data-import-mark="polymarket"></span></span>';
+
 function renderLibraryTree(el, ctx) {
   el.innerHTML = "";
   const list = state.datasetList || [];
@@ -9931,14 +11848,14 @@ function renderLibraryTree(el, ctx) {
   el.appendChild(head);
   // The toolbar is labeled buttons, not bare icons: "which tiny glyph is
   // new-folder" was a real usability complaint.
-  // Import via LSE rides its own full-width row ABOVE the local-file actions:
+  // Import market data has a full-width row above the local file actions:
   // it is the headline door to data, and a fourth
   // button in the shared row would not fit the sidebar width anyway.
   const lseRow = document.createElement("div");
   lseRow.className = "tree-actions";
   lseRow.innerHTML =
-    `<button id="tree-lse" title="Browse the LSE databank and download available history into your library">` +
-    `${TREE_ICO.lse}<span>Import via LSE Data</span></button>`;
+    `<button id="tree-lse" class="import-data-action" title="Download available market history into your library">` +
+    MARKET_IMPORT_BUTTON_CONTENT + "</button>";
   el.appendChild(lseRow);
   lseRow.querySelector("#tree-lse").onclick = () => openLsbModal();
   const bar = document.createElement("div");
@@ -10030,12 +11947,11 @@ function renderLibraryTree(el, ctx) {
   // LIBRARY head is also a drop target for "move to top level"
   makeDropTarget(head, "");
 
-  if (!list.length && !(state.folderList || []).length && !(state.wsFiles || []).length) {
+  if (!list.length && !(state.folderList || []).length && !(state.wsFiles || []).length && !wsx.chatDrafts.size) {
     const empty = document.createElement("div");
     empty.className = "empty-actions";
-    empty.innerHTML = '<div class="md-empty">Library is empty. Pull history ' +
-      'from the LSE databank, import a data file, or start a strategy script.</div>' +
-      '<button id="empty-lse">Import via LSE Data</button>' +
+    empty.innerHTML = '<div class="md-empty">Library is empty. Import market data, upload a file, or start a strategy script.</div>' +
+      '<button id="empty-lse" class="import-data-action">' + MARKET_IMPORT_BUTTON_CONTENT + '</button>' +
       '<button id="empty-data">Upload a data file</button>' +
       '<button id="empty-folder2">New folder</button>' +
       '<button id="empty-script">New script</button>';
@@ -10075,11 +11991,11 @@ function renderLibraryTree(el, ctx) {
       // VS Code folders: chevron + Material folder glyph + name.
       row.innerHTML = `<span class="tree-chevron${open ? " open" : ""}">&#9656;</span>` +
         `<span class="tree-ico">${libFolderIcon(name, open)}</span>` +
-        `<span class="tree-name">${name}</span>` +
+        `<span class="tree-name">${mlEsc(name)}</span>` +
         `<span class="md-actions">` +
-        `<button class="fl-add" data-path="${path}" title="Add data into this folder"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 11V3.5"/><path d="M5.2 6 8 3.2 10.8 6"/><path d="M3 12.8h10"/></svg></button>` +
-        `<button class="fl-ren" data-path="${path}" title="Rename folder">&#9998;</button>` +
-        `<button class="fl-del" data-path="${path}" title="Delete folder (contents move up)">&#10005;</button></span>`;
+        `<button class="fl-add" data-path="${mlEsc(path)}" title="Add data into this folder"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 11V3.5"/><path d="M5.2 6 8 3.2 10.8 6"/><path d="M3 12.8h10"/></svg></button>` +
+        `<button class="fl-ren" data-path="${mlEsc(path)}" title="Rename folder">&#9998;</button>` +
+        `<button class="fl-del" data-path="${mlEsc(path)}" title="Delete folder (contents move up)">&#10005;</button></span>`;
       row.onclick = (e) => {
         if (e.target.closest("button")) return;
         state.dataTreeOpen[path] = !open;
@@ -10099,6 +12015,8 @@ function renderLibraryTree(el, ctx) {
     }
     for (const d of node.items.sort((a, b) => (a.name || a.symbol).localeCompare(b.name || b.symbol))) {
       const series = (d.kind || "ohlcv") === "series";
+      const archive = d.kind === "archive";
+      const table = series || archive;
       const row = document.createElement("div");
       // "Active" mirrors VS Code: a row lights
       // only while its TAB is the active one (data preview tab in the
@@ -10106,7 +12024,8 @@ function renderLibraryTree(el, ctx) {
       // is announced by the toolbar's "on <dataset>" label alone; a second
       // lit row read as two files being open.
       const active = ctx === "py" ? ("data:" + d.symbol) === py.active
-        : ctx === "wsx" ? false : d.symbol === state.symbol;
+        : ctx === "wsx" ? !wsx.review && wsx.data?.symbol === d.symbol
+        : d.symbol === state.symbol;
       row.className = "tree-row" + (active ? " active" : "");
       row.style.paddingLeft = 8 + depth * 14 + 15 + "px";
       row.draggable = true;
@@ -10117,37 +12036,38 @@ function renderLibraryTree(el, ctx) {
       };
       // Single VS Code line: type icon, filename, then the manifest facts
       // (tf, size) right-aligned and dim. Everything else is tooltip.
-      const meta = series
-        ? (d.rows ? fmtCount(d.rows) + " rows" : "")
+      const meta = table
+        ? [archive ? LSB_PRODUCT_NAMES[d.source_product] || "Data table" : "",
+          d.rows ? fmtCount(d.rows) + " rows" : ""].filter(Boolean).join(" · ")
         : [d.timeframe, d.rows ? fmtCount(d.rows) : ""].filter(Boolean).join(" · ");
       row.title = [
         d.name && d.name !== d.symbol ? `${d.name} (${d.symbol})` : d.symbol,
-        series ? `columns: ${(d.columns || []).join(", ")}` : `${d.timeframe || "?"} candles`,
-        d.rows ? `${d.rows.toLocaleString()} ${series ? "rows" : "bars"}` : "",
+        table ? `columns: ${(d.columns || []).join(", ")}` : `${d.timeframe || "?"} candles`,
+        d.rows ? `${d.rows.toLocaleString()} ${table ? "rows" : "bars"}` : "",
         d.first_ts && d.last_ts ? `${isoDay(d.first_ts)} to ${isoDay(d.last_ts)}` : "",
         d.imported_at ? `imported ${isoDay(d.imported_at)}` : "",
-        ctx === "py" ? "click: use as the backtest dataset"
-          : ctx === "wsx" ? "click: copy a load_data() snippet"
+        ctx === "wsx" ? "click: open · right-click: Copy code"
+          : archive ? "click: preview data table"
+          : ctx === "py" ? "click: use as the backtest dataset"
           : series ? "" : "click: chart it",
       ].filter(Boolean).join("\n");
       row.innerHTML =
-        `<span class="tree-ico">${series ? FILE_ICO.series : libFileIcon(d.file || d.symbol + (d.ext || ".csv"))}</span>` +
-        `<span class="tree-name">${mlEsc(d.name || d.symbol)}<span class="tree-ext">${d.ext || ".csv"}</span></span>` +
+        `<span class="tree-ico">${table ? FILE_ICO.series : libFileIcon(d.file || d.symbol + (d.ext || ".csv"))}</span>` +
+        `<span class="tree-name">${mlEsc(d.name || d.symbol)}<span class="tree-ext">${mlEsc(d.ext || ".csv")}</span></span>` +
         (meta ? `<span class="tree-meta">${mlEsc(meta)}</span>` : "") +
         `<span class="md-actions">` +
-        `<button class="ds-ren" data-sym="${d.symbol}" title="Rename">&#9998;</button>` +
-        `<button class="md-del" data-sym="${d.symbol}" title="Delete">&#10005;</button></span>`;
-      row.onclick = (e) => {
+        `<button class="ds-ren" data-sym="${mlEsc(d.symbol)}" title="Rename">&#9998;</button>` +
+        `<button class="md-del" data-sym="${mlEsc(d.symbol)}" title="Delete">&#10005;</button></span>`;
+      row.onclick = async (e) => {
         if (e.target.closest("button")) return;
         if (ctx === "wsx") {
-          // The WORKSPACE editor has no chart surface; hand the file to the
-          // session as code (the old MY DATA list's behavior).
-          // Plain pandas: the terminal injects `df` for a backtest, but a
-          // scratch script in the WORKSPACE editor loads the file itself.
-          const snippet = `import pandas as pd\n` +
-                          `df = pd.read_csv("${d.symbol}")`;
-          try { navigator.clipboard.writeText(snippet); status("read_csv snippet copied"); }
-          catch (err) { status(snippet); }
+          // The WORKSPACE editor opens a data file as a tab, as it opens a
+          // .py: until 2026-12-04 this click only copied a read_csv line
+          // and opened nothing, so a person clicking a CSV saw no answer.
+          wsxOpenData(d);
+        } else if (archive) {
+          if (ctx !== "py") await openBacktest("py");
+          pyShowPreview(d);
         } else if (series) {
           const useName = d.symbol.toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
           status(`in a strategy: use ${useName} then ${useName}.${(d.columns || ["value"])[0]}`);
@@ -10172,6 +12092,9 @@ function renderLibraryTree(el, ctx) {
         }
       };
       row.oncontextmenu = (e) => treeMenu(e, [
+        // Where Python is written, the line that loads this file.
+        ...(ctx === "wsx" || ctx === "py"
+          ? [{ label: "Copy code", fn: () => copyDatasetCode(d) }, "-"] : []),
         { label: "Rename", fn: () => datasetRename(d.symbol, row) },
         { label: "Delete", danger: true, fn: () => datasetDelete(d.symbol) },
       ]);
@@ -10184,7 +12107,8 @@ function renderLibraryTree(el, ctx) {
   // Workspace files are nested the way the editor explorers show them, so
   // all surfaces share one tree shape. Folder fold state lives in
   // wsx.closedDirs, shared with the editor so folds follow the user around.
-  const wsFiles = state.wsFiles || [];
+  const wsFiles = [...(state.wsFiles || [])];
+  for (const path of wsx.chatDrafts.keys()) if (!wsFiles.some(f => f.path === path)) wsFiles.push({path});
   // Section headers always render, each with a +:
   // the header + makes a folder in that domain, a folder's + makes files.
   // Headers only, no description rows: the per-section blurbs shipped
@@ -10204,7 +12128,8 @@ function renderLibraryTree(el, ctx) {
     const runs = btRunStats();
     // The explorer highlights the ACTIVE TAB's file (VS Code), so a script
     // row only lights while a script tab is active.
-    const activePath = ctx === "wsx" ? wsx.open
+    // (a data tab on screen lights its own row, not the code under it)
+    const activePath = ctx === "wsx" ? (wsx.review?.path || (wsx.data ? null : wsx.open))
       : (py.active && !String(py.active).startsWith("data:") ? py.active : null);
     // Locally-created empty folders: the workspace API only knows folders
     // through file paths, so a fresh folder lives in localStorage until its
@@ -10277,6 +12202,15 @@ function renderLibraryTree(el, ctx) {
           `<span class="md-actions">` +
           `<button class="ws-ren" data-path="${mlEsc(f.path)}" title="Rename">&#9998;</button>` +
           `<button class="ws-del" data-path="${mlEsc(f.path)}" title="Delete">&#10005;</button></span>`;
+        const draft = wsx.chatDrafts.get(f.path);
+        if (draft) {
+          row.querySelector(".md-actions").remove();
+          const badge = document.createElement("span"); badge.className = "tree-chat-file"; badge.textContent = "Draft";
+          row.append(badge);
+          row.onclick = () => wsxShowChatRevision(draft.session, draft.row, draft.files);
+          el.append(row);
+          continue;
+        }
         row.onclick = (e) => {
           if (e.target.closest("button")) return;
           if (ctx === "wsx") wsxOpen(f.path);
@@ -10771,7 +12705,7 @@ function renderDatasetAttach() {
   const series = (state.datasetList || []).filter((d) => (d.kind || "ohlcv") === "series");
   $("bt-datasets").innerHTML = series.length
     ? "Data: " + series.map((d) =>
-        `<label class="bt-check"><input type="checkbox" class="bt-ds" value="${d.symbol}"> ${d.symbol}</label>`
+        `<label class="bt-check"><input type="checkbox" class="bt-ds" value="${mlEsc(d.symbol)}"> ${mlEsc(d.symbol)}</label>`
       ).join(" ")
     : "";
 }
@@ -10793,8 +12727,14 @@ async function importFile(file) {
   const form = new FormData();
   form.append("file", file);
   form.append("folder", importTargetFolder);
-  const res = await fetch("/api/data/upload", { method: "POST", body: form });
   importTargetFolder = "";
+  let res;
+  try {
+    res = await fetch("/api/data/upload", { method: "POST", body: form });
+  } catch {
+    status("import interrupted");
+    return showMdError("Couldn’t reach the terminal. Check your library, then choose the file again if it’s missing.");
+  }
   if (!res.ok) {
     let detail = res.status;
     try { detail = (await res.json()).detail || detail; } catch (e) { /* keep */ }
@@ -10857,25 +12797,80 @@ function showMdError(msg) {
   $("md-err").classList.remove("hidden");
 }
 
-/* ---------- LSE databank import (library > Import via LSE) ----------
+/* ---------- Market data import (Workspace and My Data) ----------
    Browse supported market candles and series, then download complete pages
    into the library. The modal shows the selection and import progress. */
 
-const lsb = { meta: null, ref: [], usage: null, dataset: null, row: null,
-              timer: null, seq: 0, tf: "1h", range: "max" };
+const lsb = {
+  source: "lse", meta: null, ref: [], dataset: null, row: null,
+  products: [], product: "", next: null, pending: false, draft: null, notify: null,
+  sourceSeq: 0, seq: 0, tf: "1h", range: "90d", quote: null,
+  manualSource: null, lseSource: "lse", keyBusy: false, epoch: 0, accountEpoch: 0,
+  schema: "", marketTimer: null, productTimer: null,
+  manualFolder: null, manualSelection: null, folderEdited: false,
+};
 
-// Range presets fill the date inputs so nobody types dd/mm/yyyy by hand.
-// Day-based labels, not "1m/1w", so they can never be misread as the
-// 1-minute/1-week TIMEFRAME chips sitting right above them.
-const LSB_RANGES = [["max", "Max"], ["1y", "1y"], ["180d", "180d"],
-                    ["90d", "90d"], ["30d", "30d"], ["7d", "7d"]];
-const LSB_RANGE_DAYS = { "1y": 365, "180d": 180, "90d": 90, "30d": 30, "7d": 7 };
+const LSB_RANGES = [["90d", "90 days"], ["max", "Max"]];
+const LSB_SOURCE_NAMES = {
+  lse: "Global Markets", cme: "CME", nasdaq: "Nasdaq", databento: "Databento", massive: "Massive",
+  polymarket: "Polymarket",
+};
+const LSB_VENDOR_KEYS = {
+  massive: "https://massive.com/dashboard/keys",
+  databento: "https://databento.com/portal/keys",
+};
+const LSB_PRODUCT_NAMES = {
+  candles: "Candles", tick: "Tick", trades: "Trades", quotes: "Quotes",
+  prices: "Outcome prices", greeks: "Options Greeks",
+  book: "Order book", orders: "Orders", events: "Calendar events",
+  definition: "Instrument definitions", statistics: "Statistics", status: "Trading status",
+  imbalance: "Auction imbalance", short_interest: "Short interest", short_volume: "Short volume",
+  ipos: "IPOs", balance_sheets: "Balance sheets", income_statements: "Income statements",
+  cash_flow_statements: "Cash flow statements", sec_filings: "SEC filings index",
+  dividends: "Dividends", splits: "Stock splits",
+};
+const lsbExchange = () => lsb.source === "cme" || lsb.source === "nasdaq";
+const lsbVendor = () => lsb.source === "databento" || lsb.source === "massive";
+const lsbArchive = () => lsb.source !== "lse";
+const lsbCalendar = () => lsb.source === "lse" && lsb.dataset === "economic_calendar";
+const lsbPrediction = () => lsb.source === "polymarket";
+const lsbModern = ds => lsb.meta?.dataset_info?.[ds ?? lsb.dataset];
+const lsbProductSpec = id => lsbModern()?.products?.find(item => item.id === (id ?? lsb.product));
+const lsbRaw = () => lsbModern() || lsbExchange() ?
+  ["tick", "trades", "quotes"].filter(id => lsb.products?.includes(id)) : [];
+function lsbAvailableProducts(row) {
+  const has = id => row?.availability?.[id]?.available;
+  return (lsbModern()?.products || []).map(item => item.id).filter(id =>
+    (has(id) ?? (id === "trades" ? has("tick") : undefined)) !== false);
+}
+const lsbPair = row => String(row?.pair_id || "");
+const lsbRowKey = row => row ? JSON.stringify([row.symbol, lsbPair(row)]) : "";
+const lsbRowLabel = row => lsbPrediction() ? row.outcome || "Outcome" : row.ticker || row.symbol;
+const lsbPlanFloor = () => lsb.source === "lse" ? lsbDay(lsb.meta?.plan_earliest) : "";
+const lsbNativeDataset = ds => String(ds || "").replace(/^(market|reference|macro):/, "");
+function lsbLegacyTickMarket() {
+  if (lsb.source !== "lse" || lsbModern() || !lsb.row || !lsbIsCandle(lsb.dataset)) return "";
+  const native = {fx:"forex", index:"indices", commodity:"commodities", options:"us_options",
+    stocks:lsb.row.listing_market || "us_stocks"}[lsb.dataset] || lsb.dataset;
+  const market = lsb.meta?.dataset_info?.[`market:${native}`];
+  return market?.products?.some(({id}) => ["tick", "trades", "quotes"].includes(id)) ? market.name : "";
+}
+const lsbPolyLookback = () => !lsbPrediction() ? 0 : lsb.product === "trades" ? 1094 :
+  ({ "1m": 7, "5m": 60, "30m": 90 }[lsb.tf] || 0);
+function lsbEquivalentDataset(id, selection) {
+  if (!selection) return false;
+  if (id.toLowerCase() === selection.toLowerCase()) return true;
+  if (!lsbModern(id) || selection.includes(":")) return false;
+  const previous = { fx: "forex", index: "indices", commodity: "commodities" };
+  return lsbNativeDataset(id) === (previous[selection.toLowerCase()] || selection.toLowerCase());
+}
 
 // Product names where the raw id reads wrong; everything else auto-humanizes.
 const LSB_NAMES = {
   fx: "Forex", etf: "ETFs", index: "Indices", commodity: "Commodities",
   cot: "COT positioning", economics: "Economics",
   currency_index: "Currency index", fx_derivatives: "FX derivatives",
+  cme: "CME", nasdaq: "Nasdaq", economic_calendar: "Economic calendar",
 };
 const lsbName = (id) => LSB_NAMES[id] ||
   (id.charAt(0).toUpperCase() + id.slice(1)).replace(/_/g, " ");
@@ -10887,108 +12882,613 @@ const lsbFmtN = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + "B"
 const lsbFmtB = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GB"
   : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MB"
   : (b / 1024).toFixed(0) + " KB";
-const lsbIsRef = (ds) => (lsb.meta?.reference || []).includes(ds);
+const lsbIsRef = (ds) => !lsbModern(ds) && (lsb.meta?.reference || []).includes(ds);
 const lsbIsCandle = (ds) => (lsb.meta?.candle_classes || []).includes(ds) ||
   (lsb.meta?.synth_candle_classes || []).includes(ds) || ds === "options";
 
-async function openLsbModal() {
-  $("lsb-modal").classList.remove("hidden");
-  if (!lsb.meta) {
-    let r;
-    try { r = await fetch("/api/lse/databank"); } catch (e) { r = null; }
-    if (!r || !r.ok) {
-      $("lsb-body").classList.add("hidden");
-      const hint = $("lsb-key-hint");
-      hint.classList.remove("hidden");
-      if (r && r.status !== 409 && r.status !== 404) {
-        let detail = "";
-        try { detail = (await r.json()).detail || ""; } catch (e) { /* keep */ }
-        // The engine labels the error itself ("Databank: <service words>" for
-        // a bad key or a quota, "Databank unreachable: ..." for transport
-        // failures); only a body-less response needs a label here.
-        hint.textContent = detail || `Databank unreachable (HTTP ${r.status})`;
-      }
-      return;
-    }
-    const d = await r.json();
-    lsb.meta = d.meta || {};
-    lsb.ref = d.reference || [];
-    lsb.usage = d.usage;
-    renderLsbSets();
-    renderLsbQuota();
+async function lsbRead(r) {
+  let body = {};
+  try { body = await r.json(); } catch (e) { /* use status if no JSON */ }
+  if (!r.ok) {
+    const message = typeof body.detail === "string" ? body.detail : body.detail?.message;
+    const error = new Error(message || `Request failed (HTTP ${r.status}).`);
+    error.status = r.status;
+    error.detail = body.detail;
+    error.access = r.headers.get("X-LSE-Access");
+    throw error;
   }
-  $("lsb-key-hint").classList.add("hidden");
-  $("lsb-body").classList.remove("hidden");
-  // Folder suggestions from the live folder list; default to an LSE folder
-  // so pulls do not flood the library root.
+  return body;
+}
+
+function lsbShowModal() {
+  const modal = $("lsb-modal");
+  if (modal.classList.contains("hidden")) lsb.opener = document.activeElement;
+  modal.classList.remove("hidden");
+  $("lsb-close").focus();
+}
+
+function lsbSourceNavigation(source) {
+  const provider = ["massive", "databento", "polymarket"].includes(source) ? source : source ? "lse" : "";
+  $("lsb-lse-sources").classList.toggle("hidden", Boolean(provider && provider !== "lse"));
+  for (const button of $("lsb-sources").children)
+    button.setAttribute("aria-pressed", button.dataset.provider === provider);
+  for (const button of $("lsb-lse-sources").children)
+    button.setAttribute("aria-pressed", button.dataset.source === source);
+}
+
+function lsbInvalidate() {
+  clearTimeout(lsb.marketTimer);
+  clearTimeout(lsb.productTimer);
+  lsb.marketCheck = lsb.productCheck = "";
+  ++lsb.epoch;
+  ++lsb.sourceSeq;
+  ++lsb.seq;
+  lsb.pending = false;
+  lsb.meta = null;
+  lsb.row = null;
+  lsb.keyResume = null;
+  lsbClearQuote();
+}
+
+function lsbDefaultFolder(source) {
+  return LSB_VENDOR_KEYS[source] || source === "polymarket" ? LSB_SOURCE_NAMES[source] : "LSE";
+}
+
+function lsbAccess(stateText, detail, { source = lsb.source, connect = false, replace = false, retry = false, preserve = null } = {}) {
+  $("lsb-access").classList.remove("hidden");
+  $("lsb-source-summary").classList.add("hidden");
+  $("lsb-access-heading").textContent = stateText;
+  $("lsb-key-hint").textContent = detail;
+  $("lsb-credential").classList.add("hidden");
+  $("lsb-key-input").value = "";
+  const actions = $("lsb-access-actions");
+  actions.replaceChildren();
+  if (connect && !state.hosted) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "lsb-connect-action";
+    button.textContent = replace ? "Replace API key" : "Enter API key";
+    button.onclick = () => lsbOpenCredential(source, preserve);
+    actions.append(button);
+  }
+  if (retry) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Retry";
+    button.onclick = () => lsbPickSource(source, preserve);
+    actions.append(button);
+  }
+  if (connect) {
+    const vendor = LSB_VENDOR_KEYS[source];
+    const link = document.createElement("a");
+    link.href = vendor || (
+      source === "lse" ? "https://londonstrategicedge.com/data#api" : lsePlanUrl(source));
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = vendor ? `Open ${LSB_SOURCE_NAMES[source]} API keys` :
+      source === "lse" ? "Open LSE API keys" : `View ${LSB_SOURCE_NAMES[source]} plans`;
+    actions.append(link);
+    if (!vendor && source !== "lse") {
+      const keys = link.cloneNode();
+      keys.href = "https://londonstrategicedge.com/data#api";
+      keys.textContent = "Open LSE API keys";
+      actions.append(keys);
+    }
+  }
+}
+
+function lsbAccessError(source, error, preserve) {
+  const name = LSB_SOURCE_NAMES[source];
+  const code = error.access || error.detail?.code;
+  const invalid = error.status === 401 || ["key_rejected", "invalid_key"].includes(code);
+  const missing = ["key_missing", "connection_required"].includes(code) ||
+    (!code && error.status === 409 && /(?:connect|enter .*key|key required|no .*key)/i.test(error.message));
+  const retry = { source, retry: true, preserve };
+  if (source === "polymarket") {
+    lsbAccess(error.status === 429 ? "Polymarket limit reached" : "Polymarket unavailable",
+      error.message === "Failed to fetch" ? "The Terminal could not reach this source." : error.message, retry);
+    return;
+  }
+  if (invalid) {
+    lsbAccess(`${name} key rejected`, error.message,
+      { ...retry, connect: true, replace: true });
+    return;
+  }
+  if (error.status === 403 && !missing) {
+    lsbAccess(`${name} access denied`, error.message, { ...retry, connect: true, replace: true });
+    return;
+  }
+  if (error.status === 429) {
+    lsbAccess(`${name} limit reached`, error.message, retry);
+    return;
+  }
+  if (missing) {
+    const exchange = source === "cme" || source === "nasdaq";
+    const detail = exchange ? `Connect an active LSE ${name} key for the exchange plan on your account.` :
+      source === "lse" ? "Copy an active Global Markets key from your LSE account." :
+        `Copy an API key with historical data access from the ${name} API keys page.`;
+    lsbAccess(`Connect ${name}`, detail, { source, connect: true, preserve });
+    return;
+  }
+  lsbAccess(`${name} unavailable`, error.message === "Failed to fetch" ?
+    "The Terminal could not reach this source. Try again when connected." : error.message, { source, retry: true, preserve });
+}
+
+function lsbSnapshot() {
+  if (!lsb.meta) return null;
+  return { dataset: lsb.dataset, symbol: lsb.row?.symbol, pairId: lsbPair(lsb.row),
+    status: $("lsb-prediction-status")?.value, query: $("lsb-search").value,
+    product: lsb.product, schema: lsb.schema, tf: lsb.tf, range: lsb.range, intraday: $("lsb-intraday").checked,
+    start: $("lsb-start").value, end: $("lsb-end").value,
+    region: $("lsb-region").value, event: $("lsb-event").value };
+}
+
+async function lsbOpenCredential(source, preserve) {
+  if (lsb.keyBusy) return;
+  if (source === "lse") {
+    lsb.keyResume = { source, preserve };
+    showLseKeyDialog();
+    return;
+  }
+  const form = $("lsb-credential");
+  const key = $("lsb-key-input");
+  const remember = $("lsb-remember-key");
+  const status = $("lsb-credential-status");
+  const button = $("lsb-connect-key");
+  const vendor = source === "massive" || source === "databento";
+  $("lsb-key-label").textContent = `${vendor ? "" : "LSE "}${LSB_SOURCE_NAMES[source]} API key`;
+  $("lsb-remember-label").classList.add("hidden");
+  remember.checked = false;
+  status.textContent = "";
+  form.classList.remove("hidden");
+  key.focus();
+  $("lsb-cancel-key").onclick = () => { form.classList.add("hidden"); key.value = ""; };
+  if (vendor) {
+    const epoch = lsb.epoch;
+    fetch("/api/market-data").then(lsbRead).then((data) => {
+      if (epoch !== lsb.epoch || source !== lsb.source || form.classList.contains("hidden")) return;
+      $("lsb-remember-label").classList.toggle("hidden", data.remember !== true);
+    }).catch(() => { /* a session key still works when preference discovery fails */ });
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (lsb.keyBusy || source !== lsb.source || !key.value.trim()) return;
+    lsb.keyBusy = true;
+    const seq = lsb.sourceSeq;
+    button.disabled = true;
+    key.readOnly = true;
+    status.textContent = "Checking key access…";
+    try {
+      await lsbRead(await fetch(vendor ? `/api/market-data/${source}` : "/api/market-account/key", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(vendor ? { key: key.value.trim(), remember: remember.checked } :
+          { key: key.value.trim(), market: source }),
+      }));
+      if (vendor) void refreshProviders().catch(() => {});
+      else {
+        if (seq === lsb.sourceSeq) lsb.keyResume = { source, preserve };
+        lseKeyConnected(state.lseConfigured ? state.lsePrimaryMarket : source);
+      }
+      key.value = "";
+      if (seq === lsb.sourceSeq && !$("lsb-modal").classList.contains("hidden"))
+        await lsbPickSource(source, preserve);
+    } catch (error) {
+      if (seq === lsb.sourceSeq) status.textContent = error.message || "Could not connect this key. Try again.";
+    } finally {
+      lsb.keyBusy = false;
+      button.disabled = false;
+      key.readOnly = false;
+    }
+  };
+}
+
+async function openLsbModal(draft = null, notify = null, automatic = false) {
+  const auto = automatic && !lsb.pending;
+  if (!auto) lsbShowModal();
+  else $("lsb-modal").classList.add("hidden");
+  lsbInvalidate();
+  lsb.draft = draft;
+  lsb.notify = notify;
+  lsb.folderEdited = draft ? Boolean(draft.folder || draft.unresolvedFolder || draft.ownFolder) :
+    lsb.manualFolder !== null;
+  const folder = $("lsb-folder");
+  folder.value = draft ? (draft.unresolvedFolder ? "" : draft.folder || (draft.ownFolder ? "Downloads" :
+    lsbDefaultFolder(draft.source))) : lsb.manualFolder ?? lsbDefaultFolder(lsb.manualSource);
   $("lsb-folders").innerHTML = (state.folderList || [])
     .map((f) => `<option value="${lsbEsc(f)}">`).join("");
-  if (!$("lsb-folder").value) $("lsb-folder").value = "LSE";
-  if (!lsb.dataset) {
-    const first = (lsb.meta.candle_classes || [])[0];
-    if (first) lsbPickSet(first);
+  if (draft) {
+    if (draft.source) {
+      const request = lsbPickSource(draft.source);
+      const epoch = lsb.epoch;
+      const resolvedDataset = await request;
+      if (epoch !== lsb.epoch) return;
+      if (auto && resolvedDataset && !$("lsb-go").disabled &&
+          (lsbCalendar() || lsbDraftRowMatches(lsb.row, draft.symbol))) {
+        await lsbSubmit(lsbRequestBody(), null, true);
+      } else if (auto) {
+        notify?.({ text: $("lsb-access").classList.contains("hidden") ?
+          "Review the import selection and available range." : $("lsb-key-hint").textContent });
+        lsbShowModal();
+      }
+    } else {
+      ++lsb.sourceSeq;
+      ++lsb.seq;
+      lsb.meta = null;
+      lsbSourceNavigation("");
+      $("lsb-body").classList.add("hidden");
+      lsbAccess("Choose a data source", "Select the provider for this import.");
+    }
+  } else {
+    let source = lsb.manualSource || state.lsePrimaryMarket || "lse";
+    if (!lsb.manualSource && !state.lseConfigured && !state.hosted) {
+      const epoch = lsb.epoch;
+      try {
+        const { connected } = await lsbRead(await fetch("/api/market-data"));
+        source = connected?.find(id => Object.hasOwn(LSB_VENDOR_KEYS, id)) || source;
+      } catch (_) { /* The regular source view also handles a disconnected engine. */ }
+      if (epoch !== lsb.epoch) return;
+    }
+    await lsbPickSource(source, lsb.manualSelection);
   }
+}
+
+async function lsbPickSource(source, preserve = null, refresh = false) {
+  lsbInvalidate();
+  const seq = lsb.sourceSeq;
+  if (!lsb.folderEdited) $("lsb-folder").value = lsbDefaultFolder(source);
+  const name = LSB_SOURCE_NAMES[source];
+  if (!lsb.draft) lsb.manualSource = source;
+  if (["lse", "cme", "nasdaq"].includes(source)) lsb.lseSource = source;
+  Object.assign(lsb, { source, meta: null, dataset: null, row: null,
+    products: [], product: "", schema: "", next: null, range: "90d" });
+  $("lsb-discovery").textContent = "";
+  $("lsb-catalogue-notice").textContent = "";
+  $("lsb-prediction-filter").classList.add("hidden");
+  lsbSourceNavigation(source);
+  $("lsb-body").classList.add("hidden");
+  if (!lsb.pending) $("lsb-status").classList.add("hidden");
+  lsbAccess(`Checking ${name}`, "Loading available data and permissions…");
+  try {
+    const url = new URLSearchParams({ source });
+    if (refresh) url.set("refresh", "true");
+    const d = await lsbRead(await fetch(`/api/lse/databank?${url}`));
+    if (seq !== lsb.sourceSeq) return;
+    lsb.meta = d.meta || {};
+    lsb.ref = d.reference || [];
+    lsb.products = lsb.meta.products || d.products || [];
+    lsb.product = lsb.products[0] || "";
+    renderLsbSets();
+    renderLsbQuota(d.usage);
+    const legacyDatasets = [...(lsb.meta.candle_classes || []), ...(lsb.meta.synth_candle_classes || []),
+      ...(lsb.meta.series_classes || []), ...(lsb.meta.datasets || []), ...(lsb.meta.reference || []),
+      ...Object.keys(lsb.meta.archive_products || {})];
+    const datasets = [...new Set(lsb.meta.groups?.flatMap(([, ids]) => ids) || legacyDatasets)];
+    const selection = preserve?.dataset || lsb.draft?.dataset;
+    lsbTrackDiscovery(d.meta?.discovery);
+    if (selection && lsbVendor() && !datasets.includes(selection) && d.meta?.discovery?.pending) {
+      // A chat request can name OPRA before the background scan reaches it.
+      // The dataset endpoint verifies that exact venue with the current key.
+      const direct = await lsbRead(await fetch(`/api/lse/databank?${new URLSearchParams({source, dataset:selection})}`));
+      if (seq !== lsb.sourceSeq) return false;
+      if (direct.meta?.datasets?.includes(selection)) {
+        lsb.meta = {...lsb.meta, datasets:direct.meta.datasets, markets:direct.meta.markets};
+        if (!datasets.includes(selection)) datasets.push(selection);
+        renderLsbSets();
+      }
+    }
+    if (!datasets.length) {
+      const check = d.meta?.discovery;
+      if (check?.pending || check?.retry_after) {
+        lsbAccess(`Checking ${name} access`, check.detail || "Loading your historical datasets.");
+      } else {
+        lsbAccess("No historical datasets", check?.detail || `This ${name} connection returned no datasets for import.`,
+          { source, retry: true, preserve });
+      }
+      return false;
+    }
+    const preferred = datasets.find(id => id.toLowerCase() === selection?.toLowerCase()) ||
+      datasets.find(id => lsbEquivalentDataset(id, selection));
+    const priced = source === "databento" && lsb.meta.pricing_samples;
+    const firstChoice = priced ? datasets.find(id => lsbZeroSample(lsb.meta, id)) :
+      datasets.length === 1 || !lsbVendor() ? datasets[0] : "";
+    const resolved = Boolean(preferred || (!selection && datasets.length === 1 && firstChoice));
+    if (preferred || firstChoice) await lsbPickSet(preferred || firstChoice, preserve);
+    else {
+      $("lsb-search").style.display = "none";
+      $("lsb-event-filters").classList.add("hidden");
+      $("lsb-intraday-wrap").classList.toggle("hidden", !lsbArchive());
+      $("lsb-intraday").checked = false;
+      $("lsb-list").textContent = "Choose a dataset.";
+      $("lsb-more").classList.add("hidden");
+      lsbRenderProduct();
+      lsbApplyBounds();
+      lsbApplyRange();
+    }
+    if (seq !== lsb.sourceSeq) return false;
+    $("lsb-access").classList.add("hidden");
+    $("lsb-source-summary").classList.remove("hidden");
+    $("lsb-connected-label").textContent = lsbPrediction() ? "Public data • no key needed" : `${name} connected`;
+    $("lsb-catalogue-notice").textContent = lsb.meta.catalogue_notice || "";
+    $("lsb-body").classList.remove("hidden");
+    return resolved;
+  } catch (error) {
+    if (seq !== lsb.sourceSeq) return false;
+    clearTimeout(lsb.marketTimer);
+    clearTimeout(lsb.productTimer);
+    lsb.meta = null;
+    lsbAccessError(source, error, preserve);
+    lsb.notify?.({ text: `${name}: ${error.message}` });
+    return false;
+  }
+}
+
+function lsbZeroSample(meta, dataset) {
+  return /^0(?:\.0+)?$/.test(meta.pricing_samples?.[dataset]?.usd);
 }
 
 function renderLsbSets() {
   const el = $("lsb-sets");
+  const expanded = el.querySelector("details")?.open;
   el.innerHTML = "";
   const m = lsb.meta;
-  const groups = [
+  const datasets = m.datasets || [];
+  el.classList.toggle("hidden", lsbExchange() && datasets.length < 2);
+  const sampled = lsb.source === "databento" && m.pricing_samples;
+  const included = id => lsbZeroSample(m, id);
+  const groups = Array.isArray(m.groups) ? m.groups : sampled ? [
+    ["Verified $0 sample", datasets.filter(included)],
+    ["Other available datasets", datasets.filter(id => !included(id))],
+  ] : lsbArchive() ? [["DATASETS", datasets]] : [
     ["MARKETS", [...(m.candle_classes || []), ...(m.synth_candle_classes || [])]],
     ["OPTIONS", (m.datasets || []).includes("options") ? ["options"] : []],
-    ["SERIES", m.series_classes || []],
+    ["SERIES", [...(m.series_classes || []), ...Object.keys(m.archive_products || {})]],
     ["REFERENCE", m.reference || []],
   ];
   for (const [title, ids] of groups) {
     if (!ids.length) continue;
-    const head = document.createElement("div");
+    const other = sampled && title === "Other available datasets";
+    const group = other ? document.createElement("details") : el;
+    const head = document.createElement(other ? "summary" : "div");
     head.className = "lsb-group";
     head.textContent = title;
-    el.appendChild(head);
+    group.appendChild(head);
+    if (other) {
+      group.open = expanded ?? ids.includes(lsb.dataset);
+      el.appendChild(group);
+    }
     for (const id of ids) {
-      const row = document.createElement("div");
+      const row = document.createElement("button");
+      row.type = "button";
       row.className = "lsb-set";
       row.dataset.ds = id;
+      row.classList.toggle("sel", id === lsb.dataset);
+      row.setAttribute("aria-pressed", id === lsb.dataset);
       const meta = lsb.ref.find((r) => r.dataset === id);
-      row.innerHTML = `<span>${lsbEsc(lsbName(id))}</span>` +
+      const name = m.dataset_info?.[id]?.name || m.markets?.find((market) => market.id === id)?.name;
+      row.innerHTML = `<span>${lsbEsc(name || (lsbVendor() ? id : lsbName(id)))}</span>` +
         `<span>${meta ? lsbFmtN(meta.rows) : ""}</span>`;
+      if (lsbVendor() && name && name !== id) row.title = id;
       row.onclick = () => lsbPickSet(id);
-      el.appendChild(row);
+      group.appendChild(row);
     }
   }
 }
 
-function renderLsbQuota() {
-  const u = lsb.usage;
-  if (!u || u.bytes_used_month == null) return;
-  const cap = u.bytes_cap_month;
-  $("lsb-quota").textContent = "Downloaded this month: " +
-    lsbFmtB(u.bytes_used_month) +
-    (cap > 0 ? " of " + lsbFmtB(cap) : "");
+// The two directories can complete at different times. Update controls in place
+// so continuing a limited provider's checks never resets a symbol, date or quote.
+function lsbTrackDiscovery(check, dataset = "") {
+  const timer = dataset ? "productTimer" : "marketTimer";
+  const message = dataset ? "productCheck" : "marketCheck";
+  clearTimeout(lsb[timer]);
+  lsb[message] = check?.detail || "";
+  $("lsb-discovery").textContent = lsb.productCheck || lsb.marketCheck || "";
+  if (!check?.pending && !check?.retry_after) return;
+  const source = lsb.source, generation = lsb.sourceSeq;
+  const current = () => generation === lsb.sourceSeq && (!dataset || dataset === lsb.dataset);
+  lsb[timer] = setTimeout(async () => {
+    if (!current()) return;
+    try {
+      const params = new URLSearchParams({ source });
+      if (dataset) params.set("dataset", dataset);
+      const result = await lsbRead(await fetch(`/api/lse/databank?${params}`));
+      if (!current()) return;
+      const meta = result.meta || {};
+      if (!dataset && $("lsb-body").classList.contains("hidden")) {
+        if (meta.datasets?.length || !(meta.discovery?.pending || meta.discovery?.retry_after)) {
+          await lsbPickSource(source);
+          return;
+        }
+        $("lsb-key-hint").textContent = meta.discovery.detail;
+      } else if (dataset) {
+        const desired = lsb.product || lsb.draft?.product;
+        lsb.meta = { ...lsb.meta, timeframes: meta.timeframes || [], history: meta.history || {},
+          whole_date_products: meta.whole_date_products, historical_schemas: meta.historical_schemas,
+          recommended_latest: meta.recommended_latest };
+        lsb.products = result.products || [];
+        lsb.product = lsb.products.includes(desired) ? desired : lsb.draft?.product ? "" : lsb.products[0] || "";
+        lsbRenderProduct();
+        lsbApplyBounds();
+        setLsbDetail();
+      } else if (JSON.stringify(lsb.meta.datasets) !== JSON.stringify(meta.datasets) ||
+          JSON.stringify(lsb.meta.pricing_samples) !== JSON.stringify(meta.pricing_samples)) {
+        lsb.meta.datasets = meta.datasets || [];
+        lsb.meta.markets = meta.markets || [];
+        lsb.meta.pricing_samples = meta.pricing_samples;
+        if (lsb.dataset && !lsb.meta.datasets.includes(lsb.dataset)) {
+          await lsbPickSource(source);
+          return;
+        }
+        renderLsbSets();
+        const firstIncluded = !lsb.dataset && !lsb.draft && source === "databento" &&
+          lsb.meta.datasets.find(id => lsbZeroSample(lsb.meta, id));
+        if (firstIncluded) await lsbPickSet(firstIncluded);
+        else setLsbDetail();
+      }
+      lsbTrackDiscovery(meta.discovery, dataset);
+    } catch (error) {
+      if (!current()) return;
+      if (error.status === 401 || error.status === 403 || error.access === "key_missing") {
+        const preserve = lsbSnapshot();
+        lsbInvalidate();
+        $("lsb-body").classList.add("hidden");
+        lsbAccessError(source, error, preserve);
+      } else if ($("lsb-body").classList.contains("hidden")) {
+        lsbAccessError(source, error);
+      } else {
+        $("lsb-discovery").textContent = error.message + " Use Refresh to check again.";
+      }
+    }
+  }, Math.max(1, Number(check.retry_after) || 3) * 1000);
 }
 
-function lsbPickSet(ds) {
+function renderLsbQuota(u) {
+  const lines = [];
+  if (u?.bytes_used_month != null) lines.push("Downloaded this month: " +
+    lsbFmtB(u.bytes_used_month) + (u.bytes_cap_month > 0 ? " of " + lsbFmtB(u.bytes_cap_month) : ""));
+  if (u?.rows?.per_export > 0) lines.push(`${lsbFmtN(u.rows.per_export)} rows per export`);
+  if (u?.rows?.per_day > 0) lines.push(u.rows.used_today == null ?
+    `${lsbFmtN(u.rows.per_day)} rows per day` :
+    `${lsbFmtN(u.rows.used_today)} of ${lsbFmtN(u.rows.per_day)} rows today`);
+  if (u?.weekly?.allowance_bytes > 0) lines.push("Weekly download: " +
+    (u.weekly.used_bytes == null ? "" : lsbFmtB(u.weekly.used_bytes) + " of ") +
+    lsbFmtB(u.weekly.allowance_bytes));
+  if (lsb.meta?.max_import_rows) lines.push(`Up to ${lsbFmtN(lsb.meta.max_import_rows)} rows per import`);
+  if (lsbVendor() && lsb.meta?.entitlement_note) lines.push(lsb.meta.entitlement_note);
+  $("lsb-quota").textContent = lines.join(" · ");
+}
+
+function lsbSchemaOptions() {
+  return lsb.source === "databento" ? lsb.meta?.historical_schemas?.[lsb.product] || [] : [];
+}
+
+function lsbFrames() {
+  if (lsbModern()) return lsbProductSpec()?.timeframes || [];
+  if (lsbPrediction()) return lsb.product === "prices" ? lsb.meta?.timeframes || [] : [];
+  const candles = lsbArchive() ? lsb.product === "candles" : lsbIsCandle(lsb.dataset);
+  return candles ? (lsb.dataset === "options" ? lsb.meta?.options_timeframes : lsb.meta?.timeframes) || [] : [];
+}
+
+function lsbRenderProduct() {
+  const select = $("lsb-product");
+  select.replaceChildren(...lsb.products.map(product =>
+    new Option(lsbProductSpec(product)?.name || LSB_PRODUCT_NAMES[product] || lsbName(product), product)));
+  if (!lsb.product && lsb.products.length) select.prepend(new Option("Choose data type", ""));
+  select.value = lsb.product;
+  $("lsb-product-wrap").classList.toggle("hidden", lsb.products.length < 2 &&
+    !(lsb.draft?.product && (lsbArchive() || lsbModern()) && !lsb.product) &&
+    (!lsb.product || lsb.product === "candles"));
+  $("lsb-date-label").textContent = lsbExchange() ? "Trading dates" : "Date range (UTC)";
+  const frames = lsbFrames();
+  const raw = lsbRaw();
+  if (raw.includes(lsb.product) || frames.length === 1 && frames[0] === "tick") lsb.tf = "tick";
+  else if (frames.length && !frames.includes(lsb.tf)) {
+    lsb.tf = lsb.draft?.timeframe && (!lsb.tf || lsb.tf === lsb.draft.timeframe)
+      ? "" : frames.includes("auto") ? "auto" : frames.includes("1h") ? "1h" : frames[0];
+  }
+  // Raw-capable market rows expose Tick beside their candle intervals. The
+  // data-type selector still offers the individual trade/quote streams.
+  const bars = lsb.products.includes("candles") ? lsbProductSpec("candles")?.timeframes || lsb.meta?.timeframes || [] : [];
+  const tickChips = raw.length && ["candles", ...raw].includes(lsb.product)
+    ? [...new Set([...bars, "tick"])] : frames.filter(tf => tf !== "tick");
+  $("lsb-tf-wrap").style.display = tickChips.length ? "" : "none";
+  if (tickChips.length) renderLsbTf(tickChips);
+  const candle = lsb.product === "candles";
+  const schemas = lsbSchemaOptions();
+  const schema = $("lsb-schema");
+  if (candle) lsb.schema = schemas.find(item => item.timeframe === lsb.tf)?.id || "";
+  else if (!schemas.some(item => item.id === lsb.schema)) {
+    lsb.schema = lsb.draft?.schema && !schemas.some(item => item.id === lsb.draft.schema) ? "" : schemas[0]?.id || "";
+  }
+  schema.replaceChildren(...schemas.map(item => new Option(item.id.toUpperCase(), item.id)));
+  if (!lsb.schema && lsb.draft?.schema) schema.prepend(new Option("Choose an available schema", ""));
+  schema.value = lsb.schema;
+  $("lsb-schema-wrap").classList.toggle("hidden", candle || (schemas.length < 2 && !(lsb.draft?.schema && !lsb.schema)));
+}
+
+async function lsbPickSet(ds, preserved = null) {
+  clearTimeout(lsb.productTimer);
+  lsb.productCheck = "";
+  const saved = lsbEquivalentDataset(ds, preserved?.dataset) ? preserved : null;
+  const seq = ++lsb.seq;
   lsb.dataset = ds;
   lsb.row = null;
-  for (const n of document.querySelectorAll(".lsb-set"))
+  lsb.next = null;
+  $("lsb-prediction-filter").classList.toggle("hidden", !lsbPrediction());
+  $("lsb-prediction-status").value = saved?.status || "all";
+  $("lsb-event-filters").classList.toggle("hidden", !lsbCalendar());
+  $("lsb-intraday-wrap").classList.toggle("hidden", !lsbSupportsIntraday());
+  $("lsb-intraday").checked = lsbSupportsIntraday() && !!(saved?.intraday ?? lsb.draft?.intraday);
+  lsb.range = saved ? saved.range : "90d";
+  for (const n of $("lsb-sets").querySelectorAll(".lsb-set")) {
     n.classList.toggle("sel", n.dataset.ds === ds);
-  $("lsb-search").value = "";
-  // Timeframe applies to candle-capable classes only; series and reference
-  // pulls are always the raw table.
-  $("lsb-tf-wrap").style.display = lsbIsCandle(ds) ? "" : "none";
-  if (lsbIsCandle(ds)) {
-    const tfs = ds === "options" ? (lsb.meta.options_timeframes || [])
-                                 : (lsb.meta.timeframes || []);
-    const all = [...tfs];
-    // The picked timeframe survives dataset hops when the new dataset offers
-    // it; otherwise fall back to the 1h default.
-    if (!all.includes(lsb.tf)) lsb.tf = all.includes("1h") ? "1h" : all[0];
-    renderLsbTf(all);
+    n.setAttribute("aria-pressed", n.dataset.ds === ds);
   }
+  const draft = lsb.draft;
+  $("lsb-search").value = saved ? (saved.symbol || saved.query) : draft?.symbol || "";
+  $("lsb-list").replaceChildren();
+  $("lsb-more").classList.add("hidden");
+  if (lsbVendor()) {
+    lsb.products = [];
+    lsb.product = "";
+    lsb.schema = "";
+    lsbRenderProduct();
+    setLsbDetail();
+    try {
+      const query = new URLSearchParams({ source: lsb.source, dataset: ds });
+      const d = await lsbRead(await fetch(`/api/lse/databank?${query}`));
+      if (seq !== lsb.seq) return;
+      // Top-level discovery owns the complete directory. A dataset response
+      // supplies formats and coverage for the selected dataset.
+      const {datasets, markets, pricing_samples, ...selection} = d.meta || {};
+      lsb.meta = { ...lsb.meta, ...selection };
+      lsb.products = d.products || [];
+      if (lsb.source === "massive") lsbTrackDiscovery(d.meta?.discovery, ds);
+      renderLsbQuota(d.usage);
+    } catch (e) {
+      if (seq !== lsb.seq) return;
+      const list = $("lsb-list");
+      list.textContent = `${LSB_SOURCE_NAMES[lsb.source]}: ${e.message}`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Retry dataset";
+      retry.onclick = () => lsbPickSet(ds, preserved);
+      list.append(" ", retry);
+      lsb.notify?.({ text: e.message });
+      return;
+    }
+  }
+  const options = lsbModern()?.products;
+  if (options) lsb.products = lsbAvailableProducts(null);
+  const desiredProduct = saved ? saved.product : draft?.product;
+  lsb.product = lsb.products.includes(desiredProduct) ? desiredProduct :
+    desiredProduct && (lsbArchive() || lsbModern()) ? "" : lsb.products[0] || "";
+  if (saved?.tf || draft?.timeframe) lsb.tf = saved?.tf || draft.timeframe;
+  lsb.schema = saved?.schema || draft?.schema || "";
+  lsbRenderProduct();
   lsbApplyBounds();
   lsbApplyRange();
-  if (lsbIsRef(ds)) {
+  if (saved && !saved.range) {
+    $("lsb-start").value = saved.start;
+    $("lsb-end").value = saved.end;
+    lsbApplyRange();
+  } else if (!saved && draft) {
+    const explicit = draft.start && draft.end && (!draft.intraday || lsbSupportsIntraday()) ?
+      [draft.start.replace(/Z$/, ""), draft.end.replace(/Z$/, "")] : null;
+    const relative = !draft.unresolvedDate && (!draft.intraday || lsbSupportsIntraday()) ?
+      ChatImports.relativeDates(draft)?.map((value) => value.replace(/Z$/, "")) : null;
+    const dates = explicit || relative || (draft.unresolvedDate || draft.intraday ? ["", ""] : null);
+    if (dates) {
+      lsb.range = null;
+      [$("lsb-start").value, $("lsb-end").value] = dates;
+      lsbApplyRange();
+    }
+  }
+  if (lsbCalendar()) {
+    $("lsb-search").style.display = "none";
+    $("lsb-region").value = saved?.region ?? draft?.region ?? "";
+    $("lsb-event").value = saved?.event ?? draft?.event ?? "";
+    setLsbDetail();
+  } else if (lsbIsRef(ds)) {
     const meta = lsb.ref.find((r) => r.dataset === ds);
     $("lsb-search").style.display = "none";
     $("lsb-list").innerHTML = `<div class="md-help" style="padding:8px">` +
@@ -11000,87 +13500,155 @@ function lsbPickSet(ds) {
     setLsbDetail();
   } else {
     $("lsb-search").style.display = "";
-    lsbSearchNow();
+    await lsbSearchNow(false, saved?.symbol || draft?.symbol, saved?.pairId);
   }
 }
 
-/* The logo map for the databank list: the live LSE map when LSE is the
-   active source, else the session's LSE fallback map (loaded once; the
-   list redraws when it arrives while the modal is open). */
 function lsbLogoMap() {
   if (state.provider === "lse" && state.logos && Object.keys(state.logos).length) return state.logos;
-  if (state.logoFallback === null) {
-    loadLogoFallback().then(() => {
-      const modal = $("lsb-modal");
-      if (modal && !modal.classList.contains("hidden")) lsbSearchNow();
-    });
-  }
   return state.logoFallback || {};
 }
 
-async function lsbSearchNow() {
+function lsbDraftRowMatches(row, value) {
+  if (!row || !value) return false;
+  const query = value.toUpperCase();
+  if (row.symbol.toUpperCase() === query) return true;
+  if (!lsbModern()) return false;
+  const market = lsbNativeDataset(lsb.dataset);
+  const ticker = String(row.ticker || row.symbol).toUpperCase();
+  if (market === "forex") {
+    const pair = input => /^[A-Z]{3}[ /_\-]?[A-Z]{3}$/.test(input) ? input.replace(/[ /_\-]/g, "") : "";
+    return Boolean(pair(query) && pair(query) === pair(ticker));
+  }
+  if (market === "indices") return ticker === query.replace(/\.IDX$/, "");
+  return ticker === query;
+}
+
+async function lsbSearchNow(append = false, symbol = lsb.draft?.symbol, pairId = "") {
+  if (!lsb.dataset || lsbIsRef(lsb.dataset) || lsbCalendar()) return;
   const seq = ++lsb.seq;
   const q = $("lsb-search").value.trim();
-  const r = await fetch(`/api/lse/databank/catalog?dataset=` +
-    `${encodeURIComponent(lsb.dataset)}&query=${encodeURIComponent(q)}&limit=400`);
-  if (!r.ok || seq !== lsb.seq) return;
-  const d = await r.json();
-  const el = $("lsb-list");
-  el.innerHTML = "";
-  // Instrument art on every row, the same .wlogo tile
-  // the watchlist and the ticket use: art from the LSE map (the databank is
-  // the LSE symbol space), a monogram while it loads or when there is none
-  // (series, bonds, options). The map is fetched once per session; when it
-  // lands after this render the list redraws once.
-  const logos = lsbLogoMap();
+  const el = $("lsb-list"), more = $("lsb-more");
+  const modern = Boolean(lsbModern());
+  const args = new URLSearchParams({ source: lsb.source, dataset: lsb.dataset,
+    query: q, limit: lsbArchive() || modern ? 100 : 300 });
+  if (lsbPrediction()) args.set("status", $("lsb-prediction-status").value);
+  if (append && typeof lsb.next === "string" && (lsbVendor() || modern || lsbPrediction()))
+    args.set("cursor", lsb.next);
+  else if (!lsbVendor() && !lsbPrediction()) args.set("offset", append ? lsb.next || 0 : 0);
+  if (!append && !el.querySelector(".lsb-row")) el.textContent = "Searching instruments…";
+  more.classList.add("hidden");
+  let d;
+  try {
+    d = await lsbRead(await fetch(`/api/lse/databank/catalog?${args}`));
+  } catch (e) {
+    if (seq === lsb.seq) el.textContent = `${LSB_SOURCE_NAMES[lsb.source]} directory: ${e.message}`;
+    return;
+  }
+  if (seq !== lsb.seq) return;
+  if (!append) el.replaceChildren();
+  const candidates = !append && q && q === symbol ?
+    d.rows.filter(row => lsbDraftRowMatches(row, q) && (!pairId || pairId === lsbPair(row))) : [];
+  // If a provider reused a ticker for multiple listings, require the user to
+  // choose a row unless a persisted exact pair ID disambiguates it.
+  const exact = candidates.length === 1 ? candidates[0] : null;
+  const logos = lsbArchive() ? {} : lsbLogoMap();
   const dark = document.documentElement.classList.contains("dark");
+  const dataset = lsbNativeDataset(lsb.dataset);
+  const kind = lsbModern()?.kind;
+  const identity = row => ImportInstrument.describe(row, { source: lsb.source, dataset, kind, logos, dark, logo: instrumentLogo });
+  const existing = new Set([...el.querySelectorAll(".lsb-row")].map(node => node.dataset.identity));
   for (const row of d.rows) {
-    const n = document.createElement("div");
+    const key = lsbRowKey(row);
+    if (existing.has(key)) continue;
+    existing.add(key);
+    const n = document.createElement("button");
+    n.type = "button";
     n.className = "lsb-row";
-    const lg = logos[row.symbol];
-    const lsrc = lg ? String(dark ? lg.dark : lg.light).replace(/"/g, "&quot;") : "";
-    n.innerHTML = `<span class="wlogo">` +
-      (lsrc ? `<img src="${lsrc}" alt="" loading="lazy" onerror="this.remove()">` : "") +
-      `<span class="winit">${logoInitial(row)}</span></span>` +
-      `<span class="sym">${lsbEsc(row.symbol)}</span>` +
-      `<span class="nm">${lsbEsc(row.name)}</span>` +
-      `<span class="span">${row.years ? row.years + "y" : ""}</span>`;
+    n.dataset.identity = key;
+    const selected = key === lsbRowKey(lsb.row);
+    n.classList.toggle("sel", selected);
+    n.setAttribute("aria-pressed", selected);
+    const presentation = identity(row);
+    const ticker = lsbPrediction() ? row.outcome || "Outcome" : presentation.ticker;
+    const title = lsbPrediction() ? row.question || row.name : row.name;
+    const detail = lsbPrediction() ? lsbName(row.status || "") : row.active === false ? "Inactive" :
+      row.years ? row.years + "y" : presentation.designation;
+    n.title = lsbPrediction() ? row.name || title : [title, row.symbol, detail].filter(Boolean).join(" · ");
+    const icon = ImportInstrument.iconHtml(lsbPrediction() ? {logo:"/assets/providers/polymarket.svg",flags:[],mark:"P"} : presentation, lsbEsc);
+    n.innerHTML = icon + `<span class="sym">${lsbEsc(ticker)}</span>` +
+      `<span class="nm">${lsbEsc(title)}</span><span class="span">${lsbEsc(detail)}</span>`;
     n.onclick = () => {
       lsb.row = row;
-      for (const x of el.children) x.classList.toggle("sel", x === n);
-      // Re-anchor the date presets to THIS instrument's coverage: "30d" means
-      // its last recorded month, not the calendar's, so stale symbols still
-      // pull data.
+      if (modern) {
+        lsb.products = lsbAvailableProducts(row);
+        if (!lsb.products.includes(lsb.product)) {
+          lsb.product = lsb.draft?.product ? "" : lsb.products[0] || "";
+        }
+        lsbRenderProduct();
+      }
+      if (lsb.draft?.ownFolder && $("lsb-folder").value === "Downloads") {
+        const label = lsbPrediction() ? row.outcome || "Polymarket" : ticker;
+        $("lsb-folder").value = "Downloads/" + label.replace(/[^a-z0-9._-]/ig, "-");
+      }
+      for (const x of el.querySelectorAll(".lsb-row")) {
+        x.classList.toggle("sel", x === n);
+        x.setAttribute("aria-pressed", x === n);
+      }
       lsbApplyBounds();
       lsbApplyRange();
-      setLsbDetail();
     };
     el.appendChild(n);
+    if (!lsb.row && row === exact) n.click();
+    if (lsb.source === "lse" && !modern && !presentation.logo && state.logoFallback === null) {
+      loadLogoFallback().then(() => {
+        if (!n.isConnected) return;
+        const updated = ImportInstrument.describe(row, {source:"lse", dataset, logos:lsbLogoMap(), dark, logo:instrumentLogo});
+        if (updated.logo) n.querySelector(".wlogo").outerHTML = ImportInstrument.iconHtml(updated, lsbEsc);
+      });
+    }
   }
-  if (d.rows.length < d.total) {
-    const more = document.createElement("div");
-    more.className = "md-help";
-    more.style.padding = "6px 8px";
-    more.textContent = `${d.rows.length} of ${d.total} shown; search to narrow.`;
-    el.appendChild(more);
+  lsb.next = d.next_cursor ?? d.next ?? null;
+  more.classList.toggle("hidden", lsb.next == null);
+  if (!d.rows.length && !append && d.pending) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Refresh directory";
+    retry.onclick = () => lsbSearchNow();
+    el.append(d.detail || "The provider is preparing this directory.", " ", retry);
+  } else if (!d.rows.length && !append) {
+    el.textContent = d.detail || (lsbPrediction() ? "No matching outcomes." : "No matching instruments.");
+  } else if (lsb.next == null && d.rows.length < d.total && !q && !append) {
+    const hint = document.createElement("div");
+    hint.className = "md-help";
+    hint.textContent = `${d.rows.length} of ${d.total} shown. Search to narrow.`;
+    el.appendChild(hint);
   }
   setLsbDetail();
 }
 
 function renderLsbTf(tfs) {
   const el = $("lsb-tf");
-  el.innerHTML = "";
+  el.replaceChildren();
+  const raw = lsbRaw();
   for (const t of tfs) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "lsb-chip" + (t === lsb.tf ? " sel" : "");
-    b.textContent = t;
-    b.onclick = () => {
+    const selected = t === "tick" && raw.includes(lsb.product) || t === lsb.tf;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "lsb-chip" + (selected ? " sel" : "");
+    button.textContent = t === "tick" ? "Tick" : t === "auto" ? "Auto" : t;
+    button.dataset.tf = t;
+    button.setAttribute("aria-pressed", selected);
+    button.onclick = () => {
+      if (t === "tick" && raw.length && !raw.includes(lsb.product)) lsb.product = raw[0];
+      else if (raw.includes(lsb.product) && t !== "tick") lsb.product = "candles";
       lsb.tf = t;
-      for (const x of el.children) x.classList.toggle("sel", x === b);
-      setLsbDetail();
+      lsbRenderProduct();
+      lsbApplyBounds();
+      lsbApplyRange();
+      Array.from(el.children).find(chip => chip.getAttribute("aria-pressed") === "true")?.focus();
     };
-    el.appendChild(b);
+    el.appendChild(button);
   }
 }
 
@@ -11094,161 +13662,473 @@ function renderLsbRange() {
     b.dataset.r = key;
     b.textContent = label;
     b.onclick = () => {
+      $("lsb-intraday").checked = false;
       lsb.range = key;
+      lsbApplyBounds();
       lsbApplyRange();
     };
     el.appendChild(b);
   }
 }
 
-// Bound the date pickers to the selection's real coverage so the calendar
-// cannot offer days that have no data. Reference datasets carry their span in
-// the /reference stats; instruments carry first_tick/last_tick.
-function lsbApplyBounds() {
-  const s = $("lsb-start"), e = $("lsb-end");
-  let first = "", last = "";
-  if (lsbIsRef(lsb.dataset)) {
-    const m = lsb.ref.find((r) => r.dataset === lsb.dataset);
-    first = m ? m.first : "";
-    last = m ? m.last : "";
-  } else if (lsb.row) {
-    first = lsb.row.first_tick;
-    last = lsb.row.last_tick;
+function lsbSupportsIntraday() {
+  if (lsb.source === "massive" && lsb.meta?.whole_date_products?.includes(lsb.product)) return false;
+  if (lsbModern()) return lsbModern().kind === "market";
+  return Boolean(lsb.dataset && (lsbArchive() || lsbIsCandle(lsb.dataset)));
+}
+
+function lsbNextDay(day) {
+  return new Date(Date.parse(day + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+}
+
+function lsbDay(value) {
+  if (!value) return "";
+  const raw = String(value);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const timestamp = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::[\d.]+)?$/.test(raw) ?
+    raw.replace(" ", "T") + "Z" : raw;
+  const ms = Date.parse(timestamp);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : "";
+}
+
+function lsbExchangeToday(now) {
+  const timeZone = lsb.source === "cme" ? "America/Chicago" : "America/New_York";
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(now);
+  const get = (name) => parts.find((part) => part.type === name).value;
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+function lsbApplyBounds(now = new Date()) {
+  const start = $("lsb-start"), end = $("lsb-end");
+  const ref = lsbIsRef(lsb.dataset) && lsb.ref.find((r) => r.dataset === lsb.dataset);
+  const history = lsb.meta?.history?.[lsb.product];
+  const dataset = lsbModern();
+  const product = lsbProductSpec();
+  const floor = lsbPlanFloor();
+  const polyDays = lsbPolyLookback();
+  const today = lsbExchange() ? lsbExchangeToday(now) : now.toISOString().slice(0, 10);
+  const exchangeSeries = lsbExchange() && dataset?.kind === "reference";
+  const archiveBounds = lsbArchive() && !exchangeSeries;
+  let first = lsbDay(archiveBounds ? history?.earliest : ref ? ref.first :
+    lsb.row?.first_tick || lsb.row?.first || dataset?.first_tick || dataset?.first);
+  let last = lsbDay(archiveBounds ? history?.latest : ref ? ref.last :
+    lsb.row?.last_tick || lsb.row?.last || dataset?.last_tick || dataset?.last);
+  first = [first, lsbDay(product?.earliest), floor].sort().at(-1);
+  if (lsbPrediction()) {
+    first = [first, lsbDay(lsb.row?.start)].sort().at(-1);
+    last = lsb.row?.closed ? lsbDay(lsb.row.end) : last;
   }
-  const cut = (v) => (v ? String(v).slice(0, 10) : "");
-  s.min = e.min = cut(first);
-  s.max = e.max = cut(last);
+  if (polyDays) {
+    const lower = new Date(now.getTime() - polyDays * 86400000).toISOString().slice(0, 10);
+    first = [first, lsb.product === "prices" ? lsbNextDay(lower) : lower].sort().at(-1);
+  }
+  const native = lsbSchemaOptions().find(item => item.id === lsb.schema);
+  let earliestUtc = "", latestUtc = "";
+  if (native) {
+    const begin = Date.parse(native.start), finish = Date.parse(native.end);
+    if (Number.isFinite(begin) && Number.isFinite(finish) && finish > begin) {
+      // Inputs have second precision and the vendor's upper bound is exclusive.
+      const fraction = /[.,](\d+)/.exec(native.start)?.[1];
+      const lowerSecond = Math.floor(begin / 1000) + (fraction && /[1-9]/.test(fraction) ? 1 : 0);
+      earliestUtc = new Date(lowerSecond * 1000).toISOString().slice(0, 19);
+      latestUtc = new Date(finish).toISOString().slice(0, 19);
+      first = earliestUtc.slice(0, 10);
+      if (earliestUtc.slice(11) !== "00:00:00") first = lsbNextDay(first);
+      last = new Date(Date.parse(latestUtc.slice(0, 10) + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+      if (first > last) $("lsb-intraday").checked = true;
+    }
+  }
+  const supportsTime = lsbSupportsIntraday();
+  $("lsb-intraday-wrap").classList.toggle("hidden", !supportsTime);
+  if (!supportsTime) $("lsb-intraday").checked = false;
+  lsb.coverageEnd = last;
+  const intraday = $("lsb-intraday").checked;
+  const type = intraday ? "datetime-local" : "date";
+  $("lsb-dates").classList.toggle("intraday", intraday);
+  if (start.type !== type) {
+    start.type = end.type = type;
+    start.step = end.step = intraday ? "1" : "";
+  }
+  $("lsb-date-label").textContent = intraday ? "Time range (UTC)" :
+    lsbExchange() ? "Trading dates" : "Date range (UTC)";
+  const dayBounds = intraday && !lsbArchive();
+  const afterLastDay = (dayBounds || lsbPrediction()) && last ? lsbNextDay(last) + "T00:00:00" : "";
+  const nowUtc = now.toISOString().slice(0, 19);
+  const upper = latestUtc || afterLastDay;
+  start.min = end.min = intraday ? earliestUtc || ((dayBounds || lsbPrediction() || lsbExchange()) && first ? first + "T00:00:00" : "") : first;
+  start.max = end.max = intraday ? (upper && upper < nowUtc ? upper : nowUtc) :
+    last && last < today ? last : today;
+  const max = $("lsb-range").querySelector('[data-r="max"]');
+  max.classList.toggle("hidden", archiveBounds);
+  const preset = $("lsb-range").querySelector('[data-r="90d"]');
+  if (preset) preset.textContent = `${Math.min(90, polyDays || 90)} days`;
+  max.disabled = !first;
+  max.title = first ? "Use the full recorded range" : "The earliest available date is unknown";
+  if (lsb.range === "max" && max.disabled) lsb.range = "90d";
 }
 
 function lsbApplyRange() {
-  if (lsb.range) {
-    const s = $("lsb-start"), e = $("lsb-end");
-    if (lsb.range === "max") {
-      s.value = e.value = ""; // empty dates = all history available at this interval
-    } else {
-      // Anchor to the selection's last data day when known, else today.
-      const anchor = s.max ? new Date(s.max + "T00:00:00Z") : new Date();
-      const from = new Date(anchor.getTime() -
-        LSB_RANGE_DAYS[lsb.range] * 86400000);
-      s.value = from.toISOString().slice(0, 10);
-      e.value = ""; // open end = through the latest recorded day
-    }
+  const start = $("lsb-start"), end = $("lsb-end");
+  if (lsb.range === "90d") {
+    const recommended = lsb.source === "massive" && lsbDay(lsb.meta?.recommended_latest);
+    const endDay = recommended && recommended < end.max.slice(0, 10) ? recommended : end.max.slice(0, 10);
+    const intraday = $("lsb-intraday").checked;
+    const anchor = Date.parse(endDay + "T00:00:00Z");
+    const days = Math.min(90, lsbPolyLookback() || 90);
+    const from = new Date(anchor - (days - 1) * 86400000).toISOString().slice(0, 10) + (intraday ? "T00:00:00" : "");
+    start.value = start.min && from < start.min ? start.min : from;
+    end.value = intraday ? (endDay === end.max.slice(0, 10) ? end.max : lsbNextDay(endDay) + "T00:00:00") : endDay;
+  } else if (lsb.range === "max") {
+    start.value = start.min;
+    end.value = end.max;
   }
-  for (const n of $("lsb-range").children)
+  for (const n of $("lsb-range").children) {
     n.classList.toggle("sel", n.dataset.r === lsb.range);
+    n.setAttribute("aria-pressed", n.dataset.r === lsb.range);
+  }
+  setLsbDetail();
 }
 
 function setLsbDetail() {
-  const info = $("lsb-info");
-  const ready = lsbIsRef(lsb.dataset) || !!lsb.row;
-  $("lsb-go").disabled = !ready;
-  if (lsbIsRef(lsb.dataset)) {
-    info.textContent = lsbName(lsb.dataset) +
-      ": the full reference table as one file.";
+  const ref = lsbIsRef(lsb.dataset);
+  const ready = ref || lsbCalendar() || !!lsb.row;
+  const start = $("lsb-start"), end = $("lsb-end");
+  const intraday = $("lsb-intraday").checked;
+  const epoch = (value) => Date.parse(intraday ? value + "Z" : value);
+  const tooLong = lsbExchange() && lsbModern()?.kind !== "reference" && epoch(end.value) - epoch(start.value) >= 3660 * 86400000;
+  const valid = Boolean(!tooLong && start.value && end.value &&
+    (intraday ? start.value < end.value : start.value <= end.value) &&
+    start.validity.valid && end.validity.valid);
+  const visibleProducts = lsbArchive() || Boolean(lsbModern());
+  const needsTimeframe = lsbFrames().some(tf => tf !== "tick");
+  const folder = $("lsb-folder").value.trim();
+  const validFolder = folder ? ChatImports.safeFolder(folder) : !lsb.draft?.unresolvedFolder;
+  if (lsb.quote && JSON.stringify(lsbRequestBody()) !== lsb.quote.selection) lsbClearQuote();
+  $("lsb-go").disabled = Boolean(!validFolder || lsb.quote || lsb.pending || !ready || !valid || (visibleProducts && !lsb.product) ||
+    (needsTimeframe && !lsbFrames().includes(lsb.tf)) || (lsb.source === "databento" && lsb.draft?.schema && !lsb.schema) ||
+    (lsb.draft?.intraday && !lsbSupportsIntraday()) ||
+    (!visibleProducts && lsb.draft?.product && lsb.draft.product !== (lsbCalendar() ? "events" : "candles")));
+  const notes = [];
+  const sample = lsb.source === "databento" && lsb.meta?.pricing_samples?.[lsb.dataset];
+  if (sample) {
+    notes.push(`Databento quoted $${sample.usd} for the ${sample.schema.toUpperCase()} sample on ${sample.start.slice(0, 10)}. Your download is priced separately.`);
+  }
+  if (["balance_sheets", "income_statements", "cash_flow_statements"].includes(lsb.product)) {
+    notes.push("Dates use the filing date reported by Massive, which can include restatements.");
+  }
+  if (lsbCalendar()) {
+    notes.push("Economic calendar. Choose up to one year.");
+  } else if (ref) {
+    notes.push(lsbName(lsb.dataset));
   } else if (lsb.row) {
     const r = lsb.row;
-    info.textContent = `${r.symbol}  ${r.name || ""}\n` +
-      (r.ticks ? `${lsbFmtN(r.ticks)} recorded rows` : "") +
-      (r.first_tick ? `, ${String(r.first_tick).slice(0, 10)} to ` +
-        `${String(r.last_tick).slice(0, 10)}` : "") +
-      "\nAvailability depends on the selected interval and your key. The To date includes that day.";
+    const label = lsbRowLabel(r);
+    const name = lsbPrediction() ? r.question : r.name;
+    notes.push([label, name && name !== label ? name : ""].filter(Boolean).join(" · "));
+    if (lsbPrediction() && r.status) notes.push(lsbName(r.status));
   } else {
-    info.textContent = "Pick an instrument to see its history span.";
+    notes.push(lsb.dataset === "cme_statistics" ? "Choose a CME contract." : "Choose an instrument.");
   }
+  if (lsb.source === "cme" && lsb.dataset === "cme_statistics")
+    notes.push("Includes settlement prices, cleared volume and open interest by trading date.");
+  const tickMarket = lsbLegacyTickMarket();
+  if (tickMarket) notes.push(`This Terminal symbol offers candles. For eligible raw tick pairs, browse Market history → ${tickMarket} and check the exact pair.`);
+  if (lsb.draft?.product && !lsb.product &&
+      (visibleProducts ? !lsb.products.includes(lsb.draft.product) : lsb.draft.product !== (lsbCalendar() ? "events" : "candles"))) {
+    notes.push(`This dataset does not include ${(LSB_PRODUCT_NAMES[lsb.draft.product] || lsbName(lsb.draft.product)).toLowerCase()}.`);
+  } else if (visibleProducts && !lsb.product && lsb.dataset) {
+    notes.push(lsb.row && !lsb.products.length ? "This instrument has no available history products." : "Choose an available data type.");
+  }
+  if (needsTimeframe && !lsbFrames().includes(lsb.tf)) notes.push(lsb.draft?.timeframe ?
+    `Choose a supported interval. ${lsb.draft.timeframe} is unavailable.` : "Choose an interval.");
+  if (lsb.source === "databento" && lsb.draft?.schema && !lsb.schema)
+    notes.push(`This dataset does not offer ${lsb.draft.schema.toUpperCase()}. Choose an available schema.`);
+  if (!validFolder) notes.push("Enter a My Data folder such as Downloads/AAPL.");
+  if (lsb.coverageEnd) notes.push(lsbArchive() ?
+    `Latest complete archive date: ${lsb.coverageEnd}.` : `Coverage ends ${lsb.coverageEnd}.`);
+  if ((lsb.draft?.yesterday || lsb.draft?.previousWeek || lsb.draft?.days || lsb.draft?.hours) &&
+      lsb.coverageEnd && end.value.slice(0, 10) > lsb.coverageEnd)
+    notes.push("Your requested dates extend past the latest complete archive date. Review or edit the range.");
+  if (start.min && !lsbPrediction()) notes.push(lsbArchive() && !lsbModern() ? `Plan dates begin ${start.min}.` :
+    `Coverage begins ${start.min}.`);
+  if (lsb.draft?.intraday && lsb.dataset && !lsbSupportsIntraday())
+    notes.push("This data type uses whole dates. Choose a data type with intraday history for an exact UTC window.");
+  if (ready) notes.push(tooLong ? "Choose an exchange range of ten years or less." :
+    lsb.draft?.unresolvedDate && !start.value && !end.value ?
+    "Enter exact dates including the year." : intraday ? valid ? "The To time is exclusive." :
+    "Enter both UTC times. The To time must be later than From and is exclusive." :
+    !valid ? "Enter dates within the available range, From before or equal to To." :
+    lsb.draft && !(lsb.draft.start || lsb.draft.days || lsb.draft.previousWeek || lsb.draft.yesterday) ?
+      "Confirm or edit both dates. The To date is inclusive." : "The To date is inclusive.");
+  if (lsbPrediction()) {
+    const days = lsbPolyLookback();
+    if (days) notes.push(lsb.product === "trades" ? "Public trades cover approximately three years." :
+      `${lsb.tf} prices cover the last ${days} days. Choose Auto for earlier history.`);
+  }
+  const plan = lsbPlanFloor();
+  $("lsb-plan").classList.toggle("hidden", !plan);
+  const historyYears = lsb.meta?.plan_history_years;
+  const planLabel = Number.isInteger(historyYears) && historyYears > 0
+    ? `Your Free LSE plan includes the last ${historyYears} years, from` : "Your LSE plan includes history from";
+  $("lsb-plan-copy").textContent = plan ? `${planLabel} ${plan} UTC. ` : "";
+  $("lsb-info").textContent = notes.join("\n");
 }
 
-function lsbWatch(jobId) {
-  clearInterval(lsb.timer);
+function lsbStatus(message, failed = false) {
   const st = $("lsb-status");
-  st.classList.remove("hidden", "err");
-  st.textContent = "Reading available data";
-  lsb.timer = setInterval(async () => {
-    let job;
+  st.classList.remove("hidden");
+  st.classList.toggle("err", failed);
+  st.textContent = message;
+}
+
+function lsbWatch(jobId, body, notify, automatic, epoch, accountEpoch) {
+  const sourceName = LSB_SOURCE_NAMES[body.source];
+  const active = () => epoch === lsb.epoch;
+  const currentAccount = () => accountEpoch === lsb.accountEpoch;
+  setTimeout(async () => {
+    if (!currentAccount() || !active() && !notify) return;
     try {
-      const r = await fetch(`/api/lse/databank/import/${jobId}`);
-      if (!r.ok) return;
-      job = await r.json();
-    } catch (e) { return; }
-    if (job.status === "exporting" || job.status === "importing") {
-      st.textContent = job.detail || job.status;
-      return;
+      const job = await lsbRead(await fetch(`/api/lse/databank/import/${encodeURIComponent(jobId)}`));
+      if (!currentAccount() || !active() && !notify) return;
+      if (["queued", "exporting", "importing"].includes(job.status)) {
+        const text = `${sourceName}: ${job.detail || job.status}`;
+        if (active()) lsbStatus(text);
+        notify?.({ text, jobId });
+        lsbWatch(jobId, body, notify, automatic, epoch, accountEpoch);
+        return;
+      }
+      if (job.status === "done") {
+        const entry = job.entry;
+        const text = `${sourceName}: Imported ${entry.symbol}, ${lsbFmtN(entry.rows)} rows` +
+          (entry.kind === "archive" ? " as a data table." : ".");
+        if (active()) lsbStatus(text);
+        status(`imported ${entry.symbol} from ${sourceName}`);
+        await refreshLibraryAll();
+        if (currentAccount()) notify?.({ text, entry });
+      } else if (job.status === "saved") {
+        const text = `${sourceName}: Saved ${job.path}`;
+        if (active()) lsbStatus(text);
+        notify?.({ text });
+      } else if (!lsbOfferQuote(job.error_status, job.error_detail, body, notify, automatic, epoch)) {
+        const text = `${sourceName}: ${job.error || "Import failed."}`;
+        if (active()) lsbStatus(text, true);
+        notify?.({ text });
+      }
+    } catch (error) {
+      if (!currentAccount() || !active() && !notify) return;
+      if (error.status !== 404) {
+        if (active()) lsbStatus(`${sourceName}: Could not read import progress. Retrying…`);
+        lsbWatch(jobId, body, notify, automatic, epoch, accountEpoch);
+        return;
+      }
+      const text = `${sourceName}: Import job unavailable. Check the library before retrying.`;
+      if (active()) lsbStatus(text, true);
+      notify?.({ text });
     }
-    clearInterval(lsb.timer);
-    $("lsb-go").disabled = false;
-    if (job.status === "done") {
-      st.textContent = `Imported ${job.entry.symbol}: ` +
-        `${lsbFmtN(job.entry.rows)} rows` +
-        (job.file_bytes ? ` (${lsbFmtB(job.file_bytes)} stored)` : "") + ".";
-      status(`imported ${job.entry.symbol} from LSE`);
-      await refreshLibraryAll();
-    } else if (job.status === "saved") {
-      st.textContent = `Saved as a file: ${job.path}\n(Not chartable as ` +
-        `candles/series, so it stays Parquet. Open it from MY DATA's folder.)`;
-      status("LSE download saved");
-    } else {
-      st.classList.add("err");
-      st.textContent = "Import failed: " + (job.error || "unknown error");
+    if (active()) {
+      lsb.pending = false;
+      setLsbDetail();
     }
   }, 1200);
 }
 
 function setupLsbModal() {
-  $("lsb-close").onclick = () => $("lsb-modal").classList.add("hidden");
-  $("lsb-modal").onclick = (e) => {
-    if (e.target === $("lsb-modal")) $("lsb-modal").classList.add("hidden");
+  csSecretBox($("lsb-key-input"));
+  const close = () => {
+    if (!lsb.draft && lsb.meta) lsb.manualSelection = lsbSnapshot();
+    lsbInvalidate();
+    $("lsb-key-input").value = "";
+    $("lsb-credential").classList.add("hidden");
+    setLsbDetail();
+    $("lsb-modal").classList.add("hidden");
+    if (lsb.opener?.isConnected) lsb.opener.focus({ preventScroll: true });
+    lsb.opener = null;
   };
+  $("lsb-close").onclick = close;
+  $("lsb-modal").onclick = (e) => { if (e.target === $("lsb-modal")) close(); };
+  $("lsb-modal").onkeydown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    } else if (event.key === "Tab") {
+      const controls = [...$("lsb-card").querySelectorAll("button:enabled, a[href], input:enabled, select:enabled")]
+        .filter(control => control.getClientRects().length);
+      const end = event.shiftKey ? controls[0] : controls.at(-1);
+      if (end && document.activeElement === end) {
+        event.preventDefault();
+        (event.shiftKey ? controls.at(-1) : controls[0]).focus();
+      }
+    }
+  };
+  for (const button of $("lsb-modal").querySelectorAll("[data-source]"))
+    button.onclick = () => lsbPickSource(button.dataset.source);
+  $("lsb-sources").querySelector('[data-provider="lse"]').onclick = () => lsbPickSource(lsb.lseSource);
+  $("lsb-refresh-source").onclick = () => lsbPickSource(lsb.source, lsbSnapshot(), true);
+  document.addEventListener("lse-account-changed", () => {
+    ++lsb.accountEpoch;
+    const source = lsb.source;
+    const preserve = lsb.keyResume?.source === source ? lsb.keyResume.preserve : lsbSnapshot();
+    if (!$("lsb-modal").classList.contains("hidden") &&
+        (lsb.keyResume || $("lsb-sources").querySelector('[aria-pressed="true"]'))) {
+      lsbPickSource(source, preserve);
+    } else {
+      lsbInvalidate();
+    }
+  });
   let deb;
   $("lsb-search").oninput = () => {
     clearTimeout(deb);
-    deb = setTimeout(lsbSearchNow, 180);
+    const seq = ++lsb.seq;
+    $("lsb-more").classList.add("hidden");
+    deb = setTimeout(() => { if (seq === lsb.seq) lsbSearchNow(); }, 180);
+  };
+  $("lsb-more").onclick = () => lsbSearchNow(true);
+  $("lsb-prediction-status").onchange = () => {
+    lsb.row = null;
+    lsbApplyBounds();
+    lsbApplyRange();
+    lsbSearchNow(false, "");
+  };
+  $("lsb-product").onchange = () => {
+    lsb.product = $("lsb-product").value;
+    if (lsb.draft?.timeframe && lsbFrames().includes(lsb.draft.timeframe)) lsb.tf = lsb.draft.timeframe;
+    lsbRenderProduct();
+    lsbApplyBounds();
+    lsbApplyRange();
+  };
+  $("lsb-schema").onchange = () => {
+    lsb.schema = $("lsb-schema").value;
+    lsbApplyBounds();
+    lsbApplyRange();
   };
   renderLsbRange();
+  lsbApplyBounds();
   lsbApplyRange();
-  // Touching a date by hand means a custom range: drop the chip selection and
-  // stop re-anchoring on the next instrument pick.
+  $("lsb-intraday").onchange = () => {
+    const from = $("lsb-start").value.slice(0, 10), to = $("lsb-end").value.slice(0, 10);
+    const intraday = $("lsb-intraday").checked;
+    lsb.range = null;
+    lsbApplyBounds();
+    $("lsb-start").value = from && intraday ? from + "T00:00" : "";
+    const end = to && intraday ? lsbNextDay(to) + "T00:00" : "";
+    $("lsb-end").value = end && end > $("lsb-end").max ? $("lsb-end").max : end;
+    lsbApplyRange();
+  };
   $("lsb-start").oninput = $("lsb-end").oninput = () => {
     lsb.range = null;
-    for (const n of $("lsb-range").children) n.classList.remove("sel");
+    lsbApplyRange();
   };
-  $("lsb-go").onclick = async () => {
-    const body = {
-      dataset: lsb.dataset,
-      symbol: lsbIsRef(lsb.dataset) ? "" : (lsb.row && lsb.row.symbol) || "",
-      timeframe: lsbIsCandle(lsb.dataset) ? lsb.tf : "1h",
-      start: $("lsb-start").value, end: $("lsb-end").value,
-      folder: $("lsb-folder").value.trim(),
-    };
-    $("lsb-go").disabled = true;
-    const r = await fetch("/api/lse/databank/import", {
+  $("lsb-folder").oninput = () => {
+    lsb.folderEdited = true;
+    if (!lsb.draft) lsb.manualFolder = $("lsb-folder").value;
+    setLsbDetail();
+  };
+  $("lsb-go").onclick = () => lsbSubmit(lsbRequestBody());
+  $("lsb-approve-cost").onclick = (event) => {
+    if (!event.isTrusted) return;
+    const body = lsbRequestBody();
+    const quote = lsb.quote;
+    if (!quote || quote.epoch !== lsb.epoch || lsb.pending || quote.selection !== JSON.stringify(body)) return;
+    lsbSubmit(body, quote);
+  };
+}
+
+function lsbRequestBody() {
+  const body = {
+    source: lsb.source, dataset: lsb.dataset,
+    symbol: lsbIsRef(lsb.dataset) ? "" : lsb.row?.symbol || "",
+    timeframe: !lsbArchive() && lsbIsCandle(lsb.dataset) ? lsb.tf : "1h",
+    start: $("lsb-start").value, end: $("lsb-end").value,
+    folder: $("lsb-folder").value.trim(),
+  };
+  if ($("lsb-intraday").checked) {
+    body.start += body.start.length === 16 ? ":00Z" : "Z";
+    body.end += body.end.length === 16 ? ":00Z" : "Z";
+  }
+  if (lsbCalendar()) {
+    body.product = "events";
+    body.region = $("lsb-region").value.trim();
+    body.event = $("lsb-event").value.trim();
+  } else if (lsbArchive() || lsbModern()) {
+    body.product = lsb.product;
+    if (lsb.source === "databento" && lsb.schema) body.schema = lsb.schema;
+    const frames = lsbFrames();
+    if (frames.length) body.timeframe = lsb.tf || frames[0];
+    else if (lsbRaw().includes(body.product) || lsbPrediction() && body.product === "trades") body.timeframe = "tick";
+    if (lsbModern() && lsbPair(lsb.row)) body.pair_id = lsbPair(lsb.row);
+  }
+  return body;
+}
+
+function lsbClearQuote() {
+  if (!lsb.quote) return;
+  lsb.quote = null;
+  $("lsb-approve-cost").classList.add("hidden");
+  $("lsb-status").classList.add("hidden");
+}
+
+function lsbOfferQuote(status, detail, body, notify, automatic, epoch) {
+  const quoted = body.source === "databento" && status === 402 && detail?.currency === "USD" &&
+    typeof detail.quote_id === "string" && detail.quote_id && typeof detail.amount === "string" &&
+    /^\d+(?:\.\d+)?$/.test(detail.amount) && /[1-9]/.test(detail.amount);
+  const selection = JSON.stringify(body);
+  if (!quoted || epoch !== lsb.epoch || notify !== lsb.notify || selection !== JSON.stringify(lsbRequestBody()) ||
+      !automatic && $("lsb-modal").classList.contains("hidden")) return false;
+  if (automatic) lsbShowModal();
+  lsb.quote = { id: detail.quote_id, amount: detail.amount, selection, epoch };
+  const button = $("lsb-approve-cost");
+  button.textContent = `Approve USD ${detail.amount} and download`;
+  button.classList.remove("hidden");
+  const text = `Databento quoted USD ${detail.amount} for this download.`;
+  lsbStatus(text);
+  notify?.({ text });
+  return true;
+}
+
+async function lsbSubmit(body, approval = null, automatic = false) {
+  const sourceName = LSB_SOURCE_NAMES[body.source], notify = lsb.notify;
+  const { epoch, accountEpoch } = lsb;
+  const request = approval ? { ...body, quote_id: approval.id, approve_amount: approval.amount } : body;
+  lsbClearQuote();
+  lsb.pending = true;
+  setLsbDetail();
+  lsbStatus(`${sourceName}: Checking download access…`);
+  try {
+    const job = await lsbRead(await fetch("/api/lse/databank/import", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!r.ok) {
-      let detail = String(r.status);
-      try { detail = (await r.json()).detail || detail; } catch (e) { /* keep */ }
-      const st = $("lsb-status");
-      st.classList.remove("hidden");
-      st.classList.add("err");
-      st.textContent = "Request failed: " + detail;
-      $("lsb-go").disabled = false;
-      return;
+      body: JSON.stringify(request),
+    }));
+    if (accountEpoch !== lsb.accountEpoch || epoch !== lsb.epoch && !notify) return;
+    if (epoch === lsb.epoch) lsbStatus(`${sourceName}: Preparing download…`);
+    notify?.({ text: `${sourceName}: Preparing download…`, jobId: job.job_id });
+    lsbWatch(job.job_id, body, notify, automatic, epoch, accountEpoch);
+  } catch (e) {
+    if (epoch !== lsb.epoch) return;
+    if (!lsbOfferQuote(e.status, e.detail, body, notify, automatic, epoch)) {
+      const text = `${sourceName}: ${e.message}`;
+      lsbStatus(text, true);
+      notify?.({ text });
+      if (notify === lsb.notify && e.status === 401) {
+        const preserve = lsbSnapshot();
+        $("lsb-body").classList.add("hidden");
+        lsbAccessError(body.source, e, preserve);
+      }
+      if (automatic && notify === lsb.notify) lsbShowModal();
     }
-    lsbWatch((await r.json()).job_id);
-  };
+    lsb.pending = false;
+    setLsbDetail();
+  }
 }
 
 /* ---------- user indicator editor ---------- */
 
-const editor = { file: null, gutterLines: 0 };
+const editor = { file: null, gutterLines: 0, loadSeq: 0, language: null, followChart: true };
 
-/* Same two-layer highlighting as the workspace IDE / strategy editor
-   (pyTokenHTML backdrop under a transparent-text textarea + line gutter).
-   The Python tokenizer also colours .brue sources: comments, strings,
-   numbers and calls are the same shapes, so the picker scripts read in
-   the same palette as everything else. */
 function edHighlight() {
   const src = $("ed-src").value;
-  $("ed-hl-code").innerHTML = pyTokenHTML(src) + "\n";
+  $("ed-hl-code").innerHTML = (/\.py$/i.test($("ed-name").value) ? pyTokenHTML(src) : ChatCharts.pineHTML(src)) + "\n";
   const lines = src.split("\n").length;
   if (editor.gutterLines !== lines) {
     editor.gutterLines = lines;
@@ -11270,6 +14150,7 @@ function edSyncScroll() {
    disagree with the textarea. */
 function edSetCode(code) {
   $("ed-src").value = code;
+  edLanguage();
   edHighlight();
   // Every way code enters the editor (load, new, example) previews it.
   edSchedulePreview();
@@ -11288,9 +14169,111 @@ function edSchedulePreview() {
   editor.pvTimer = setTimeout(edRunPreview, 700);
 }
 
+// ---- Pine Script in the editor --------------------------------------------
+// One script, run once in a worker of its own (./pine/: the engine's program,
+// apart from this app's code) on the candles given, and ended from here when it
+// runs too long: nothing else stops a script that never finishes.
+const PINE_WORKER = "./pine/pine-worker.js?v=2";
+const PINE_LIMIT_MS = 10000;
+function pineRunInPage(source, candles, symbol) {
+  return new Promise((resolve) => {
+    const n = candles.length;
+    if (!n) { resolve({ ok: false, error: "chart a symbol first; the preview runs on its candles" }); return; }
+    let worker;
+    try { worker = new Worker(PINE_WORKER); }
+    catch (e) { resolve({ ok: false, error: "The script could not be run: " + String(e.message || e) }); return; }
+    const t = new Float64Array(n), o = new Float64Array(n), h = new Float64Array(n),
+          l = new Float64Array(n), c = new Float64Array(n), v = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const k = candles[i];
+      t[i] = k.time < 1e12 ? k.time * 1000 : k.time;   // the shell holds seconds
+      o[i] = k.open; h[i] = k.high; l[i] = k.low; c[i] = k.close; v[i] = k.volume || 0;
+    }
+    // a bar's width: the commonest step between the bars (a weekend is a longer one)
+    const steps = new Map();
+    let barMs = 0, most = 0;
+    for (let i = 1; i < n; i++) {
+      const d = t[i] - t[i - 1];
+      if (!(d > 0)) continue;
+      const count = (steps.get(d) || 0) + 1;
+      steps.set(d, count);
+      if (count > most || (count === most && d < barMs)) { barMs = d; most = count; }
+    }
+    if (!barMs) { worker.terminate(); resolve({ ok: false, error: "A script needs bars of one width" }); return; }
+    const done = (answer) => { clearTimeout(timer); worker.terminate(); resolve(answer); };
+    const timer = setTimeout(() => done({ ok: false,
+      error: `Stopped: the script ran for more than ${PINE_LIMIT_MS / 1000} seconds on these bars` }), PINE_LIMIT_MS);
+    worker.onmessage = (ev) => done(ev.data && ev.data.ok
+      ? { ok: true, result: ev.data.result, times: t }
+      : { ok: false, error: String((ev.data && ev.data.error) || "The script failed") });
+    worker.onerror = (ev) => { if (ev.preventDefault) ev.preventDefault();
+      done({ ok: false, error: "The script could not be run: " + (ev.message || "the worker stopped") }); };
+    const ticker = String(symbol || "CHART").replace(/[^A-Za-z0-9._-]/g, "").toUpperCase() || "CHART";
+    worker.postMessage({ id: 1, op: "run", source, barMs, symbol: { ticker, tickerid: "LSE:" + ticker },
+                         t, o, h, l, c, v });
+  });
+}
+
+// What a script draws, in a sentence, for the line under the editor.
+function pineSays(r) {
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const parts = [];
+  if (r.series.length) parts.push(count(r.series.length, "plot", "plots"));
+  if (r.hlines.length) parts.push(count(r.hlines.length, "level", "levels"));
+  if (r.fills.length) parts.push(count(r.fills.length, "fill", "fills"));
+  if (r.backgrounds.length) parts.push("a background colour");
+  if (r.marks.length) parts.push(count(r.marks.length, "set of shapes", "sets of shapes"));
+  if (r.labels.length) parts.push(count(r.labels.length, "label", "labels"));
+  if (r.lines.length) parts.push(count(r.lines.length, "line", "lines"));
+  if (r.boxes.length) parts.push(count(r.boxes.length, "box", "boxes"));
+  if (r.tables.length) parts.push(count(r.tables.length, "table", "tables"));
+  const where = r.overlay ? "Draws over the price" : "Draws in a pane of its own";
+  let words = parts.length ? `${where}: ${parts.join(", ")}.` : `${where}. On these bars it drew nothing.`;
+  if (r.orders_not_shown) words += " A strategy's plots are drawn; its orders are not run on a chart.";
+  return words;
+}
+
+async function edRunPinePreview() {
+  const msg = $("ed-pv-msg");
+  const all = state.candleData || [];
+  if (!state.symbol || !all.length) {
+    msg.textContent = "chart a symbol first; the preview runs on its candles";
+    return;
+  }
+  $("ed-pv-sym").textContent = `${state.symbol} ${state.timeframe}`;
+  const seq = (editor.pvSeq = (editor.pvSeq || 0) + 1);
+  const candles = all.slice(-300);
+  const run = await pineRunInPage($("ed-src").value, candles, state.symbol);
+  if (seq !== editor.pvSeq) return; // superseded while typing continued
+  if (!run.ok) { msg.style.color = ""; msg.textContent = run.error; return; }
+  const r = run.result;
+  // not an error: said in the ordinary ink, not in the error colour this line has
+  msg.style.color = "inherit";
+  msg.textContent = pineSays(r);
+  // The small preview draws a script's plots. Its shapes, labels, lines,
+  // boxes and tables are drawn on the chart itself once it is saved and picked.
+  const series = {};
+  r.series.forEach((s, k) => {
+    const points = [];
+    for (let i = 0; i < s.values.length; i++) {
+      const value = s.values[i];
+      if (value === value) points.push([Math.floor(run.times[i] / 1000), value]);
+    }
+    if (points.length) series[s.title || `plot ${k + 1}`] = {
+      kind: s.style === "histogram" || s.style === "columns" ? "histogram" : "line", points };
+  });
+  if (!Object.keys(series).length) return; // keep last drawing
+  edDrawPreview({
+    candles: candles.map((k, i) => [Math.floor(run.times[i] / 1000), k.open, k.high, k.low, k.close, k.volume || 0]),
+    indicators: { [r.title || "script"]: { overlay: r.overlay, series } },
+  });
+}
+
 async function edRunPreview() {
   if ($("editor").classList.contains("hidden")) return;
+  if (!editor.pythonStudy && /\.pine$/i.test($("ed-name").value.trim())) return edRunPinePreview();
   const msg = $("ed-pv-msg");
+  msg.style.color = "";   // the line s own colour again after a Pine Script said what it draws
   if (!state.symbol || !state.provider) {
     msg.textContent = "chart a symbol first; the preview runs on its candles";
     return;
@@ -11299,17 +14282,21 @@ async function edRunPreview() {
   const seq = (editor.pvSeq = (editor.pvSeq || 0) + 1);
   let data;
   try {
-    const r = await fetch("/api/user-indicators/preview", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        source: $("ed-src").value,
-        filename: $("ed-name").value.trim() || "preview.py",
-        provider: state.provider, symbol: state.symbol,
-        timeframe: state.timeframe, limit: 300,
-      }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || `HTTP ${r.status}`);
-    data = await r.json();
+    if (editor.pythonStudy) {
+      data = await ChatPython.preview($("ed-src").value,state.candleData.slice(-300));
+    } else {
+      const r = await fetch("/api/user-indicators/preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: $("ed-src").value,
+          filename: $("ed-name").value.trim() || "preview.py",
+          provider: state.provider, symbol: state.symbol,
+          timeframe: state.timeframe, limit: 300,
+        }),
+      });
+      if (!r.ok) throw new Error((await r.json()).detail || `HTTP ${r.status}`);
+      data = await r.json();
+    }
   } catch (e) {
     if (seq === editor.pvSeq) msg.textContent = String(e.message || e);
     return;
@@ -11373,7 +14360,7 @@ function edDrawPreview(data) {
 }
 
 // Starter files: complete, saveable sources that each teach one part of the
-// contract (multi-line DataFrame, own pane, params form, styles hint, Brue).
+// contract (multi-line DataFrame, own pane, params form, styles hint) and a Pine Script one.
 // Loaded as UNSAVED drafts so trying one never overwrites a user's file.
 const ED_EXAMPLES = [
   {
@@ -11449,26 +14436,63 @@ def vol_ratio(df, length=20):
 `,
   },
   {
-    file: "brue_rsi.brue", label: "Brue script (RSI)",
-    source: `# title: Brue RSI
-# panel: below
-
-# An indicator is a Brue script with no orders: every plot() becomes a
-# chart line, the pragmas above set the picker name and where it draws.
-plot(rsi(close, 14), title="rsi")
+    file: "pine_supertrend.pine", label: "Pine Script (Supertrend)",
+    source: `//@version=6
+indicator("Supertrend", overlay = true)
+length = input.int(10, "ATR length")
+factor = input.float(3.0, "Factor")
+[st, direction] = ta.supertrend(factor, length)
+up = direction < 0
+turnedUp = up and not up[1]
+turnedDown = not up and up[1]
+plot(st, "Supertrend", color = up ? color.teal : color.red, linewidth = 2)
+plotshape(turnedUp, "Turned up", shape.triangleup, location.belowbar, color.teal, size = size.small)
+plotshape(turnedDown, "Turned down", shape.triangledown, location.abovebar, color.red, size = size.small)
 `,
   },
 ];
 
-function openEditor() {
+async function editAppliedPine(spec) {
+  if (spec.file) return openEditor(spec.file);
+  // A library study saved under its own stem becomes an editable user override.
+  const filename = spec.name.slice("pine_".length) + ".pine";
+  if (!(await edMaySwitch(filename))) return;
   $("editor").classList.remove("hidden");
+  revealAssistantRail();
+  if (editor.dirty && $("ed-name").value === filename) return;
+  ++editor.loadSeq;
+  edShow(null, filename, spec.source);
+  $("ed-src").focus();
+}
+
+async function edMaySwitch(file) {
+  return !editor.dirty || editor.file === file || $("ed-name").value === file ||
+    await askConfirm("Discard unsaved indicator edits?", "Discard edits", "Keep editing");
+}
+
+async function openEditor(file) {
+  $("editor").classList.remove("hidden");
+  revealAssistantRail();
+  if (file) {
+    if (editor.file !== file && await edMaySwitch(file)) await edLoad(file);
+    if (editor.file === file) $("ed-src").focus();
+    return;
+  }
+  if (editor.followChart) {
+    let chartFile;
+    for (const active of state.activeIndicators) {
+      const study = state.indicatorSpecs.find(s => s.name === active.name && s.kind === "pine" && s.file);
+      if (study) {
+        chartFile = study.file;
+        break;
+      }
+    }
+    if (chartFile && editor.file !== chartFile) return edLoad(chartFile, true);
+    if (!chartFile && (editor.file || !$("ed-name").value)) return edNew("pine", true);
+  }
   edRefreshList();
-  // Never a blank page: an empty session opens on the template, ready to run.
-  if (!editor.file && !$("ed-src").value.trim()) edNew("python");
-  else edSchedulePreview();
-  // The AI guides from the rail; make sure it is unfolded and on screen.
-  const rail = document.getElementById("ai-rail");
-  if (rail && rail.classList.contains("collapsed")) $("air-expand").click();
+  edLanguage();
+  edSchedulePreview();
 }
 
 async function refreshSpecs() {
@@ -11485,35 +14509,101 @@ async function edRefreshList() {
   const list = $("ed-list");
   list.innerHTML = "";
   for (const it of items) {
-    const row = document.createElement("div");
+    const row = document.createElement("button");
+    row.type = "button";
+    row.setAttribute("aria-label", it.file);
     row.className = "ed-item" + (it.file === editor.file ? " active" : "");
-    row.innerHTML = `<span>${it.file}</span>` +
-      (it.error ? `<span class="ed-broken" title="${it.error}">broken</span>`
-                : `<span>${it.names.join(", ")}</span>`);
+    const file = document.createElement("span"), names = document.createElement("span");
+    file.textContent = it.file;
+    names.textContent = it.error ? (/\.brue$/i.test(it.file) ? "no longer run" : "broken") : it.names.join(", ");
+    if (it.error) { names.className = "ed-broken"; names.title = it.error; }
+    row.append(file, names);
     row.onclick = () => edLoad(it.file);
     list.appendChild(row);
   }
 }
 
-async function edLoad(file) {
-  const r = await fetch(`/api/user-indicators/${encodeURIComponent(file)}`);
-  if (!r.ok) return;
-  const body = await r.json();
+function edShow(file, name, source, followChart = false, pythonStudy = null) {
+  editor.pythonStudy = pythonStudy;
+  editor.pvSeq = (editor.pvSeq || 0) + 1;
+  $("ed-name").readOnly = !!pythonStudy;
+  $("ed-delete").disabled = !!pythonStudy;
   editor.file = file;
-  $("ed-name").value = file;
-  edSetCode(body.source);
+  editor.dirty = false;
+  editor.followChart = followChart;
+  $("ed-name").value = name;
+  edSetCode(source);
   $("ed-err").classList.add("hidden");
   edRefreshList();
 }
 
-async function edNew(lang) {
-  const t = await fetch("/api/user-indicators/template" +
-    (lang === "brue" ? "?lang=brue" : "")).then((r) => r.json());
-  editor.file = null;
-  $("ed-name").value = lang === "brue" ? "my_indicator.brue" : "my_indicator.py";
-  edSetCode(t.source);
-  $("ed-err").classList.add("hidden");
-  edRefreshList();
+async function edRead(url, file, name, followChart) {
+  const seq = ++editor.loadSeq;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("Could not open " + name + " (HTTP " + response.status + ").");
+    const body = await response.json();
+    if (seq === editor.loadSeq) edShow(file, name, body.source, followChart);
+  } catch (error) {
+    if (seq !== editor.loadSeq) return;
+    $("ed-err").textContent = error.message;
+    $("ed-err").classList.remove("hidden");
+  }
+}
+
+function edLoad(file, followChart = false) {
+  return edRead("/api/user-indicators/" + encodeURIComponent(file), file, file, followChart);
+}
+
+function edNew(lang = "pine", followChart = false) {
+  const name = lang === "pine" ? "my_indicator.pine" : "my_indicator.py";
+  return edRead("/api/user-indicators/template?lang=" + lang, null, name, followChart);
+}
+
+async function openChartDraft(source, python = false, name = null) {
+  if (editor.dirty && !await askConfirm("Replace the unsaved indicator draft?", "Replace draft", "Keep editing")) return;
+  ++editor.loadSeq;
+  $("editor").classList.remove("hidden");
+  revealAssistantRail();
+  edShow(null, python ? "chart_draft.py" : "chart_draft.pine", source, false, python && (name || true));
+  editor.dirty = true;
+  $("ed-src").focus();
+}
+
+function appliedPineFile(file) {
+  return state.activeIndicators.some(i => {
+    const spec = state.indicatorSpecs.find(s => s.name === i.name && s.kind === "pine");
+    return spec && (spec.file || spec.name.slice(5) + ".pine") === file;
+  });
+}
+
+function edLanguage() {
+  const file = $("ed-name").value.trim();
+  const lang = /\.py$/i.test(file) ? "python" : "pine";
+  $("ed-save").textContent = appliedPineFile(file) ? "Save and apply" : "Save";
+  if (editor.language === lang) return;
+  editor.language = lang;
+  const pine = lang === "pine";
+  $("ed-head-title").textContent = pine ? "Pine Script indicator" : "Python indicator";
+  $("ed-help-pine").hidden = !pine;
+  $("ed-help-python").hidden = pine;
+  const examples = ED_EXAMPLES.filter(ex => ex.file.endsWith(pine ? ".pine" : ".py"));
+  const library = pine ? state.indicatorSpecs.filter(s => s.kind === "pine" && s.bundled) : [];
+  const list = $("ed-examples");
+  list.replaceChildren();
+  const showExample = (label, file, source) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "ed-item";
+    row.textContent = label;
+    row.onclick = () => {
+      ++editor.loadSeq;
+      edShow(null, file, source);
+    };
+    list.appendChild(row);
+  };
+  for (const ex of examples) showExample(ex.label, ex.file, ex.source);
+  for (const study of library) showExample(study.title, study.name + ".pine", study.source);
 }
 
 function setupEditor() {
@@ -11552,7 +14642,7 @@ function setupEditor() {
   glue();
 
   $("ed-new").onclick = () => edNew("python");
-  $("ed-new-brue").onclick = () => edNew("brue");
+  $("ed-new-pine").onclick = () => edNew("pine");
 
   // Keep the coloured backdrop and gutter glued to the textarea.
   $("ed-src").addEventListener("input", edHighlight);
@@ -11560,33 +14650,31 @@ function setupEditor() {
   // Typing re-previews after a 0.7s pause.
   $("ed-src").addEventListener("input", edSchedulePreview);
 
-  // Example drafts: load into the editor unsaved, name prefilled.
-  const exList = $("ed-examples");
-  for (const ex of ED_EXAMPLES) {
-    const row = document.createElement("div");
-    row.className = "ed-item";
-    row.innerHTML = `<span>${ex.label}</span>`;
-    row.onclick = () => {
-      editor.file = null;
-      $("ed-name").value = ex.file;
-      edSetCode(ex.source);
-      $("ed-err").classList.add("hidden");
-      edRefreshList();
-    };
-    exList.appendChild(row);
-  }
+  const markEdited = () => {
+    editor.dirty = true;
+    ++editor.loadSeq;
+    editor.followChart = false;
+  };
+  $("ed-src").addEventListener("input", markEdited);
+  $("ed-name").addEventListener("input", () => {
+    markEdited();
+    edLanguage();
+    edSchedulePreview();
+  });
 
   // Hands the current draft to the assistant in the rail: prefills the
   // composer with the code (and the last save error, if any) and leaves the
   // cursor at the end so the user states what they want before sending.
   $("ed-ask").onclick = () => {
-    if (rail && rail.classList.contains("collapsed")) $("air-expand").click();
+    revealAssistantRail();
     const input = $("air-input");
     const err = $("ed-err").classList.contains("hidden")
       ? "" : "\nIt currently fails with:\n" + $("ed-err").textContent + "\n";
-    input.value = "I'm writing a custom chart indicator in the indicator " +
-      "editor (" + ($("ed-name").value.trim() || "unsaved") + ")." + err +
-      "\nCurrent code:\n```\n" + $("ed-src").value + "\n```\n";
+    const lang = editor.language === "python" ? "python" : "pine";
+    const label = lang === "pine" ? "Pine Script" : "Python";
+    input.value = "I'm editing a " + label + " chart indicator (" +
+      ($("ed-name").value.trim() || "unsaved") + ")." + err +
+      "\nCurrent " + label + " source:\n```" + lang + "\n" + $("ed-src").value + "\n```\n";
     input.dispatchEvent(new Event("input")); // composer autoresize
     input.focus();
   };
@@ -11594,30 +14682,53 @@ function setupEditor() {
   $("ed-save").onclick = async () => {
     const file = $("ed-name").value.trim();
     if (!file) return;
-    const resp = await fetch(`/api/user-indicators/${encodeURIComponent(file)}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: $("ed-src").value }),
-    });
-    let r = null;
-    try { r = await resp.json(); } catch (e) { /* non-JSON error body */ }
-    // A refused save (hosted mode 403, server down) used to crash on the
-    // missing success shape and show NOTHING; say what happened instead.
-    if (!resp.ok) {
-      $("ed-err").textContent = (r && r.detail) || `save failed (HTTP ${resp.status})`;
-      $("ed-err").classList.remove("hidden");
-      return;
+    const source = $("ed-src").value, seq = editor.loadSeq;
+    const button = $("ed-save");
+    button.disabled = true;
+    try {
+      if (editor.pythonStudy) {
+        const [doc] = await ChatPython.verify([source], state.candleData, {save:true});
+        if (seq !== editor.loadSeq) return;
+        const active = state.activeIndicators.find(item => item.name === editor.pythonStudy);
+        if (active) active.name = doc.name;
+        editor.pythonStudy = doc.name;
+        editor.dirty = false;
+        $("ed-err").classList.add("hidden");
+        await refreshSpecs();
+        if (active) { await loadChart(); saveShellState(); }
+        status("Saved " + doc.title);
+        return;
+      }
+      if (appliedPineFile(file) && state.candleData?.length > 1) {
+        const run = await pineRunInPage(source, state.candleData.slice(-3000), state.symbol);
+        if (!run.ok) throw new Error(run.error);
+        if (seq !== editor.loadSeq) return;
+      }
+      const response = await fetch("/api/user-indicators/" + encodeURIComponent(file), {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) throw new Error(result?.detail || `Save failed (HTTP ${response.status}).`);
+      if (editor.loadSeq === seq) {
+        editor.file = file;
+        editor.followChart = false;
+        editor.dirty = false;
+        $("ed-err").textContent = result.error || "";
+        $("ed-err").classList.toggle("hidden", !result.error);
+        if (!result.error) status("Saved " + file);
+      }
+      await refreshSpecs();
+      await edRefreshList();
+      if (file.toLowerCase().endsWith(".pine")) pushToChart();
+      else await loadChart();
+    } catch (error) {
+      if (seq === editor.loadSeq) {
+        $("ed-err").textContent = error.message;
+        $("ed-err").classList.remove("hidden");
+      }
+    } finally {
+      button.disabled = false;
     }
-    editor.file = file;
-    if (r.error) {
-      $("ed-err").textContent = r.error;
-      $("ed-err").classList.remove("hidden");
-    } else {
-      $("ed-err").classList.add("hidden");
-      status(`saved ${file} -> ${r.names.join(", ")}`);
-    }
-    await refreshSpecs();
-    await edRefreshList();
-    await loadChart();
   };
 
   $("ed-delete").onclick = async () => {
@@ -11638,7 +14749,7 @@ function setupEditor() {
     await refreshSpecs();
     await loadChart();
     // Back to the template, never a blank page (same rule as openEditor).
-    await edNew("python");
+    await edNew();
   };
 }
 
@@ -11725,12 +14836,10 @@ function openManualBacktest() {
 }
 
 /* ---------- assistant helpers ---------- */
-/* The hosted LSE assistant now lives inside the AI rail as the "lse"
-   provider (see setupAiPanel/lseSend); only the shared helpers remain
-   here. */
+/* Markdown and strategy-editor actions shared by the AI rail. */
 
 function aiEscape(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /* Minimal markdown shared by the hosted assistant and the AI rail chat:
@@ -11794,6 +14903,7 @@ function aiMdText(txt) {
    one light pass for strings, comments and numbers, reusing the editor's
    VS Code token classes so chat and IDE read identically. */
 function genTokenHTML(code, lang) {
+  if (/^(?:pine|pinescript|pine-script)$/.test(lang)) return ChatCharts.pineHTML(code);
   const hashCom = /^(sh|bash|shell|zsh|yaml|yml|toml|ini|r)$/.test(lang);
   const slashCom = /^(js|javascript|ts|typescript|jsx|tsx|json|c|cpp|h|java|rust|go|css)$/.test(lang);
   const re = /("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(#[^\n]*)|(\b\d+(?:\.\d+)?\b)/g;
@@ -11810,7 +14920,7 @@ function genTokenHTML(code, lang) {
   return html + aiEscape(code.slice(last));
 }
 
-function aiMarkdownInto(div, content) {
+function aiMarkdownInto(div, content, done = true) {
   // Fence pairs matched explicitly. The old split()-and-mod-3 walk only
   // survived ONE fenced block per message: every close fence shifted the
   // phase, so in multi-block replies later prose was swallowed and code
@@ -11829,10 +14939,11 @@ function aiMarkdownInto(div, content) {
     const isPy = lang === "python" || lang === "py" ||
       (!lang && /(^|\n)\s*(import |from |def |class |trades\.append)/.test(code));
     const body = isPy ? pyTokenHTML(code) : genTokenHTML(code, lang);
-    html += `<pre data-lang="${lang}">${body}</pre>` +
+    const source = `<pre data-lang="${lang}">${body}</pre>` +
             `<div class="ai-code-use"><button class="ai-copy">Copy</button>` +
             (isPy ? `<button class="ai-toeditor">To strategy IDE</button>` : "") +
             `</div>`;
+    html += done ? `<details class="air-code-finished"><summary>${isPy ? "Python" : lang || "Code"} source</summary>${source}</details>` : `<div class="air-code-writing">${source}</div>`;
   }
   html += aiMdText(content.slice(last));
   div.innerHTML = html;
@@ -11902,10 +15013,7 @@ function aiOpenPaperNow() {
   return it && it.link ? it : null;
 }
 
-// One shape for naming a paper to any model, everywhere (Ask AI prefill,
-// hosted context, per-turn grounding). The "Link:" line is load-bearing:
-// the engine's /api/assistant grounding regex keys on it to attach the
-// PDF's extracted text, so never reword that line.
+// The same paper citation is used in the visible prompt and the terminal context.
 function aiPaperLines(it) {
   return "Title: " + (it.title || "") + "\n" +
          "Authors: " + ((it.authors || []).join(", ") || "n/a") + "\n" +
@@ -12057,8 +15165,10 @@ async function openBacktestDataset(symbol) {
   await openBacktest("py");
   const d = (state.datasetList || []).find((x) => x.symbol === symbol);
   if (!d) return;
-  pyRepin(d.symbol);
-  pySetDataset(d.symbol);
+  if (d.kind !== "archive") {
+    pyRepin(d.symbol);
+    pySetDataset(d.symbol);
+  }
   pyShowPreview(d);
 }
 
@@ -12940,7 +16050,7 @@ function gdSpy() {
    demand. (A third "knowledge archive" view was deleted;
    see the index.html section comment before adding content views.) */
 const rsState = { items: [], srcFilter: "ALL", catFilter: "ALL", q: "", hosted: null,
-                  wired: false, readerUrl: null, readerSeq: 0 };
+                  wired: false, readerUrl: null, readerSeq: 0, readerRequest: null };
 
 // Fixed presentation order for the pipeline's quant-theory categories
 // (rsRenderSide shows only the ones present in the current feed).
@@ -12968,8 +16078,7 @@ function rsWireOnce() {
   // finish the sentence with what they want built.
   $("rs-reader-ai").onclick = () => {
     const it = rsState.readerItem || {};
-    const rail = $("ai-rail");
-    if (rail && rail.classList.contains("collapsed")) $("air-expand").click();
+    revealAssistantRail();
     const input = $("air-input");
     input.value = "I'm reading this paper in the RESEARCH tab:\n" +
       "Title: " + (it.title || "") + "\n" +
@@ -13124,38 +16233,44 @@ function rsRenderFeed() {
   }).join("");
 }
 
-/* ---------- In-terminal paper reader ----------
-   The engine downloads the publisher's PDF (user-machine egress, cached
-   under the config dir) and the iframe shows it as a same-origin blob, so
-   no publisher needs to allow framing. Any failure leaves the status line
-   plus the always-present "Open in browser" link, never a dead pane. */
+/* The engine retrieves a stored PDF from the LSE library. The publication
+   link stays available while the PDF loads and if the file is unavailable. */
 function rsOpenPaper(it) {
   rsState.readerItem = it; // the Ask AI prefill names this paper
   $("rs-articles").classList.add("hidden");
   $("rs-reader").classList.remove("hidden");
   $("rs-reader-src").textContent = it.source || "";
   $("rs-reader-title").textContent = it.title || "";
-  $("rs-reader-ext").href = it.link || "#";
+  const external = $("rs-reader-ext");
+  external.href = it.link || "#";
+  external.textContent = "Open in browser";
   const frame = $("rs-reader-frame");
   const status = $("rs-reader-status");
   frame.classList.add("hidden");
   frame.removeAttribute("src");
   status.classList.remove("hidden");
-  let host = "";
-  try { host = new URL(it.link).hostname; } catch (e) { /* status stays generic */ }
-  status.textContent = "Fetching PDF" + (host ? " from " + host : "") + "…";
+  status.textContent = "Loading PDF…";
   if (rsState.readerUrl) { URL.revokeObjectURL(rsState.readerUrl); rsState.readerUrl = null; }
+  rsState.readerRequest?.abort();
+  const request = new AbortController();
+  rsState.readerRequest = request;
   const seq = ++rsState.readerSeq;
-  fetch("/api/research/pdf?link=" + encodeURIComponent(it.link || ""))
+  const timeout = setTimeout(() => request.abort(), 18000);
+  fetch("/api/research/pdf?link=" + encodeURIComponent(it.link || ""), { signal: request.signal })
     .then(async (r) => {
       if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(d.detail || ("HTTP " + r.status));
+        const detail = (await r.json().catch(() => ({}))).detail;
+        if (seq !== rsState.readerSeq) return null;
+        if (detail?.alternate_url) {
+          external.href = detail.alternate_url;
+          external.textContent = "Open free PDF";
+        }
+        throw new Error(detail?.message || detail || "Could not load the PDF. Use Open in browser.");
       }
       return r.blob();
     })
     .then((b) => {
-      if (seq !== rsState.readerSeq) return; // user moved on mid-fetch
+      if (!b || seq !== rsState.readerSeq) return;
       rsState.readerUrl = URL.createObjectURL(b);
       frame.src = rsState.readerUrl;
       frame.classList.remove("hidden");
@@ -13163,12 +16278,20 @@ function rsOpenPaper(it) {
     })
     .catch((e) => {
       if (seq !== rsState.readerSeq) return;
-      status.textContent = "No in-app copy (" + e.message + "). Use Open in browser.";
+      status.textContent = request.signal.aborted
+        ? "The PDF took too long to load. Try again or use Open in browser."
+        : e.message;
+    })
+    .finally(() => {
+      clearTimeout(timeout);
+      if (seq === rsState.readerSeq) rsState.readerRequest = null;
     });
 }
 
 function rsHideReader() {
   rsState.readerSeq++; // invalidate any in-flight fetch
+  rsState.readerRequest?.abort();
+  rsState.readerRequest = null;
   if (rsState.readerUrl) { URL.revokeObjectURL(rsState.readerUrl); rsState.readerUrl = null; }
   $("rs-reader-frame").removeAttribute("src");
   $("rs-reader").classList.add("hidden");
@@ -13198,7 +16321,7 @@ const optState = { view: "chain", und: "", expiry: "", chainRows: [],
                    strikes: "auto", greeks: false, unds: [], logos: {},
                    rowH: 26, wired: false, seq: 0, paintKey: "",
                    flashPrev: null, flowTop: 0,
-                   listRows: [], listShown: 0, filterTimer: null };
+                   listRows: [], listShown: 0, filterTimer: null, catalogueStatus: null, cataloguePending: false };
 
 /* Attribute-context escape: aiEscape covers text nodes only (no quote
    escaping), so a name/ticker carrying a double quote would break out of a
@@ -13242,6 +16365,7 @@ function showOptionsPage() {
   $("lse-connect").classList.add("hidden");
   $("optpage").classList.remove("hidden");
   optInit();
+  optLoadUnderlyings();
   optRefresh();
 }
 
@@ -14224,7 +17348,6 @@ function optInit() {
     if (fromTape && optState.view !== "chain") optSetView("chain"); // setView refreshes
     else optRefresh();
   });
-  optLoadUnderlyings();
   // Quiet auto-refresh at the server's own cache cadence (15s); only while
   // the page is on screen and the window is visible, so a background
   // terminal never polls the chain for nobody.
@@ -14247,15 +17370,43 @@ function optSetView(view) {
   optRefresh();
 }
 
+function lseDataFailure(code, name, access) {
+  if (code === 409) return `Enter your LSE API key at the top to load ${name}.`;
+  if (code === 401) return "LSE did not accept this key. Replace your LSE API key in Connections.";
+  if (code === 403) return `LSE denied ${access} access for this key. Check the plan and key permissions in your LSE account.`;
+  if (code === 429) return `The LSE request limit was reached. Try loading ${name} again shortly.`;
+  return `Could not load ${name}. Try again shortly.`;
+}
+
+function optCatalogueMessage() {
+  if (optState.cataloguePending || optState.catalogueStatus === null) return "Loading option symbols…";
+  if (optState.catalogueStatus === 200) return "No option symbols are available.";
+  return lseDataFailure(optState.catalogueStatus, "option symbols", "Options");
+}
+
 async function optLoadUnderlyings() {
+  if (optState.cataloguePending) return;
+  optState.cataloguePending = true;
+  optRenderList();
   try {
     const r = await fetch("/api/options/underlyings");
-    if (!r.ok) { optRenderList(); return; } // keyless: rail shows the hint
-    optState.unds = await r.json();
-  } catch (e) { /* rail falls back to its connect hint */ }
-  optRenderList(true);
-  // Company logos ride in after the list paints (same map the watchlist
-  // uses); rows re-render once with images over their monogram fallbacks.
+    optState.catalogueStatus = r.status;
+    if (r.ok) {
+      const rows = await r.json();
+      if (!Array.isArray(rows)) throw new Error("Invalid option symbols");
+      optState.unds = rows;
+    } else if ([401, 403, 409].includes(r.status)) {
+      optState.unds = [];
+    }
+  } catch (e) {
+    optState.catalogueStatus = 0;
+  } finally {
+    optState.cataloguePending = false;
+    optRenderList(true);
+    if (optState.view === "chain" && !optState.und) optRefresh();
+  }
+  if (!optState.unds.length) return;
+  // Company logos load after the catalogue, which works without them.
   try {
     const r = await fetch("/api/logos?provider=lse");
     if (r.ok) {
@@ -14278,7 +17429,7 @@ const OPT_LIST_CHUNK = 150;
 function optRenderList(firstLoad, resetChunk) {
   const list = $("opt-list");
   if (!optState.unds.length) {
-    list.innerHTML = '<div class="opt-side-note">Connect your LSE key to list option symbols.</div>';
+    list.innerHTML = `<div class="opt-side-note">${aiEscape(optCatalogueMessage())}</div>`;
     return;
   }
   const q = ($("opt-filter").value || "").trim().toUpperCase();
@@ -14298,8 +17449,7 @@ function optRenderList(firstLoad, resetChunk) {
   // row carries SOME mark and a missing logo never shows a broken glyph.
   const dark = document.documentElement.classList.contains("dark");
   const logo = (sym) => {
-    const lg = optState.logos[sym];
-    const src = lg ? optAttr(String(dark ? lg.dark : lg.light)) : "";
+    const src = optAttr(instrumentLogo({symbol: sym, category: "Stocks"}, optState.logos, dark));
     return `<span class="wlogo">` +
       (src ? `<img src="${src}" alt="" loading="lazy" onerror="this.remove()">` : "") +
       `<span class="winit">${aiEscape((sym[0] || "").toUpperCase())}</span></span>`;
@@ -14357,8 +17507,10 @@ async function optRefresh(quiet) {
   const body = $("opt-body");
   const chain = optState.view === "chain";
   if (chain && !optState.und) {
-    body.innerHTML = '<div class="opt-empty">Pick a symbol from the list to load its chain. ' +
-      'The Flow tab needs no symbol: it sweeps the whole market.</div>';
+    const message = optState.unds.length
+      ? "Pick a symbol to load its option chain, or open Flow to view trading activity."
+      : optCatalogueMessage();
+    body.innerHTML = `<div class="opt-empty">${aiEscape(message)}</div>`;
     $("opt-viz").classList.add("hidden");
     $("opt-note").textContent = "";
     return;
@@ -14374,22 +17526,20 @@ async function optRefresh(quiet) {
   try {
     const r = await fetch(url);
     if (!r.ok) {
-      let msg = `request failed (HTTP ${r.status})`;
-      try { msg = (await r.json()).detail || msg; } catch (e) { /* keep msg */ }
-      throw new Error(msg);
+      const detail = (await r.json().catch(() => null))?.detail || "";
+      const message = /bad underlying/i.test(detail)
+        ? `No options listed under "${optState.und}". Check the ticker symbol.`
+        : lseDataFailure(r.status, chain ? "the option chain" : "option flow", "Options");
+      throw new Error(message);
     }
-    rows = await r.json();
+    rows = await r.json().catch(() => null);
+    if (!Array.isArray(rows)) {
+      throw new Error(lseDataFailure(0, chain ? "the option chain" : "option flow", "Options"));
+    }
   } catch (e) {
     if (!quiet && seq === optState.seq) {
-      // The upstream rejects non-ticker charsets (spaces, punctuation) with
-      // a nested proxy error ("options request failed: [400] {...bad
-      // underlying...}"); a fat-fingered symbol deserves the human version.
-      // Every other error stays verbatim, it is real signal.
-      const msg = String(e.message || e);
-      body.innerHTML = `<div class="opt-empty">${aiEscape(
-        /bad underlying/i.test(msg)
-          ? `No options listed under "${optState.und}". Check the ticker symbol.`
-          : msg)}</div>`;
+      const msg = e instanceof TypeError ? lseDataFailure(0, chain ? "the option chain" : "option flow", "Options") : e.message;
+      body.innerHTML = `<div class="opt-empty">${aiEscape(msg)}</div>`;
       $("opt-viz").classList.add("hidden"); // stale analytics over an error lie
     }
     return;
@@ -15092,8 +18242,7 @@ function setupRail() {
     setActive("rail-markets");
     setTitle();
     setSidebar(true);
-    // Sub-bar renders before the no-key early return below so the OPTIONS
-    // sub-tab is reachable even while the connect form is up.
+    // The preview and live chart share the same Markets sub-navigation.
     renderSubrail("markets", "sub-mk-charts");
     $("optpage").classList.add("hidden");
     $("scrpage").classList.add("hidden");
@@ -15109,30 +18258,20 @@ function setupRail() {
     $("research").classList.add("hidden");
     $("guide").classList.add("hidden");
     closeManualBacktest();
-    // MARKETS hosts live sources only: LSE and the user's own configured
-    // vendors, never imported files. Without an LSE key (and no custom
-    // source active) the tab IS the connect form; a user living off their
-    // own vendor key is never locked out because the top-left key manager
-    // (conn bar) lists custom sources and switches to them. The sidebar is
-    // cleared explicitly: a visit to MY DATA/BACKTEST leaves the user's
-    // library rendered there.
-    // (marketsWantsKey: the same decision a source switch makes again, so
-    // the view does not depend on whether this click or the boot's source
-    // came first)
-    if (marketsWantsKey()) {
-      renderConnBar();
-      const wl = $("watchlist");
-      wl.innerHTML =
-        '<div class="empty-actions"><div class="md-empty">' +
-        'Live pairs appear here once your LSE API key is connected.</div></div>';
-      $("charts").classList.add("hidden");
-      $("lse-connect").classList.remove("hidden");
-      $("lse-key").focus();
+    // Markets uses live providers and offers a preview until one is available.
+    if (!state.provider && !state.hosted && typeof personalMarkets !== "undefined" && personalMarkets.restoreChart()) return;
+    if (marketsWantsPreview()) {
+      if (state.provider !== "lse") switchProvider("lse");
+      else marketsShowChart();
       return;
     }
     $("lse-connect").classList.add("hidden");
     $("charts").classList.remove("hidden");
-    if (!isLiveSource(state.provider)) switchProvider("lse");
+    if (state.lseChartRefresh && (!isLiveSource(state.provider) || state.provider === "lse")) {
+      const {handoff} = state.lseChartRefresh;
+      state.lseChartRefresh = null;
+      switchProvider("lse", handoff);
+    } else if (!isLiveSource(state.provider)) switchProvider("lse");
     else renderWatchlist();
   };
   // BACKTEST lands straight in a mode (last used, Algo Development by
@@ -15277,67 +18416,167 @@ function setupRail() {
   };
 }
 
-/* The MARKETS connect form. Saving is not enough: the key is proved against
-   the live instrument catalog first, so a typo surfaces here as an error
-   instead of later as a silently empty watchlist. */
-function setupLseConnect() {
-  // the form's key box: no browser offers to save it (csSecretBox; the
-  // markup's own class masks it before this runs)
-  csSecretBox($("lse-key"));
-  const showErr = (msg) => {
-    const e = $("lse-key-err");
-    e.textContent = msg;
-    e.classList.remove("hidden");
-  };
-  const connect = async () => {
-    const key = $("lse-key").value.trim();
-    if (!key) return;
-    const btn = $("lse-connect-btn");
-    btn.disabled = true;
-    btn.textContent = "Connecting…";
-    $("lse-key-err").classList.add("hidden");
-    try {
-      const r = await fetch("/api/config/lse_key", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key }),
-      });
-      if (!r.ok) {
-        // The engine now proves the key against the gate before storing it and
-        // returns the reason in `detail`. Showing "HTTP 400" instead of that
-        // sentence is what made a rejected key look like a broken app.
-        let why = "";
-        try { why = (await r.json())?.detail || ""; } catch { /* non-JSON body */ }
-        throw new Error(why || `could not save the key (HTTP ${r.status})`);
-      }
-      resetPricePollKey();
-      const probe = await fetch("/api/instruments?provider=lse&query=&limit=1");
-      if (!probe.ok) {
-        throw new Error("The LSE API rejected this key. Check for typos and try again.");
-      }
-      state.lseConfigured = true;
-      state.providers = await fetch("/api/providers").then((x) => x.json());
-      $("lse-key").value = "";
-      // Load the catalog BEFORE showing the tab. state.provider is already
-      // "lse" by now (boot switched to it, and its catalog call 502'd because
-      // there was no key yet), so the rail handler takes its "already on a
-      // live source" branch and only re-renders the watchlist: it would paint
-      // the empty list from that failed boot load and stop. The user then sat
-      // on a blank chart with an empty sidebar holding a perfectly good key.
-      // switchProvider re-fetches the catalog, picks a symbol, draws the chart
-      // and opens the stream, which is the whole point of having connected.
-      await switchProvider("lse");
-      $("rail-markets").click();
-    } catch (e) {
-      showErr(String(e.message || e));
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Connect";
+const LSE_EXCHANGES = {cme: {name:"CME", product:"CME Group"}, nasdaq: {name:"Nasdaq", product:"Nasdaq"}};
+function lseKeyName(market) {
+  return LSE_EXCHANGES[market] ? "LSE " + LSE_EXCHANGES[market].name + " API key" : "LSE API key";
+}
+function lsePlanUrl(market) {
+  return "https://londonstrategicedge.com/pricing" + (LSE_EXCHANGES[market] ? "?venue=" + market : "");
+}
+
+function setLseKeyMarket(form, market) {
+  if (form.dataset.market !== market) {
+    form.reset();
+    form.querySelector(".lse-key-status").textContent = "";
+  }
+  form.dataset.market = market;
+  const exchange = LSE_EXCHANGES[market];
+  const input = form.querySelector("input");
+  input.placeholder = exchange ? "Paste your " + lseKeyName(market) : "LSE API key";
+  input.setAttribute("aria-label", lseKeyName(market));
+  form.querySelector("summary").textContent = exchange
+    ? "How do I get a " + exchange.name + " API key?" : "How do I get a key?";
+  form.querySelector(".lse-key-global").hidden = !!exchange;
+  form.querySelector(".lse-key-exchange").hidden = !exchange;
+  if (exchange) {
+    const plans = form.querySelector(".lse-key-plans");
+    plans.href = lsePlanUrl(market);
+    plans.textContent = "view paid " + exchange.name + " plans";
+    form.querySelector(".lse-key-billing").href = "https://londonstrategicedge.com/data?agreement=" + market + "#billing";
+    form.querySelector(".lse-key-product").textContent = exchange.product;
+  }
+}
+
+function hasGlobalLseKey() {
+  return !!state.lseConfigured && !state.lsePrimaryMarket && state.lseKeyStatus !== "unverified";
+}
+
+function renderLseKeyPrompt() {
+  const prompt = $("lse-key-prompt");
+  const unavailable = state.lseKeyStatus === "unavailable";
+  const unverified = state.lseKeyStatus === "unverified";
+  prompt.hidden = state.hosted || state.lseKeyStatus === "loading" || hasGlobalLseKey();
+  $("lse-key-label").hidden = unavailable;
+  $("browse-key").hidden = unavailable;
+  const note = $("lse-key-connection-state");
+  note.hidden = !unavailable && !unverified;
+  note.textContent = unavailable ? "Could not check your LSE connection." : unverified ? "The saved key needs verification." : "";
+  $("lse-key-retry").hidden = !unavailable;
+}
+
+function showLseKeyDialog(market = "", {closeConnections = false} = {}) {
+  if (state.hosted) return;
+  const dialog = $("venue-login");
+  const form = $("venue-key-entry").querySelector("form");
+  if (!form) return;
+  dialog.dataset.closeConnections = closeConnections ? "1" : "";
+  setLseKeyMarket(form, market);
+  $("venue-login-title").textContent = lseKeyName(market);
+  if (!dialog.open) dialog.showModal();
+  form.querySelector("input").focus();
+}
+
+function focusLseKeyEntry() {
+  if (state.hosted) return;
+  const input = $("lse-key");
+  if (!$("lse-key-prompt").hidden && !$("browse-key").hidden && !document.querySelector("dialog:modal")) {
+    const rect = input.getBoundingClientRect();
+    if (rect.width && rect.height && document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === input) {
+      input.focus({preventScroll:true});
+      return;
     }
-  };
-  $("lse-connect-btn").onclick = connect;
-  $("lse-key").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") connect();
+  }
+  showLseKeyDialog();
+}
+
+function setupLseConnect() {
+  if (state.hosted) return;
+  document.addEventListener("lse-focus-key-entry", focusLseKeyEntry);
+  const inline = $("browse-key").querySelector("form");
+  $("lse-key-retry").onclick = () => location.reload();
+  renderLseKeyPrompt();
+  guestMarkets.setup();
+  const modal = inline.cloneNode(true);
+  modal.querySelector("input").id = "venue-saved-key";
+  $("venue-key-entry").append(modal);
+  const dialog = $("venue-login");
+  $("venue-login-close").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => {
+    modal.reset();
+    modal.querySelector("details").open = false;
+    modal.querySelector(".lse-key-status").textContent = "";
   });
+  let connecting = false;
+  for (const form of [inline, modal]) {
+    const input = csSecretBox(form.querySelector("input"));
+    const button = form.querySelector("button");
+    const note = form.querySelector(".lse-key-status");
+    button.id = form === inline ? "lse-connect-btn" : "venue-save-key";
+    note.id = form === inline ? "lse-key-err" : "venue-key-note";
+    setLseKeyMarket(form, form.dataset.market || "");
+    input.addEventListener("input", () => { note.textContent = ""; });
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (connecting) {
+        note.textContent = "Wait for the current key check to finish.";
+        return;
+      }
+      const key = input.value.trim();
+      if (!key) { note.textContent = "Enter your " + lseKeyName(form.dataset.market) + "."; input.focus(); return; }
+      const market = form.dataset.market;
+      const wasGuest = !state.lseConfigured;
+      connecting = true;
+      button.disabled = true;
+      input.readOnly = true;
+      button.textContent = "Connecting…";
+      note.textContent = "";
+      try {
+        if (market) {
+          const response = await fetch("/api/market-account/key", {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({key, market}),
+          });
+          if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(typeof error.detail === "string" ? error.detail : "Could not connect your " + lseKeyName(market) + ".");
+          }
+          if (state.lseConfigured && state.lsePrimaryMarket !== market) {
+            input.value = "";
+            dialog.close();
+            exchangeBooks.reset();
+            if (typeof depthMap !== "undefined") depthMap.reset();
+            renderConnScreen();
+            const pending = sessionStorage.getItem("lse-directory-pick");
+            if (pending && marketsMainShowing() && exchangeBooks.split(pending)?.[1]?.toLowerCase() === market) {
+              sessionStorage.removeItem("lse-directory-pick");
+              exchangeBooks.choose(pending);
+            }
+            return;
+          }
+          lseKeyConnected(market);
+        } else {
+          await saveLseKey(key);
+        }
+        input.value = "";
+        if (form === modal && dialog.open) {
+          if (dialog.dataset.closeConnections) closeConnScreen();
+          dialog.close();
+        }
+        if (!isLiveSource(state.provider) || state.provider === "lse") {
+          const handoff = wasGuest ? guestMarkets.prepareConnection(market) : null;
+          if (marketsMainShowing()) await switchProvider("lse", handoff);
+          else state.lseChartRefresh = {handoff};
+        }
+      } catch (error) {
+        if (form.dataset.market === market) note.textContent = error.message || "Could not connect. Try again.";
+      } finally {
+        connecting = false;
+        input.readOnly = false;
+        button.disabled = false;
+        button.textContent = "Enter";
+      }
+    };
+  }
 }
 
 /* ── app updates ───────────────────────────────────────────────────────
@@ -16564,7 +19803,7 @@ function btBriefRender() {
   const host = $("bt-brief");
   if (!host) return;
   const sel = bbLoad();
-  const dsets = (state.datasetList || []).filter((d) => (d.kind || "ohlcv") !== "series");
+  const dsets = (state.datasetList || []).filter((d) => (d.kind || "ohlcv") === "ohlcv");
   if (!sel.dataset || !dsets.some((d) => d.symbol === sel.dataset)) {
     sel.dataset = (py.dataset && dsets.some((d) => d.symbol === py.dataset)) ? py.dataset
       : (dsets[0] ? dsets[0].symbol : "");
@@ -16665,7 +19904,7 @@ const py = { loaded: false, files: [], open: null, dirty: false,
              // VS Code tab bar: ids are script paths
              // or "data:SYMBOL" for dataset previews; persisted so the bar
              // survives restarts like an editor's session.
-             tabs: [], active: null, tabsRestored: false, previewCache: {} };
+             tabs: [], active: null, tabsRestored: false, preview: null };
 
 function pyTabsSave() {
   try {
@@ -16898,78 +20137,84 @@ function pyRepin(sym) {
   py.saveTimer = setTimeout(pySave, 800);
 }
 
-/* Dataset preview in the editor area: columns + up
-   to 100 sample rows via the existing /api/data/{symbol}/rows endpoint
-   (which serves the most recent 5000-row window for big files; the header
-   states exactly what is shown). UI-only on purpose: the
-   auto-deploy ships static files, not engine code, so this must work
-   against the API an installed app already has. */
-async function pyShowPreview(d) {
+// Only the current page is retained. Page tokens seek to CSV record
+// boundaries server-side, and the attachment uses a normal browser download.
+async function pyShowPreview(d, history = [null]) {
   py.previewSeq = (py.previewSeq || 0) + 1;
   const seq = py.previewSeq;
   pyTabActivated("data:" + d.symbol);
   const host = $("py-preview-table");
+  const pages = $("py-preview-pages");
   $("py-edwrap").classList.add("hidden");
   $("py-preview").classList.remove("hidden");
-  // Cache per symbol so switching back to a data tab is instant, like an
-  // editor tab; cleared on every library refresh (re-imports invalidate).
-  // The cache keeps the whole fetched window (up to the endpoint's 5000)
-  // plus how many rows are revealed, so "Load more" is pure UI.
-  const hit = py.previewCache[d.symbol];
-  if (hit) { pyRenderPreview(d, hit); return; }
-  $("py-preview-title").textContent = `${d.name || d.symbol}${d.ext || ".csv"}`;
-  $("py-preview-more").classList.add("hidden");
-  host.innerHTML = '<div class="md-empty">loading&hellip;</div>';
-  let data = null;
-  try {
-    const r = await fetch(`/api/data/${encodeURIComponent(d.symbol)}/rows`);
-    if (r.ok) data = await r.json();
-  } catch (e) { /* handled below */ }
-  if (seq !== py.previewSeq) return; // a newer click owns the pane
-  if (!data || !data.ok || !(data.fields || []).length) {
-    host.innerHTML = '<div class="md-empty">Could not read this file.</div>';
+  const api = `/api/data/${encodeURIComponent(d.symbol)}`;
+  $("py-preview-download").href = api + "/download";
+  $("py-preview-title").textContent = datasetLabel(d);
+  const cursor = history[history.length - 1];
+  const query = new URLSearchParams({limit: "100"});
+  if (cursor) query.set("cursor", cursor);
+  if (py.preview?.symbol === d.symbol && py.preview.cursor === cursor) {
+    pyRenderPreview(d, py.preview.data, history);
     return;
   }
-  const cache = {
-    cols: data.fields.map((f) => f.name),
-    rows: data.rows || [],
-    total: data.nrows || (data.rows || []).length,
-    shown: Math.min(100, (data.rows || []).length),
-  };
-  py.previewCache[d.symbol] = cache;
-  pyRenderPreview(d, cache);
+  pages.classList.add("hidden");
+  host.textContent = "Loading…";
+  try {
+    const response = await fetch(api + "/rows?" + query);
+    const data = await response.json();
+    if (seq !== py.previewSeq) return;
+    if (!response.ok || !data.ok || !data.fields?.length) {
+      const detail = typeof data.detail === "string" ? data.detail : "Could not read this file.";
+      if (cursor && response.status === 400) {
+        const restart = document.createElement("button");
+        restart.textContent = "Reopen dataset";
+        restart.onclick = () => pyShowPreview(d);
+        host.replaceChildren(document.createTextNode(detail + " "), restart);
+      } else host.textContent = detail;
+      return;
+    }
+    py.preview = {symbol: d.symbol, cursor, data};
+    pyRenderPreview(d, data, history);
+  } catch {
+    if (seq === py.previewSeq) host.textContent = "Could not read this file.";
+  }
 }
 
-function pyRenderPreview(d, c) {
-  const host = $("py-preview-table");
-  const fmt = (v) => (v === null || v === undefined) ? "" : String(v);
-  const shown = c.rows.slice(0, c.shown);
-  // Financial series windows keep the tail server-side, so a truncated
-  // file's preview is its most recent rows; say so in the header.
-  const windowNote = c.shown >= c.rows.length && c.rows.length < c.total
-    ? ` · preview holds the most recent ${c.rows.length.toLocaleString()}` : "";
-  $("py-preview-title").textContent =
-    `${d.name || d.symbol}${d.ext || ".csv"} · ${c.cols.length} columns · ` +
-    `showing ${shown.length.toLocaleString()} of ${c.total.toLocaleString()} rows${windowNote}`;
+/* A dataset's file name as the explorer shows it, and its symbol when that
+   differs: three LSE imports can all show as "AAPL.csv", and the symbol is
+   the name Python reads each one by (pd.read_csv("AAPL_1M_2")). */
+function datasetLabel(d) {
+  const shown = `${d.name || d.symbol}${d.ext || ".csv"}`;
+  return d.name && d.name !== d.symbol ? `${shown} (${d.symbol})` : shown;
+}
+
+// `ids` names the element set ("py": Algo Development; "wsx": a WORKSPACE
+// data tab) and `reopen` the function that pages it.
+function pyRenderPreview(d, data, history, ids = "py", reopen = pyShowPreview) {
+  const host = $(ids + "-preview-table");
+  const cols = data.fields.map(f => f.name);
+  const rows = data.rows.slice(0, 100);
+  const offset = data.offset ?? Math.max(0, data.nrows - data.rows.length);
+  const title = `${datasetLabel(d)} · ${cols.length} columns`;
+  $(ids + "-preview-title").textContent = rows.length
+    ? `${title} · Rows ${(offset + 1).toLocaleString()}–${(offset + rows.length).toLocaleString()} of ${data.nrows.toLocaleString()}`
+    : `${title} · No rows`;
   host.innerHTML =
-    `<table><thead><tr>${c.cols.map((col) => `<th>${mlEsc(col)}</th>`).join("")}</tr></thead>` +
-    `<tbody>${shown.map((r) =>
-      `<tr>${c.cols.map((col) => `<td>${mlEsc(fmt(r[col]))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-  const more = $("py-preview-more");
-  const left = c.rows.length - c.shown;
-  if (left > 0) {
-    more.textContent = `Load ${Math.min(400, left).toLocaleString()} more rows`;
-    more.classList.remove("hidden");
-    more.onclick = () => {
-      c.shown = Math.min(c.shown + 400, c.rows.length);
-      pyRenderPreview(d, c);
-    };
-  } else {
-    more.classList.add("hidden");
-  }
+    `<table><thead><tr>${cols.map(col => `<th>${mlEsc(col)}</th>`).join("")}</tr></thead>` +
+    `<tbody>${rows.map(row => `<tr>${cols.map(col =>
+      `<td>${mlEsc(String(row[col] ?? ""))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  host.scrollTop = 0;
+  const back = $(ids + "-preview-back");
+  const next = $(ids + "-preview-more");
+  back.disabled = history.length < 2;
+  next.disabled = !data.next_cursor;
+  $(ids + "-preview-pages").classList.toggle("hidden", back.disabled && next.disabled);
+  back.onclick = () => reopen(d, history.slice(0, -1));
+  next.onclick = () => reopen(d, [...history, data.next_cursor]);
 }
 
 function pyHidePreview() {
+  py.previewSeq = (py.previewSeq || 0) + 1;
   $("py-preview").classList.add("hidden");
   $("py-edwrap").classList.remove("hidden");
 }
@@ -17058,7 +20303,7 @@ async function openPyIDE() {
 }
 
 async function pyOpen(path) {
-  if (py.dirty) await pySave();
+  if (py.dirty && !(await pySave())) return;
   try {
     const r = await fetch(`/api/ws-files/read?path=${encodeURIComponent(path)}`);
     if (!r.ok) throw new Error((await r.json()).detail || `HTTP ${r.status}`);
@@ -17094,16 +20339,33 @@ async function pyReloadFromDisk(path) {
   } catch (e) { /* engine briefly away; the next change re-syncs */ }
 }
 
-async function pySave() {
-  if (!py.open) return;
-  py.dirty = false;
-  try {
-    await fetch("/api/ws-files/write", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: py.open, content: $("py-code").value }) });
-  } catch (e) { py.dirty = true; }
+const editorWrites = new Map();
+
+async function writeEditorBuffer(path, content) {
+  const prior = editorWrites.get(path);
+  const write = (prior ? prior.catch(() => {}) : Promise.resolve()).then(async () => {
+    const response = await fetch("/api/ws-files/write", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({path, content})});
+    if (!response.ok) throw new Error("Could not save " + path + " (HTTP " + response.status + ").");
+  });
+  editorWrites.set(path, write);
+  try { await write; }
+  finally { if (editorWrites.get(path) === write) editorWrites.delete(path); }
 }
 
+async function pySave() {
+  if (!py.open || !py.dirty) return true;
+  const path = py.open, content = $("py-code").value;
+  try {
+    await writeEditorBuffer(path, content);
+    if (py.open === path && !editorWrites.has(path) && $("py-code").value === content) py.dirty = false;
+    return true;
+  } catch (error) {
+    if (py.open === path) py.dirty = true;
+    pyShowErr(error.message);
+    return false;
+  }
+}
 
 async function pyCreateFile(path, content) {
   // Never silently clobber: an existing name gets a numbered sibling.
@@ -17160,13 +20422,8 @@ function pyTermMake(kind) {
     fontSize: 14, scrollback: 5000,
     cursorBlink: !isConsole, disableStdin: isConsole,
     fontFamily: 'Consolas, "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-    theme: { background: themeVar("--bg", "#212121"),
-             foreground: themeVar("--text", "#e6e8ea"),
-             // The run console hides its caret: a block caret promises
-             // typing that goes nowhere.
-             cursor: themeVar(isConsole ? "--bg" : "--text",
-                              isConsole ? "#212121" : "#e6e8ea"),
-             selectionBackground: themeVar("--edge", "#26282c") },
+    // The run console is output-only, so its caret matches the background.
+    theme: terminalTextTheme(isConsole),
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -17326,7 +20583,7 @@ function pyRun() {
 
 async function pyBacktest() {
   if (!py.open) return;
-  await pySave();
+  if (!(await pySave())) return;
   // A pinned strategy runs on ITS dataset, whatever the library pick is;
   // a missing pinned dataset is a hard stop, because falling back to the
   // ambient pick is exactly the silent-wrong-dataset bug the pin exists
@@ -17490,7 +20747,7 @@ function renderPlotPanes(hostId, plots) {
 
 async function pyRunFile() {
   if (!py.open) return;
-  await pySave();
+  if (!(await pySave())) return;
   const con = pyTermConsole();
   const started = performance.now();
   let printed = 0;   // a bare "[done]" never said whether anything ran
@@ -17551,15 +20808,30 @@ async function pyStop() {
    same files; the terminal PTY (/api/term/pty) starts in that folder too. */
 
 const wsx = {
-  loaded: false, files: [], open: null,
+  loaded: false, files: [], open: null, review: null, chatDrafts: new Map(), openRequest: 0,
   bufs: {},                    // path -> {content, dirty, timer}
-  tabs: [],                    // open tab paths, in click order
+  tabs: [],                    // open tab paths and "data:<symbol>", in click order
+  // The data tab on screen (a library dataset), null while a file's tab
+  // is: `open` stays the code file, which RUN and the autosave read.
+  data: null,
+  dataTabs: {},                // "data:<symbol>" -> {d, history}
   closedDirs: {},              // explorer folders the user folded
   // Shell by default: the panel should behave like
   // VS Code's integrated terminal; the Python REPL stays one dropdown away.
   term: null, fit: null, ws: null, mode: "shell",
   runReturn: null,             // mode to restart after a RUN session exits
 };
+
+window.addEventListener("theme-change", () => {
+  if (wsx.term) wsx.term.options.theme = terminalTextTheme();
+  for (const { term, kind } of py.terms) term.options.theme = terminalTextTheme(kind === "backtest");
+
+  const charts = [backtest.equityChart, editor.pvPrice, editor.pvPane,
+                  ...($("py-plots")?._charts || []), ...($("wsx-plots")?._charts || [])];
+  for (const chart of charts) {
+    if (chart) chart.applyOptions(chartSurfaceOptions());
+  }
+});
 
 async function openWorkspace() {
   if (!wsx.loaded) {
@@ -17589,7 +20861,7 @@ async function openWorkspace() {
   // The explorer is the shared library tree, same
   // component as the BACKTEST sidebar, rendered into this panel's host.
   await refreshLibraryAll();
-  if (!wsx.open && wsx.files.length) {
+  if (!wsx.review && !wsx.open && !wsx.data && wsx.files.length) {
     const first = wsx.files.find((f) => f.path.endsWith(".py")) || wsx.files[0];
     await wsxOpen(first.path);
   }
@@ -17633,16 +20905,101 @@ async function wsxNewFile() {
 
 /* ----- editor tabs ----- */
 
+function wsxChatPath(session, row) {
+  return row.localPath || "strategies/chat-" + session.id + "/" + row.path;
+}
+
+function wsxHideChatRevision() {
+  if (!wsx.review) return;
+  wsx.review = null;
+  $("wsx-file-review").hidden = true;
+  $("wsx-review-tab").hidden = true;
+  $("wsx-run").disabled = !!wsx.data;   // a data tab has nothing to run
+  wsxRenderTabs();
+  repaintLibraryTrees();
+}
+
+function wsxShowChatRevision(session, row, files) {
+  const path = wsxChatPath(session, row);
+  const review = {session, row, files, path};
+  wsx.openRequest++;
+  wsx.review = review;
+  if (row.phase === "writing" || row.phase === "saving") wsx.chatDrafts.set(path, review);
+  const dirs = path.split("/");
+  for (let i = 1; i < dirs.length; i++) delete wsx.closedDirs[dirs.slice(0, i).join("/")];
+  if ($("wsx").classList.contains("hidden")) $("rail-workspace").click();
+  $("wsx-review-tab").hidden = false;
+  $("wsx-review-tab").textContent = path.split("/").pop();
+  $("wsx-review-tab").title = path;
+  $("wsx-file-review").hidden = false;
+  $("wsx-run").disabled = true;
+  $("wsx-review-close").onclick = wsxHideChatRevision;
+  $("wsx-review-edit").onclick = () => { if (row.localPath) wsxOpen(row.localPath); };
+  $("wsx-review-code").scrollTop = 0;
+  wsxRenderTabs(); repaintLibraryTrees();
+  wsxPaintChatRevision();
+}
+
+function wsxPaintChatRevision() {
+  const review = wsx.review;
+  if (!review) return;
+  const {row, files} = review;
+  $("wsx-review-state").textContent = files.label(row);
+  $("wsx-review-tab").title = row.localPath || review.path;
+  $("wsx-review-edit").hidden = !row.localPath;
+  if (review.text === row.source && review.phase === row.phase) return;
+  review.text = row.source; review.phase = row.phase;
+  const code = $("wsx-review-code");
+  const follow = code.scrollTop + code.clientHeight >= code.scrollHeight - 28;
+  const hunks = files.changes(row);
+  let added = 0, removed = 0;
+  if (!hunks) code.textContent = row.source;
+  else {
+    const fragment = document.createDocumentFragment();
+    for (const hunk of hunks) {
+      const block = document.createElement("span");
+      block.className = "wsx-change " + hunk.kind;
+      const mark = hunk.kind === "add" ? "+" : hunk.kind === "del" ? "−" : " ";
+      block.dataset.marker = mark;
+      block.setAttribute("aria-label", hunk.kind === "add" ? "Added lines" : hunk.kind === "del" ? "Removed lines" : "Unchanged lines");
+      const count = (hunk.text.match(/\n/g) || []).length + Number(!hunk.text.endsWith("\n"));
+      if (hunk.kind === "add") added += count;
+      if (hunk.kind === "del") removed += count;
+      // The block supplies the final line break. Text nodes never interpret authored markup.
+      const text = hunk.text.endsWith("\n") ? hunk.text.slice(0, -1) || " " : hunk.text;
+      if (/\.py$/i.test(row.path) && text.length < 100000) block.innerHTML = pyTokenHTML(text);
+      else block.textContent = text;
+      fragment.append(block);
+    }
+    code.replaceChildren(fragment);
+  }
+  const tally = $("wsx-review-count");
+  tally.textContent = !hunks ? "Large edit · showing complete source" : "";
+  if (hunks && (added || removed)) {
+    for (const [kind, words] of [["add", "+" + added + " added"], ["del", "−" + removed + " removed"]]) {
+      const part = document.createElement("span");
+      part.className = kind; part.textContent = words; tally.append(part);
+    }
+  }
+  if (follow && row.phase === "writing") code.scrollTop = code.scrollHeight;
+}
+
 function wsxRenderTabs() {
   const host = $("wsx-tabs");
   host.innerHTML = "";
   for (const t of wsx.tabs) {
-    const dirty = wsx.bufs[t] && wsx.bufs[t].dirty;
+    const data = t.startsWith("data:") ? wsx.dataTabs[t] : null;
+    const dirty = !data && wsx.bufs[t] && wsx.bufs[t].dirty;
+    const active = !wsx.review && (data ? wsx.data?.symbol === data.d.symbol
+                                        : !wsx.data && t === wsx.open);
+    // A shown name may hold a slash ("Euro / US Dollar"): never split it.
+    const name = data ? `${data.d.name || data.d.symbol}${data.d.ext || ".csv"}`
+                      : t.split("/").pop();
     const tab = document.createElement("div");
-    tab.className = "wsx-tab" + (t === wsx.open ? " active" : "");
-    tab.innerHTML = `<span class="wsx-tab-name">${mlEsc(t.split("/").pop())}</span>` +
+    tab.className = "wsx-tab" + (data ? " wsx-tab-data" : "") + (active ? " active" : "");
+    tab.innerHTML = `<span class="wsx-tab-name">${mlEsc(name)}</span>` +
                     `<button class="wsx-tab-x" title="Close">${dirty ? "&#9679;" : "&#215;"}</button>`;
-    tab.title = t;
+    tab.title = data ? `${data.d.symbol} · your data library` : t;
     tab.querySelector(".wsx-tab-name").onclick = () => wsxOpen(t);
     tab.querySelector(".wsx-tab-x").onclick = (e) => { e.stopPropagation(); wsxCloseTab(t); };
     host.appendChild(tab);
@@ -17650,6 +21007,13 @@ function wsxRenderTabs() {
 }
 
 async function wsxOpen(path) {
+  if (path.startsWith("data:")) {
+    const tab = wsx.dataTabs[path];
+    if (tab) await wsxOpenData(tab.d, tab.history);
+    return;
+  }
+  const request = ++wsx.openRequest;
+  wsxHideChatRevision();
   if (!wsx.bufs[path]) {
     try {
       const r = await fetch(`/api/ws-files/read?path=${encodeURIComponent(path)}`);
@@ -17657,6 +21021,8 @@ async function wsxOpen(path) {
       wsx.bufs[path] = { content: (await r.json()).content, dirty: false, timer: null };
     } catch (e) { wsxShowErr(String(e.message || e)); return; }
   }
+  if (wsx.review || wsx.openRequest !== request) return;
+  wsxHideData();
   wsx.open = path;
   if (!wsx.tabs.includes(path)) wsx.tabs.push(path);
   $("wsx-err").classList.add("hidden");
@@ -17697,30 +21063,152 @@ async function wsxReloadFromDisk(path) {
 
 async function wsxSave(path) {
   const buf = wsx.bufs[path];
-  if (!buf || !buf.dirty) return;
-  buf.dirty = false;
+  if (!buf || !buf.dirty) return true;
+  const content = buf.content;
   try {
-    await fetch("/api/ws-files/write", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, content: buf.content }) });
-  } catch (e) { buf.dirty = true; }
+    await writeEditorBuffer(path, content);
+    if (buf.content === content && !editorWrites.has(path)) buf.dirty = false;
+  } catch (error) {
+    buf.dirty = true;
+    wsxShowErr(error.message);
+    return false;
+  }
   wsxRenderTabs();
+  return true;
 }
 
-function wsxCloseTab(path, deleted) {
-  if (!deleted && wsx.bufs[path] && wsx.bufs[path].dirty) wsxSave(path);
+async function wsxCloseTab(path, deleted) {
+  if (path.startsWith("data:")) {
+    wsx.tabs = wsx.tabs.filter((t) => t !== path);
+    delete wsx.dataTabs[path];
+    if (wsx.data && "data:" + wsx.data.symbol === path) {
+      wsxHideData();
+      wsxShowLastTab();
+      return;
+    }
+    wsxRenderTabs();
+    return;
+  }
+  if (!deleted && wsx.bufs[path]?.dirty && !(await wsxSave(path))) return;
   wsx.tabs = wsx.tabs.filter((t) => t !== path);
   delete wsx.bufs[path];
   if (wsx.open === path) {
-    wsx.open = wsx.tabs[wsx.tabs.length - 1] || null;
-    if (wsx.open) { wsxOpen(wsx.open); return; }
-    $("wsx-code").classList.add("hidden");
-    $("wsx-hl").classList.add("hidden");
-    $("wsx-gutter").classList.add("hidden");
-    $("wsx-code").value = "";
-    $("wsx-empty").classList.remove("hidden");
+    // `open` becomes the newest code tab left, never the closed file: RUN
+    // and the assistant's open_file read it, also while a data tab shows.
+    wsx.open = [...wsx.tabs].reverse().find((t) => !t.startsWith("data:")) || null;
+    if (!wsx.data) { wsxShowLastTab(); return; }
   }
   wsxRenderTabs();
+}
+
+/* The newest tab left, data or code, or the empty editor. */
+function wsxShowLastTab() {
+  const last = wsx.tabs[wsx.tabs.length - 1];
+  if (last) { wsxOpen(last); return; }
+  wsx.open = null;
+  $("wsx-code").classList.add("hidden");
+  $("wsx-hl").classList.add("hidden");
+  $("wsx-gutter").classList.add("hidden");
+  $("wsx-code").value = "";
+  $("wsx-empty").classList.remove("hidden");
+  wsxRenderTabs();
+  repaintLibraryTrees();
+}
+
+/* ----- data tabs -----
+   A data file clicked in the explorer opens as a tab of this editor, the
+   way a .py does: its columns and 100 rows a page, from the routes Algo
+   Development's preview reads (/api/data/{symbol}/rows and /download).
+   Copy code gives the two lines that load it; in the Terminal's own Python
+   pd.read_csv takes the dataset's name (lse_terminal/dataset_names.py). */
+
+async function wsxOpenData(d, history = [null]) {
+  const key = "data:" + d.symbol;
+  const request = ++wsx.openRequest;
+  wsxHideChatRevision();
+  wsx.dataTabs[key] = { d, history };
+  if (!wsx.tabs.includes(key)) wsx.tabs.push(key);
+  wsx.data = d;
+  for (const id of ["wsx-code", "wsx-hl", "wsx-gutter", "wsx-empty", "wsx-err"]) {
+    $(id).classList.add("hidden");
+  }
+  $("wsx-preview").classList.remove("hidden");
+  $("wsx-run").disabled = true;
+  const api = `/api/data/${encodeURIComponent(d.symbol)}`;
+  $("wsx-preview-download").href = api + "/download";
+  $("wsx-preview-title").textContent = datasetLabel(d);
+  $("wsx-preview-copy").onclick = () => copyDatasetCode(d, $("wsx-preview-copy"));
+  $("wsx-preview-close").onclick = () => wsxCloseTab(key);
+  wsxRenderTabs();
+  repaintLibraryTrees();
+  const host = $("wsx-preview-table");
+  const cursor = history[history.length - 1];
+  const query = new URLSearchParams({ limit: "100" });
+  if (cursor) query.set("cursor", cursor);
+  $("wsx-preview-pages").classList.add("hidden");
+  host.textContent = "Loading…";
+  try {
+    const response = await fetch(api + "/rows?" + query);
+    const data = await response.json();
+    if (wsx.openRequest !== request) return;
+    if (!response.ok || !data.ok || !data.fields?.length) {
+      const detail = typeof data.detail === "string" ? data.detail : "Could not read this file.";
+      if (cursor && response.status === 400) {
+        const restart = document.createElement("button");
+        restart.textContent = "Reopen dataset";
+        restart.onclick = () => wsxOpenData(d);
+        host.replaceChildren(document.createTextNode(detail + " "), restart);
+      } else host.textContent = detail;
+      return;
+    }
+    pyRenderPreview(d, data, history, "wsx", wsxOpenData);
+  } catch {
+    if (wsx.openRequest === request) host.textContent = "Could not read this file.";
+  }
+}
+
+function wsxHideData() {
+  if (!wsx.data) return;
+  wsx.data = null;
+  $("wsx-preview").classList.add("hidden");
+  $("wsx-run").disabled = !!wsx.review;
+}
+
+/* After the library reloads: a deleted dataset's tab closes, a renamed
+   one takes its new name. */
+function wsxPruneDataTabs() {
+  const list = state.datasetList || [];
+  for (const key of Object.keys(wsx.dataTabs)) {
+    const fresh = list.find((d) => "data:" + d.symbol === key);
+    const tab = wsx.dataTabs[key];
+    if (!fresh) { wsxCloseTab(key); continue; }
+    const renamed = fresh.name !== tab.d.name || fresh.ext !== tab.d.ext;
+    tab.d = fresh;
+    if (wsx.data?.symbol === fresh.symbol) {
+      wsx.data = fresh;
+      if (renamed) wsxOpenData(fresh, tab.history);
+    }
+  }
+  if (wsx.tabs.some((t) => t.startsWith("data:"))) wsxRenderTabs();
+}
+
+/* The two lines that load a library file in the Terminal's Python. JSON's
+   string escapes are Python's too, so any symbol makes a valid literal. */
+function datasetCode(d) {
+  return `import pandas as pd\ndf = pd.read_csv(${JSON.stringify(d.symbol)})\n`;
+}
+
+function copyDatasetCode(d, button) {
+  const code = datasetCode(d);
+  const done = (ok) => {
+    status(ok ? `Copied: df = pd.read_csv(${JSON.stringify(d.symbol)})` : code);
+    if (!button) return;
+    button.textContent = ok ? "Copied" : "Copy code";
+    clearTimeout(button._reset);
+    button._reset = setTimeout(() => { button.textContent = "Copy code"; }, 1500);
+  };
+  try { navigator.clipboard.writeText(code).then(() => done(true), () => done(false)); }
+  catch (err) { done(false); }
 }
 
 function wsxShowErr(msg) {
@@ -17809,10 +21297,7 @@ function wsxEnsureTerm() {
     // editor above now uses, so the two panes read as one tool.
     fontSize: 14, cursorBlink: true, scrollback: 5000,
     fontFamily: 'Consolas, "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-    theme: { background: themeVar("--bg", "#212121"),
-             foreground: themeVar("--text", "#e6e8ea"),
-             cursor: themeVar("--text", "#e6e8ea"),
-             selectionBackground: themeVar("--edge", "#26282c") },
+    theme: terminalTextTheme(),
   });
   wsx.fit = new FitAddon.FitAddon();
   wsx.term.loadAddon(wsx.fit);
@@ -18005,6 +21490,7 @@ function wsxSashInit() {
    NameError: params, plus PyInstaller's "failed to execute sidecar_entry"
    banner on desktop, and that was a fresh install's first click. */
 function wsxRun() {
+  if (wsx.data) return;          // a data tab is on screen (RUN is disabled)
   if (!wsx.open) { wsxShowErr("open a file first"); return; }
   if (!wsx.open.endsWith(".py")) { wsxShowErr("RUN executes .py files"); return; }
   const buf = wsx.bufs[wsx.open];
@@ -18014,13 +21500,13 @@ function wsxRun() {
 async function wsxRunFile() {
   if (!wsx.open) { wsxShowErr("open a file first"); return; }
   if (!wsx.open.endsWith(".py")) { wsxShowErr("RUN executes .py files"); return; }
-  await wsxSave(wsx.open);
+  if (!(await wsxSave(wsx.open))) return;
   wsx.runReturn = wsx.mode;
   wsxConnect("run", wsx.open);
 }
 
 async function wsxBacktest() {
-  await wsxSave(wsx.open);
+  if (!(await wsxSave(wsx.open))) return;
   // The dataset pick is shared with the BACKTEST tab (py.dataset, kept in
   // localStorage); a fresh install auto-picks the first bundled sample,
   // exactly what opening BACKTEST would do.
@@ -18093,9 +21579,27 @@ async function wsxBacktest() {
 }
 
 async function boot() {
+  let chosenView = "";
+  const rememberEarlyClick = event => {
+    if (!event.isTrusted || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const tab = event.target.closest?.(".rail-btn, .subrail-btn");
+    if (tab && !tab.disabled) chosenView = viewOfTab(tab);
+  };
+  document.addEventListener("click", rememberEarlyClick, true);
+  csLanded.then(() => document.removeEventListener("click", rememberEarlyClick, true));
   const [providers, config, indicatorSpecs, health] = await Promise.all([
     fetch("/api/providers").then((r) => r.json()),
-    fetch("/api/config").then((r) => r.json()),
+    fetch("/api/config").then(async response => {
+      if (!response.ok) throw new Error("Could not read the terminal connection");
+      const data = await response.json();
+      if (typeof data.lse_configured !== "boolean") throw new Error("Invalid terminal connection state");
+      return data;
+    }).catch(error => {
+      state.lseKeyStatus = "unavailable";
+      $("lse-key-retry").onclick = () => location.reload();
+      renderLseKeyPrompt();
+      throw error;
+    }),
     fetch("/api/indicators").then((r) => r.json()),
     fetch("/api/health").then((r) => r.json()),
   ]);
@@ -18106,11 +21610,15 @@ async function boot() {
   // server-side, the UI just no longer badges it.
   state.providers = providers;
   state.indicatorSpecs = indicatorSpecs;
-  state.lseConfigured = !!config.lse_configured;
+  state.lseKeyStatus = config.lse_key_verified === false ? "unverified" : "ready";
+  state.lseConfigured = config.lse_configured && state.lseKeyStatus !== "unverified";
+  state.lsePrimaryMarket = config.lse_primary_market || "";
   // Hosted terminals have no local broker hub (a connection is a
   // subprocess on the user's own machine), so the picker hides the
   // broker section there rather than listing rows that cannot connect.
   state.hosted = !!config.hosted;
+  if (!state.hosted) exchangeBooks.setup();
+  if (!state.hosted && typeof depthMap !== "undefined") depthMap.setup();
   // Level 3 availability probe: needs the key flag above, so it lives in the
   // boot sequence rather than the rail's own top-level init.
   if (typeof l3Init === "function") try { l3Init(); } catch (e) { /* rail absent */ }
@@ -18133,6 +21641,9 @@ async function boot() {
   setupWindows(!!config.hosted);
   setupLseConnect();
   setupConnBar();
+  if (!state.hosted && sessionStorage.getItem("lse-show-feeds")) {
+    sessionStorage.removeItem("lse-show-feeds"); openConnScreen();
+  }
   setupLayouts();
 
   // The chart toolbar (symbol search, timeframes, chart type, indicator
@@ -18161,11 +21672,13 @@ async function boot() {
   } catch (e) { /* defaults below */ }
   state.activeIndicators = (shell && Array.isArray(shell.activeIndicators)
     ? shell.activeIndicators : [{ name: "sma" }])
+    .map(renamedIndicator)
     .filter((i) => i && state.indicatorSpecs.some((s) => s.name === i.name));
   // Stars survive a name that is momentarily unregistered (a broken user
   // file): keep the raw list, the renderer just won't show that row.
   state.favoriteIndicators = (shell && Array.isArray(shell.favoriteIndicators)
-    ? shell.favoriteIndicators : []).filter((n) => typeof n === "string");
+    ? shell.favoriteIndicators : []).filter((n) => typeof n === "string")
+    .map((n) => renamedIndicator({ name: n }).name);
   if (shell && shell.chartType) {
     state.chartType = shell.chartType;
     $("chart-type").value = shell.chartType;
@@ -18220,26 +21733,9 @@ async function boot() {
     // WORKSPACE is file writes + a PTY, both denied on the shared host.
     $("rail-workspace").classList.add("hidden");
     // The AI rail itself is hidden by setupAiPanel(hosted).
-    $("lse-keyline").classList.add("hidden");
     // No per-user keys on the shared site server, so no key manager either.
     $("conn-bar").classList.add("hidden");
   }
-  // Light/dark toggle. A full reload on switch is deliberate: the React
-  // islands (chart engine, calendar, manual backtest) read the html class
-  // and the shell CSS vars once at mount, so live retheming would need every
-  // island remounted; a reload restores the exact same view from the
-  // workspace state anyway. The boot script in index.html replays the choice
-  // before first paint.
-  const themeBtn = $("theme-toggle");
-  const isDarkTheme = () => document.documentElement.classList.contains("dark");
-  // Emoji shows the mode a click switches TO: sun offers light, moon offers
-  // dark (replaced the "Light"/"Dark" text label).
-  themeBtn.textContent = isDarkTheme() ? "☀️" : "🌙";
-  themeBtn.onclick = () => {
-    try { localStorage.setItem("lset-theme", isDarkTheme() ? "light" : "dark"); } catch (e) {}
-    location.reload();
-  };
-
   // At most 20 watchlist calls/minute; the demo broker separately budgets 30.
   // Render primes share the same gate, leaving headroom even on a 60/min key.
   setInterval(pollPrices, PRICE_POLL_INTERVAL_MS);
@@ -18255,18 +21751,31 @@ async function boot() {
   });
   $("symbol").addEventListener("change", (e) => pickTypedSymbol(e.target));
 
-  // Land on MARKETS: live LSE data when a key is set, otherwise the
-  // connect-key form. The rail handler owns that branch.
-  $("rail-markets").click();
-  // the header is drawn whole now: a Connections sheet may hang from it
+  // Loading the saved workspace may finish after the user has already opened a tab.
+  const destination = chosenView || lseWin.view;
+  const current = viewId();
+  const alreadyOpened = chosenView && (current === chosenView || current.startsWith(chosenView + "/"))
+    && (current !== "markets" || $("subrail").childElementCount > 0);
+  if (!alreadyOpened && !(destination && viewOpen(destination))) $("rail-markets").click();
   csLand();
-  // A window opened on a view (another monitor's window, a reload, the
-  // desktop app bringing its windows back) goes to it.
-  if (lseWin.view) {
-    try { viewOpen(lseWin.view); } catch (e) { /* stays on MARKETS */ }
-  }
 
-  // (The old ?ai=open deep link is gone: the AI rail is permanent now.)
+  if (!config.hosted) {
+    let linkQueue = Promise.resolve();
+    const openLink = (id) => {
+      linkQueue = linkQueue.then(async () => {
+        await state.providerReady;
+        const opened = await ChatCharts.restore(id);
+        status(`Opened saved chart ${opened.symbol} · ${opened.timeframe}`);
+      }).catch(err => { status(err.message); window.alert(err.message); });
+    };
+    window.lseShell?.chartLinks?.onOpen(openLink);
+    const openHash = () => {
+      const hit = /^#chart\/([a-f0-9]{64})$/.exec(location.hash);
+      if (hit) openLink(hit[1]);
+    };
+    window.addEventListener("hashchange",openHash);
+    openHash();
+  }
 }
 
 // Replay the saved assistant fold BEFORE first paint (this script tag is
@@ -18275,6 +21784,11 @@ async function boot() {
 try {
   if (localStorage.getItem("lset-air-collapsed") === "1")
     $("ai-rail").classList.add("collapsed");
+  // The width the user last dragged the rail to, as a share of the window (style.css holds the default).
+  // (Not on a folded rail: an inline width would beat the .collapsed rule; setCollapsed applies it on reopening.)
+  const railWidth = railWidthKept();
+  if (railWidth && !$("ai-rail").classList.contains("collapsed"))
+    $("ai-rail").style.width = railWidth;
 } catch (e) { /* storage disabled: start expanded */ }
 
 // (a boot that failed lands too: the Connections screen does not wait on it)
@@ -18896,7 +22410,7 @@ function acdShowOrdersTab() {
    window.__lseShell so the qty box, the broker routing and the result
    message stay the ticket's; the menu hands over only intent. */
 function tpxTradeInfo() {
-  if (!tpxVisible() || !tpx.acct) return { available: false };
+  if (isPersonalChart() || !tpxVisible() || !tpx.acct) return { available: false };
   const qty = parseFloat($("tpx-qty").value);
   // The sim engine deals limit and stop for every account, always. A broker
   // offers only what its handshake declares (SPEC 3): absent from
@@ -18924,12 +22438,45 @@ function tpxTradeInfo() {
            qty: qty > 0 ? qty : null, pendingTypes };
 }
 
+/* An exchange chart (CME:MNQZ6, NASDAQ:AAPL) is not itself something to
+   trade. Through a connected account the ticket trades its own instrument,
+   the one it names; only a ticket with no broker instrument behind it is
+   refused. (Until 2026-12-04 every order was refused while such a chart was
+   up, whatever the ticket showed: Buy on SLS under a CME chart answered
+   "Choose a broker instrument".) */
+function tpxNoBrokerInstrument() {
+  if (!(state.provider === "lse" && /^(?:CME|NASDAQ):/.test(state.symbol || ""))) return false;
+  const bs = $("tpx-bsym");
+  return !(tpbViaConnector() && bs && bs.value);
+}
+
+/* An order pressed ON the chart carries the chart's price, so it is placed
+   only on the chart's own instrument. With the ticket on another one (pinned,
+   or the account does not list what is charted) it is refused in words: a
+   limit read off a Nasdaq future's chart is not a price of the share in the
+   ticket. */
+function tpxChartApart() {
+  if (!tpbViaConnector()) return "";
+  const bs = $("tpx-bsym"), own = bs && bs.value, chart = activeGridSymbol() || state.symbol;
+  if (!own || !chart || tpbVenueOption(chart, [{ value: own }])) return "";
+  return `The chart is ${chart} and the ticket is on ${own}: order from the ticket, or chart ${own} to order on the chart.`;
+}
+
 async function tpxQuickOrder(side, otype, price, qty) {
+  const apart = tpxChartApart();
+  if (apart) { tpxSetMsg(apart, "err"); return; }
   if (!otype || otype === "market") return tpxOrder(side);
   return tpxPlacePending(side, otype, price, qty);
 }
 
 async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
+  if (isPersonalChart()) {
+    status("Choose a broker chart before placing an order.");
+    return;
+  }
+  if (tpxNoBrokerInstrument()) {
+    tpxSetMsg("Choose a broker instrument to place an order.", "err"); return;
+  }
   if (!(price > 0)) { tpxSay("no price at cursor", "err"); return; }
   // The menu's order form carries its own size; absent (older bundle, or a
   // future caller that has none) the ticket's box stays the answer.
@@ -19047,6 +22594,40 @@ function tpxVisible() {
   return !$("trade-panel").classList.contains("hidden");
 }
 
+function tpxSyncInstrumentContext() {
+  const note = $("tpx-instrument-context");
+  if (!note) return;
+  let text = "";
+  if (tpxVisible() && !$("ai-rail").classList.contains("collapsed")) {
+    const chart = activeGridSymbol() || state.symbol;
+    const order = tpbViaConnector()
+      ? (tpb.catalogBroker === tpb.broker ? tpbSpec()?.symbol : "") : state.symbol;
+    if (chart && order) {
+      const chartVenue = /^(CME|NASDAQ):(.+)$/i.exec(chart);
+      const orderVenue = /^(CME|NASDAQ):(.+)$/i.exec(order);
+      // One instrument under two spellings (SHEL.UK and SHEL.L, NASDAQ100.F
+      // and NQ.F) is the same instrument: no note.
+      const same = !(chartVenue && orderVenue && tpbBare(chartVenue[1]) !== tpbBare(orderVenue[1]))
+        && !!tpbVenueOption(chart, [{ value: orderVenue?.[2] || order }]);
+      if (!same) {
+        text = `Chart: ${chart} · Order: ${order}`;
+        // Why they differ, when the ticket has a say in it: it is pinned, or
+        // it follows and this account does not list what the chart shows.
+        if (tpbViaConnector()) {
+          const bs = $("tpx-bsym");
+          const listed = bs && bs.options ? [...bs.options] : null;
+          if (!tpbFollows()) text += " (pinned)";
+          else if (listed && listed.length && !tpbVenueOption(chart, listed)) {
+            text = `${chart} is not on this account's list. Order stays on ${order}.`;
+          }
+        }
+      }
+    }
+  }
+  note.hidden = !text;
+  if (note.textContent !== text) note.textContent = text;
+}
+
 function tpxSetMsg(text, cls) {
   const m = $("tpx-msg");
   m.textContent = text || "";
@@ -19067,14 +22648,11 @@ function tpxSetLogo(symbol, name) {
   const tile = $("tpx-logo");
   if (!tile) return;
   const sym = symbol || "";
-  let lg = state.logos[sym];
   const lseSpace = !tpbViaConnector() || tpb.broker === "lse-sim";
-  if (!lg && sym && lseSpace) {
-    if (state.logoFallback === null) loadLogoFallback();
-    lg = (state.logoFallback || {})[sym];
-  }
-  const dark = document.documentElement.classList.contains("dark");
-  const src = lg ? String(dark ? lg.dark : lg.light) : "";
+  if (lseSpace && sym && !state.logos[sym] && state.logoFallback === null) loadLogoFallback();
+  const map = state.logos[sym] || !lseSpace ? state.logos : (state.logoFallback || state.logos);
+  const ins = lseSpace ? (catalogInstrument(sym) || {symbol: sym, name}) : {symbol: sym, name};
+  const src = instrumentLogo(ins, map, document.documentElement.classList.contains("dark"), lseSpace);
   const cur = tile.querySelector("img");
   if (src && cur && cur.getAttribute("src") === src) return; // same art, no churn
   if (cur) cur.remove();
@@ -19162,6 +22740,13 @@ async function readResult(r) {
 }
 
 async function tpxOrder(side, again, fresh) {
+  if (isPersonalChart()) {
+    status("Choose a broker chart before placing an order.");
+    return;
+  }
+  if (tpxNoBrokerInstrument()) {
+    tpxSetMsg("Choose a broker instrument to place an order.", "err"); return;
+  }
   // One order at a time from the ticket: Buy and Sell are held from the
   // press until its answer is in, so a second press while one is out (or
   // the chart's menu meanwhile) is not a second order.
@@ -19486,6 +23071,13 @@ async function tpxAskAgain() {
    The broker may yet carry out the first, so the first stays held, its
    warning on the line, until its own answer. */
 async function tpxPlaceNew() {
+  if (isPersonalChart()) {
+    status("Choose a broker chart before placing an order.");
+    return;
+  }
+  if (tpxNoBrokerInstrument()) {
+    tpxSetMsg("Choose a broker instrument to place an order.", "err"); return;
+  }
   const mine = tpxHeldFor(tpb.broker).filter((h) => !h.waiting);
   const h = mine[mine.length - 1];
   if (!h || !h.stillUnknown || (h.kind !== "order" && h.kind !== "pending") || tpx.placing) return;
@@ -19911,6 +23503,181 @@ function tpbBare(x) {
   return String(x || "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
 }
 
+/* The venue's spelling of what the chart shows. One instrument is written
+   three ways here: the chart's (the site's: SHEL.UK, RY.CA, NASDAQ100.F), the
+   spellings saved before the registry switch (NQ.F), and a venue's own (the
+   demo account lists London shares as SHEL.L and Toronto's as RY.TO).
+   Letters alone are compared first, as every broker match here is. An
+   exchange suffix is exchanged only for its known twin and then compared
+   whole, so SHEL.UK finds SHEL.L and never a symbol that merely strips to
+   the same letters. Nothing is guessed across asset classes. The ticket
+   followed by letters alone until 2026-12-04, so a London share on the chart
+   left it on whatever it showed before (EUR/USD under a Shell chart). */
+const TPB_SUFFIX_TWINS = Object.freeze({ UK: "L", L: "UK", CA: "TO", TO: "CA" });
+function tpbVenueOption(symbol, options) {
+  let s = String(symbol || "");
+  if (!s) return null;
+  // An exchange chart (CME:MNQZ6, NASDAQ:AAPL) names its instrument after the
+  // exchange. A CME contract is first looked for as itself (a futures broker
+  // lists ESZ6), then as its product's future the way an account lists it
+  // (ESZ6 is ES.F, which is also SP500.F): the month and year are the
+  // contract's, the letters before them the product's.
+  const names = [];
+  const venue = /^(CME|NASDAQ):(.+)$/i.exec(s);
+  if (venue) {
+    s = venue[2];
+    const contract = venue[1].toUpperCase() === "CME" && /^([A-Z0-9]{1,5}?)[FGHJKMNQUVXZ]\d{1,2}$/.exec(s.toUpperCase());
+    if (contract) { names.push(s); s = contract[1] + ".F"; }
+  }
+  names.push(s);
+  if (LSE_SAVED_SYMBOLS[s]) names.push(LSE_SAVED_SYMBOLS[s]);
+  for (const [saved, now] of Object.entries(LSE_SAVED_SYMBOLS)) if (now === s) names.push(saved);
+  for (const name of names) {
+    const want = tpbBare(name);
+    const hit = want && options.find((o) => tpbBare(o.value) === want);
+    if (hit) return hit;
+  }
+  const m = /^(.+)\.([A-Za-z]{1,3})$/.exec(s);
+  const twin = m && TPB_SUFFIX_TWINS[m[2].toUpperCase()];
+  if (!twin) return null;
+  const whole = (m[1] + "." + twin).toUpperCase();
+  return options.find((o) => String(o.value || "").toUpperCase() === whole) || null;
+}
+
+/* The ticket's list by class, and its search. A venue names each instrument's
+   class its own way ("forex", "FX", "stock", "Shares"); the words shown are
+   ours, and what is not known keeps the venue's word. */
+const TPB_CLASSES = Object.freeze([["Forex", /^(?:fx|forex|currenc)/i], ["Indices", /^ind(?:ex|ices)/i],
+  ["Commodities", /^(?:commodit|metal|energy)/i], ["Futures", /^future/i], ["Crypto", /^crypto/i],
+  ["Stocks", /^(?:stock|share|equit)/i], ["ETFs", /^etf/i], ["Rates and bonds", /^(?:interest|bond|rate)/i]]);
+function tpbClassName(cls) {
+  const c = String(cls || "").replace(/_/g, " ").trim();
+  if (!c) return "Other";
+  const hit = TPB_CLASSES.find(([, re]) => re.test(c));
+  return hit ? hit[0] : c[0].toUpperCase() + c.slice(1);
+}
+function tpbClassRank(name) {
+  const i = TPB_CLASSES.findIndex(([n]) => n === name);
+  return i < 0 ? TPB_CLASSES.length : i;
+}
+/* What the box finds for the words typed: a symbol that begins with them,
+   then one that holds them, then a name that holds them; at most `limit`,
+   kept in the classes' order. Letters alone are compared, as everywhere on
+   the ticket (eurusd finds EUR/USD). */
+function tpbSearch(words, catalog, limit = 40) {
+  const q = tpbBare(words), text = String(words || "").trim().toLowerCase();
+  if (!q && !text) return [];
+  const found = [];
+  for (const s of catalog || []) {
+    const sym = tpbBare(s.symbol), name = String(s.name || "").toLowerCase();
+    const rank = q && sym === q ? 0 : q && sym.startsWith(q) ? 1 : q && sym.includes(q) ? 2 : text.length > 1 && name.includes(text) ? 3 : -1;
+    if (rank >= 0) found.push({ rank, cls: tpbClassName(s.asset_class), symbol: s.symbol, name: s.name && s.name !== s.symbol ? s.name : "" });
+  }
+  found.sort((a, b) => (a.rank - b.rank) || (tpbClassRank(a.cls) - tpbClassRank(b.cls)) || a.symbol.length - b.symbol.length || a.symbol.localeCompare(b.symbol));
+  return found.slice(0, limit);
+}
+function tpbSearchPick(symbol) {
+  const bs = $("tpx-bsym"), box = $("tpx-bsearch"), list = $("tpx-bresults");
+  if (list) { list.classList.add("hidden"); list.replaceChildren(); }
+  if (box) box.value = "";
+  if (!bs || ![...bs.options].some((o) => o.value === symbol)) return;
+  if (bs.value === symbol) return;
+  bs.value = symbol;
+  tpbInstrumentChanged();
+}
+function tpbSearchPaint() {
+  const box = $("tpx-bsearch"), list = $("tpx-bresults");
+  if (!box || !list) return;
+  const found = tpbSearch(box.value, tpb.catalog);
+  list.replaceChildren();
+  list.classList.toggle("hidden", !box.value.trim());
+  if (!box.value.trim()) return;
+  if (!found.length) {
+    const none = document.createElement("div"); none.className = "tpx-bnone";
+    none.textContent = "Nothing on this account matches. The list below holds everything it deals.";
+    list.append(none); return;
+  }
+  let cls = "";
+  found.forEach((f, i) => {
+    if (f.cls !== cls) { cls = f.cls; const h = document.createElement("div"); h.className = "tpx-bclass"; h.textContent = cls; list.append(h); }
+    const row = document.createElement("button"); row.type = "button"; row.className = "tpx-brow" + (i === 0 ? " first" : "");
+    row.dataset.symbol = f.symbol;
+    const sym = document.createElement("strong"); sym.textContent = f.symbol;
+    const name = document.createElement("span"); name.textContent = f.name;
+    row.append(sym, name);
+    // mousedown, not click: the box's blur closes the list before a click lands
+    row.onmousedown = (ev) => { ev.preventDefault(); tpbSearchPick(f.symbol); };
+    list.append(row);
+  });
+}
+function tpbSearchSetup() {
+  const box = $("tpx-bsearch"), list = $("tpx-bresults");
+  if (!box || !list || box.dataset.wired) return;
+  box.dataset.wired = "1";
+  box.oninput = tpbSearchPaint;
+  box.onfocus = tpbSearchPaint;
+  box.onblur = () => { list.classList.add("hidden"); };
+  box.onkeydown = (ev) => {
+    if (ev.key === "Enter") { const first = list.querySelector(".tpx-brow"); if (first) { ev.preventDefault(); tpbSearchPick(first.dataset.symbol); } }
+    else if (ev.key === "Escape") { box.value = ""; list.classList.add("hidden"); box.blur(); }
+  };
+}
+
+/* Follow chart or Pinned: whether a symbol picked for the chart moves the
+   ticket too. Following is how it always behaved; Pinned keeps the ticket on
+   the instrument it shows whatever is charted (a trade managed on one
+   instrument while others are looked at). The choice is kept between starts,
+   and so is the pinned instrument, per broker. */
+const TPB_FOLLOW_KEY = "lse.ticket.follow";
+const TPB_PINNED_KEY = "lse.ticket.pinned";
+function tpbFollows() {
+  if (tpb.follow == null) {
+    let kept = null;
+    try { kept = localStorage.getItem(TPB_FOLLOW_KEY); } catch (e) { kept = null; }
+    tpb.follow = kept !== "pinned";
+  }
+  return tpb.follow;
+}
+function tpbSetFollow(on) {
+  tpb.follow = !!on;
+  try { localStorage.setItem(TPB_FOLLOW_KEY, tpb.follow ? "follow" : "pinned"); } catch (e) { /* no store: this window only */ }
+  tpbRememberPinned();
+  tpbSyncFollowButton();
+  // Turned on, the ticket goes to what the chart shows now, not at the next pick.
+  if (tpb.follow) tpbFollowChart(activeGridSymbol() || state.symbol);
+  else tpxSyncInstrumentContext();
+}
+function tpbSyncFollowButton() {
+  // A tick box whose words never change: ticked, the ticket follows the
+  // chart; clear, it is pinned. (It was a button that read "Follow chart"
+  // while following and "Pinned" while not: pressed to make it follow, it
+  // pinned, 2026-12-04.)
+  const b = $("tpx-follow"), wrap = $("tpx-follow-wrap");
+  if (!b) return;
+  const on = tpbFollows();
+  if (wrap) wrap.classList.toggle("hidden", !tpbViaConnector());
+  b.checked = on;
+  if (wrap) wrap.title = on
+    ? "Ticked: the ticket changes with the chart's symbol. Clear it to pin the ticket to this instrument."
+    : "Clear: the ticket stays on this instrument whatever the chart shows. Tick it to follow the chart.";
+}
+/* The pinned instrument outlives a reload: without this a pinned ticket came
+   back on the list's first row. Kept only while pinned, with its broker. */
+function tpbRememberPinned() {
+  try {
+    if (tpbFollows() || !tpbViaConnector()) { localStorage.removeItem(TPB_PINNED_KEY); return; }
+    const bs = $("tpx-bsym");
+    if (bs && bs.value) localStorage.setItem(TPB_PINNED_KEY, JSON.stringify({ broker: tpb.broker, symbol: bs.value }));
+  } catch (e) { /* no store: nothing kept */ }
+}
+function tpbPinnedFor(broker) {
+  if (tpbFollows()) return "";
+  try {
+    const kept = JSON.parse(localStorage.getItem(TPB_PINNED_KEY) || "null");
+    return kept && kept.broker === broker && typeof kept.symbol === "string" ? kept.symbol : "";
+  } catch (e) { return ""; }
+}
+
 // The connected broker's declared capabilities (SPEC 3), from its status row.
 // {} until connected or when the row is stale, which reads as "cannot",
 // never as "can": a feature offered on a guess ends as a broker error.
@@ -19996,6 +23763,8 @@ async function tpbSetup() {
     } catch (e) { /* hub unavailable: sim-only ticket */ }
     sel.onchange = () => tpbSwitch(sel.value);
     $("tpx-bsym").onchange = () => tpbInstrumentChanged();
+    if ($("tpx-follow")) $("tpx-follow").onchange = () => tpbSetFollow($("tpx-follow").checked);
+    tpbSearchSetup();
     // The engine's record of this window's requests (tpxLoadHeld), read
     // before the ticket chooses its broker: a request still out, or whose
     // answer was lost, decides where it opens.
@@ -20082,15 +23851,10 @@ function tpbSourceName() {
   return (state.providers || []).some((p) => p.name === name) ? name : "";
 }
 
-/* Put the sidebar on the venue the ticket trades, so its pairs are browsed the
-   way every other pair list is: folders per asset class, revealed in chunks as
-   you scroll, live prices, click to chart. Called from the ticket's instrument
-   row. */
+/* Reveal the ticket broker's group without changing the chart source. */
 function tpbBrowseVenue() {
   const src = tpbSourceName();
-  if (!src) return;                       // no source: the select is still shown
-  if (state.provider === src) return;
-  enterLiveSource(src);
+  if (src && typeof personalMarkets !== "undefined") personalMarkets.openSidebar(src);
 }
 
 /* The instrument dropdown carries the venue's whole catalog and stays on for
@@ -20102,9 +23866,10 @@ function tpbSyncBsymVisibility() {
   const bs = $("tpx-bsym");
   if (!bs) return;
   bs.classList.toggle("hidden", !tpbViaConnector());
+  tpbSyncFollowButton();
   const row = $("tpx-symrow");
   if (row) {
-    const browsable = !!tpbSourceName() && state.provider !== tpbSourceName();
+    const browsable = !BUILT_IN_BROKERS.has(tpb.broker) && !!tpbSourceName();
     row.classList.toggle("tpx-browse", browsable);
     row.title = browsable
       ? "Browse this venue's pairs in the sidebar"
@@ -20267,10 +24032,12 @@ function tpbFollowChart(symbol) {
   if (!tpbViaConnector()) return;
   const bs = $("tpx-bsym");
   if (!bs) return;
-  const want = tpbBare(symbol);
-  if (!want || tpbBare(bs.value) === want) return;
-  const hit = [...bs.options].find((o) => tpbBare(o.value) === want);
-  if (!hit) return;
+  // Pinned: the ticket keeps its instrument; only its note changes.
+  if (!tpbFollows()) { tpxSyncInstrumentContext(); return; }
+  // The venue's own spelling of the picked symbol (tpbVenueOption). One it
+  // does not list leaves the ticket where it is, and the note says so.
+  const hit = tpbVenueOption(symbol, [...bs.options]);
+  if (!hit || hit.value === bs.value) { tpxSyncInstrumentContext(); return; }
   bs.value = hit.value;
   tpbInstrumentChanged();
 }
@@ -20284,6 +24051,7 @@ function tpbInstrumentChanged() {
   // (A request still held is about the account, not the instrument: its
   // warning stays, tpxSay.)
   tpxSay("", "");
+  tpbRememberPinned();
   tpbSubscribe(); tpbUpdateQuote(); tpbRefreshPositions();
 }
 
@@ -20399,6 +24167,8 @@ async function tpbAwaitBrokerLogin(broker) {
 async function tpbSwitch(broker) {
   tpbStop();
   tpb.broker = broker;
+  tpb.catalogBroker = null;
+  tpxSyncInstrumentContext();
   // a refusal for another account was about the connection before this one
   // (Switch back goes through here too)
   tpx.otherAccount = null;
@@ -20445,20 +24215,41 @@ async function tpbSwitch(broker) {
     r = await fetch(`/api/broker/catalog?broker=${encodeURIComponent(broker)}`);
     if (!r.ok) throw new Error("catalog unavailable");
     tpb.catalog = await r.json();
+    tpb.catalogBroker = broker;
     const bs = $("tpx-bsym");
     bs.innerHTML = "";
     // Preselect the broker's spelling of the charted symbol. Brokers write the
     // same instrument differently ("EURUSD", "EUR/USD", "EUR_USD"), so the
     // comparison strips the separators rather than assuming one house style;
     // stripping only "/" matched brokers who use it and nobody else.
-    const bare = (x) => String(x || "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
-    const want = bare(state.symbol);
+    // Since 2026-12-04 by tpbVenueOption, which also knows the exchange
+    // suffixes and the saved spellings: after a reload on a London share or
+    // on NASDAQ100.F the ticket used to open on the list's first row. A
+    // pinned ticket opens on the instrument it was pinned to.
+    // In groups by what the venue calls each instrument (its asset class),
+    // the classes in the order below and the rest after them, each by
+    // symbol: 4,000 names in one run of the alphabet was a list nobody
+    // could use (2026-12-04). The search box above it reads the same list.
+    const groups = new Map();
     for (const s of tpb.catalog) {
-      const o = document.createElement("option");
-      o.value = s.symbol; o.textContent = s.symbol;
-      if (bare(s.symbol) === want) o.selected = true;
-      bs.appendChild(o);
+      const k = tpbClassName(s.asset_class);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(s);
     }
+    const order = [...groups.keys()].sort((a, b) => (tpbClassRank(a) - tpbClassRank(b)) || a.localeCompare(b));
+    for (const k of order) {
+      const g = groups.size > 1 ? document.createElement("optgroup") : bs;
+      if (groups.size > 1) { g.label = `${k} (${groups.get(k).length})`; bs.appendChild(g); }
+      for (const s of groups.get(k).sort((a, b) => String(a.symbol).localeCompare(String(b.symbol)))) {
+        const o = document.createElement("option");
+        o.value = s.symbol; o.textContent = s.symbol;
+        g.appendChild(o);
+      }
+    }
+    const pinned = tpbPinnedFor(broker);
+    const opens = (pinned && [...bs.options].find((o) => o.value === pinned))
+      || tpbVenueOption(state.symbol, [...bs.options]);
+    if (opens) bs.value = opens.value;
     tpxSay("", "");   // a request of this broker still held is said again
     // Connecting is what registers the venue as a data source, so the ticket
     // cannot know whether the sidebar can list its pairs until the provider
@@ -20498,6 +24289,7 @@ async function tpbSwitch(broker) {
       if (bl.ok) brokerPicker.rows = await bl.json();
     } catch (e2) { /* the slug is a fine fallback */ }
     renderConnBar();
+    if (state.provider !== "userdata") renderWatchlist();
     if (tpx.sync) tpx.sync();   // a connected broker shows the ticket (see sync)
     return { ok: true };
   } catch (e) {
@@ -20529,6 +24321,7 @@ async function tpbSwitch(broker) {
 
 function tpbUpdateQuote() {
   const spec = tpbSpec();
+  tpxSyncInstrumentContext();
   $("tpx-sym").textContent = spec ? spec.symbol : "–";
   $("tpx-name").textContent = spec && spec.name ? spec.name : "";
   tpxSetLogo(spec ? spec.symbol : "", spec && spec.name);
@@ -20823,9 +24616,10 @@ function setupTradePanel() {
     const viaBroker = tpbViaConnector() && (brokerPicker.rows || []).some(
       (b) => b.broker === tpb.broker && b.connected);
     const markets = $("rail-markets").classList.contains("active")
-      && (!!state.lseConfigured || viaBroker)
+      && !isPersonalChart() && (!!state.lseConfigured || viaBroker)
       && !$("charts").classList.contains("hidden");
     $("trade-panel").classList.toggle("hidden", !markets);
+    tpxSyncInstrumentContext();
     $("rw-stack").classList.toggle("hidden", !markets);
     $("acct-dock").classList.toggle("hidden", !markets);
     if (markets && !tpx.timer) {
@@ -21096,8 +24890,7 @@ async function rwPaintEcon(body) {
   const start = d0.toISOString().slice(0, 10);
   const end = new Date(d0.getTime() + 3 * 86400000).toISOString().slice(0, 10);
   const r = await fetch(`/api/economic-calendar?start=${start}&end=${end}&order=asc&limit=200`);
-  if (r.status === 409) { body.textContent = "add your free LSE key to load the calendar"; return; }
-  if (!r.ok) { body.textContent = "calendar unavailable"; return; }
+  if (!r.ok) { body.textContent = lseDataFailure(r.status, "the calendar", "economic data"); return; }
   const rows = await r.json();
   const now = Date.now();
   // The releases just past stay visible above the queue: the number that
@@ -21125,8 +24918,7 @@ async function rwPaintEcon(body) {
 async function rwPaintOpts(body) {
   if (!rw.undList) {
     const r = await fetch("/api/options/underlyings");
-    if (r.status === 409) { body.textContent = "add your free LSE key to load options"; return; }
-    if (!r.ok) { body.textContent = "options unavailable"; return; }
+    if (!r.ok) { body.textContent = lseDataFailure(r.status, "option symbols", "Options"); return; }
     const l = await r.json();
     rw.undList = new Set((Array.isArray(l) ? l : []).map((u) =>
       String(u.symbol || u.underlying || u).toUpperCase()));
@@ -21141,7 +24933,7 @@ async function rwPaintOpts(body) {
     // One full-chain read to learn the nearest expiry; the poll then stays
     // on that expiry's slice, which is a fraction of the size.
     const r = await fetch(`/api/options/chain?underlying=${encodeURIComponent(sym)}&limit=5000`);
-    if (!r.ok) { body.textContent = "chain unavailable"; return; }
+    if (!r.ok) { body.textContent = lseDataFailure(r.status, "the option chain", "Options"); return; }
     const all = await r.json();
     const fut = all.filter((c) => c.dte >= 0);
     if (!fut.length) { body.textContent = "no listed expiries"; return; }
@@ -21149,7 +24941,7 @@ async function rwPaintOpts(body) {
   }
   const r = await fetch(`/api/options/chain?underlying=${encodeURIComponent(sym)}` +
                         `&expiry=${encodeURIComponent(rw.optExpiry)}&limit=5000`);
-  if (!r.ok) { body.textContent = "chain unavailable"; return; }
+  if (!r.ok) { body.textContent = lseDataFailure(r.status, "the option chain", "Options"); return; }
   const rows = await r.json();
   if (!rows.length) { rw.optExpiry = null; body.textContent = "no contracts"; return; }
   const px = rows[0].underlying_price;
@@ -21614,17 +25406,17 @@ async function scrRefresh(first) {
   let d;
   try {
     const r = await fetch("/api/screener?provider=lse");
-    if (r.status === 409) {
-      scrStatus("The screener needs the LSE key. Set it under MY DATA > LSE.");
+    if (!r.ok) {
+      if (first || !scrState.rows.length) scrStatus(lseDataFailure(r.status, "the screener", "Screener"));
       return;
     }
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     d = await r.json();
+    if (!Array.isArray(d?.data)) throw new Error("Invalid screener snapshot");
   } catch (e) {
-    if (first) scrStatus(`Screener unavailable: ${e.message || e}`);
+    if (first || !scrState.rows.length) scrStatus(lseDataFailure(0, "the screener", "Screener"));
     return; // keep showing the last snapshot on refresh failures
   }
-  scrStatus(null);
+  scrStatus(d.data?.length ? null : "No instruments are available in this screener snapshot.");
   scrState.columns = d.columns || [];
   if (scrState.hover && scrState.rows.length) {
     // Never resort under the pointer: hold the fresh rows until it leaves.

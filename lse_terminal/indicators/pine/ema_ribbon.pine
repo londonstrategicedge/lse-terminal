@@ -1,0 +1,7 @@
+//@version=6
+indicator("EMA Ribbon", overlay = true)
+plot(ta.ema(close, 8), "ema8", color = #38bdf8, linewidth = 2)
+plot(ta.ema(close, 13), "ema13", color = #fbbf24, linewidth = 2)
+plot(ta.ema(close, 21), "ema21", color = #c084fc, linewidth = 2)
+plot(ta.ema(close, 34), "ema34", color = #34d399, linewidth = 2)
+plot(ta.ema(close, 55), "ema55", color = #fb7185, linewidth = 2)

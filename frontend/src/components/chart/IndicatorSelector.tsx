@@ -1,9 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useAuth } from "@/contexts/AuthContext";
-import { api } from "@/lib/api";
-import LoginModal from "@/components/auth/LoginModal";
-import MiniBrueEditor from "./MiniBrueEditor";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -23,7 +19,6 @@ import {
     ChevronDown,
     ChevronUp,
     Zap,
-    Code2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { IndicatorConfig } from "./IndicatorSettings";
@@ -31,7 +26,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useUserPref } from '@/hooks/useUserPref';
 
 // Indicator category definitions
-type IndicatorCategory = 'favorites' | 'my_scripts' | 'trend' | 'oscillators' | 'volatility' | 'volume' | 'support' | 'statistics';
+type IndicatorCategory = 'favorites' | 'trend' | 'oscillators' | 'volatility' | 'volume' | 'support' | 'statistics';
 
 interface IndicatorMeta {
     key: string;
@@ -167,7 +162,6 @@ const INDICATORS: IndicatorMeta[] = [
 
 const CATEGORY_CONFIG: Record<IndicatorCategory, { label: string; icon: React.ElementType; color: string; bgColor: string }> = {
     favorites: { label: 'Favorites', icon: Star, color: 'text-yellow-500', bgColor: 'bg-yellow-500' },
-    my_scripts: { label: 'My Scripts', icon: Code2, color: 'text-indigo-500', bgColor: 'bg-indigo-500' },
     trend: { label: 'Trend', icon: TrendingUp, color: 'text-emerald-500', bgColor: 'bg-emerald-500' },
     oscillators: { label: 'Oscillators', icon: Activity, color: 'text-blue-500', bgColor: 'bg-blue-500' },
     volatility: { label: 'Volatility', icon: Waves, color: 'text-purple-500', bgColor: 'bg-purple-500' },
@@ -257,29 +251,6 @@ export default function IndicatorSelector({
     // chart_settings.settings.preferences.indicatorFavorites.
     const [favoritesArray, setFavoritesArray] = useUserPref<string[]>('preferences.indicatorFavorites', []);
     const favorites = useMemo(() => new Set(favoritesArray), [favoritesArray]);
-    const [showLoginForFavorites, setShowLoginForFavorites] = useState(false);
-    const [miniEditorOpen, setMiniEditorOpen] = useState(false);
-    const { user } = useAuth();
-    const [brueScripts, setBrueScripts] = useState<{ id: string; name: string; code: string }[]>([]);
-
-    // Fetch custom Brue scripts on open
-    const loadBrueScripts = useCallback(() => {
-        if (user) {
-            api.getBrueScripts().then(scripts => {
-                setBrueScripts(scripts.map(s => ({
-                    id: s.id,
-                    name: s.name,
-                    code: s.script_code
-                })));
-            }).catch(e => console.error("Failed to load brue scripts:", e));
-        }
-    }, [user]);
-
-    useEffect(() => {
-        if (open) {
-            loadBrueScripts();
-        }
-    }, [open, loadBrueScripts]);
 
     // Save favorites to localStorage
     // Persistence is handled by useUserPref above; no manual sync needed.
@@ -302,10 +273,6 @@ export default function IndicatorSelector({
 
     // Check if indicator is enabled
     const isEnabled = useCallback((key: string): boolean => {
-        if (key.startsWith('brue_')) {
-            const scriptId = key.replace('brue_', '');
-            return !!config.customBrueScripts?.[scriptId]?.enabled;
-        }
         const indicator = config[key as keyof IndicatorConfig];
         if (!indicator) return false;
         if (typeof indicator === 'object' && 'enabled' in indicator) {
@@ -317,45 +284,13 @@ export default function IndicatorSelector({
     // Toggle indicator on/off (instant apply); max 20 per chart
     const MAX_INDICATORS = 20;
     const toggleIndicator = useCallback((key: string) => {
-        if (key.startsWith('brue_')) {
-            const scriptId = key.replace('brue_', '');
-            const scriptData = brueScripts.find(s => s.id === scriptId);
-            if (!scriptData) return;
-            
-            const currentScripts = config.customBrueScripts || {};
-            const isCurrentlyEnabled = !!currentScripts[scriptId]?.enabled;
-            
-            // Enforce max indicator limit
-            if (!isCurrentlyEnabled) {
-                const activeCount = Object.values(config).filter(
-                    (v: any) => v && typeof v === 'object' && 'enabled' in v && v.enabled
-                ).length + Object.values(currentScripts).filter(s => s.enabled).length;
-                if (activeCount >= MAX_INDICATORS) return;
-            }
-            
-            const newConfig = {
-                ...config,
-                customBrueScripts: {
-                    ...currentScripts,
-                    [scriptId]: {
-                        ...currentScripts[scriptId],
-                        enabled: !isCurrentlyEnabled,
-                        name: scriptData.name,
-                        code: scriptData.code
-                    }
-                }
-            };
-            onConfigChange(newConfig);
-            return;
-        }
-
         const indicator = config[key as keyof IndicatorConfig];
         if (indicator && typeof indicator === 'object' && 'enabled' in indicator) {
             // Enforce max indicator limit when enabling
             if (!indicator.enabled) {
                 const activeCount = Object.values(config).filter(
                     (v: any) => v && typeof v === 'object' && 'enabled' in v && v.enabled
-                ).length + Object.values(config.customBrueScripts || {}).filter(s => s.enabled).length;
+                ).length;
                 if (activeCount >= MAX_INDICATORS) return;
             }
             const newConfig = {
@@ -373,11 +308,10 @@ export default function IndicatorSelector({
             };
             onConfigChange(newConfig);
         }
-    }, [config, onConfigChange, brueScripts]);
+    }, [config, onConfigChange]);
 
     // Update a specific parameter for an indicator
     const updateIndicatorParam = useCallback((key: string, param: string, value: number) => {
-        if (key.startsWith('brue_')) return; // No custom params for Brue scripts yet in UI
         const indicator = config[key as keyof IndicatorConfig];
         if (indicator && typeof indicator === 'object') {
             const newConfig = {
@@ -388,12 +322,8 @@ export default function IndicatorSelector({
         }
     }, [config, onConfigChange]);
 
-    // Toggle favorite (auth-gated)
+    // Favorites are saved in the local workspace.
     const toggleFavorite = useCallback((key: string) => {
-        if (!user) {
-            setShowLoginForFavorites(true);
-            return;
-        }
         setFavoritesArray(prev => {
             const next = new Set(prev);
             if (next.has(key)) {
@@ -403,19 +333,10 @@ export default function IndicatorSelector({
             }
             return [...next];
         });
-    }, [user]);
+    }, [setFavoritesArray]);
 
     // All combined indicators list
-    const allIndicators = useMemo(() => {
-        const custom: IndicatorMeta[] = brueScripts.map(s => ({
-            key: `brue_${s.id}`,
-            name: s.name,
-            shortName: s.name.substring(0, 4),
-            category: 'my_scripts',
-            description: 'Custom Brue Script'
-        }));
-        return [...custom, ...INDICATORS];
-    }, [brueScripts]);
+    const allIndicators = INDICATORS;
 
     // Filter indicators
     const filteredIndicators = useMemo(() => {
@@ -455,18 +376,15 @@ export default function IndicatorSelector({
     }, [favorites, allIndicators]);
 
     // Categories to show (only show favorites if there are any).
-    // my_scripts goes at the bottom of the sidebar: built-in categories first, then user scripts.
     const visibleCategories = useMemo(() => {
         const categories: (IndicatorCategory | 'all')[] = ['all'];
         if (favorites.size > 0) categories.push('favorites');
         categories.push('trend', 'oscillators', 'volatility', 'volume', 'support', 'statistics');
-        if (user && brueScripts.length > 0) categories.push('my_scripts');
         return categories;
-    }, [favorites.size, user, brueScripts.length]);
+    }, [favorites.size]);
 
     // Render inline settings for an indicator
     const renderInlineSettings = (key: string) => {
-        if (key.startsWith('brue_')) return null; // No UI parameters yet for Brue scripts
         const indicator = config[key as keyof IndicatorConfig];
         if (!indicator || typeof indicator !== 'object') return null;
 
@@ -1084,19 +1002,6 @@ export default function IndicatorSelector({
                     </div>
                 </DialogContent>
             </Dialog>
-            <LoginModal
-                open={showLoginForFavorites}
-                onOpenChange={setShowLoginForFavorites}
-                message="Sign in to save your favorite indicators and sync them across devices."
-            />
-            <MiniBrueEditor
-                open={miniEditorOpen}
-                onOpenChange={setMiniEditorOpen}
-                config={config}
-                onConfigChange={onConfigChange}
-                onSaved={loadBrueScripts}
-                savedScripts={brueScripts}
-            />
         </>
     );
 }

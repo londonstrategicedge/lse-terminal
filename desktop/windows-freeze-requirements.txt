@@ -1,0 +1,9 @@
+# Pin the security-sensitive Python inputs to the Windows sidecar freeze.
+# Install these into the selected build environment before invoking PyInstaller.
+async-rithmic==1.6.6
+cryptography==50.0.0
+filelock==4.2.1
+pip==26.3
+protobuf==5.29.6
+pypdf==6.21.4
+setuptools==84.1.0

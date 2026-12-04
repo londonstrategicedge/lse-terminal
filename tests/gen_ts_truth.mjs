@@ -1,15 +1,21 @@
-// Regenerates tests/data/ts_truth.json: the reference chart library's
-// output for every indicator on the shared fixture, used by
-// test_indicator_parity.py. Run from the repo root:
-//   frontend/node_modules/.bin/esbuild frontend/src/lib/indicators.ts \
-//     --bundle --format=esm --outfile=/tmp/lse_ts_indicators.mjs
-//   node tests/gen_ts_truth.mjs
-// The reference chart library is kept only as the historical baseline for this
-// parity check; the live library is lse_terminal/indicators (Python).
+// Regenerate tests/data/ts_truth.json with: node tests/gen_ts_truth.mjs
+// The TypeScript calculations are used by the browser charts and manual
+// backtest. lse_terminal/indicators is the Python engine library.
 import { readFileSync, writeFileSync } from 'node:fs';
-import * as I from '/tmp/lse_ts_indicators.mjs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
-const here = new URL('.', import.meta.url).pathname;
+const frontendRequire = createRequire(new URL('../frontend/package.json', import.meta.url));
+const { build } = frontendRequire('esbuild');
+const { outputFiles } = await build({
+  entryPoints: [fileURLToPath(new URL('../frontend/src/lib/indicators.ts', import.meta.url))],
+  bundle: true,
+  format: 'esm',
+  write: false,
+});
+const I = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+
+const here = fileURLToPath(new URL('.', import.meta.url));
 const csv = readFileSync(here + 'data/candles_fixture.csv', 'utf8')
   .trim().split('\n').slice(1).map(l => l.split(',').map(Number));
 const ts = csv.map(r => r[0] * 1000);

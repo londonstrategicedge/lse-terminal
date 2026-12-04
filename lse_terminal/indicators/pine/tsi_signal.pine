@@ -1,0 +1,11 @@
+//@version=6
+indicator("TSI with Signal", overlay = false)
+// True Strength Index: the change of the close, smoothed twice, over its own size smoothed twice.
+m = nz(ta.change(close))
+ds = ta.ema(ta.ema(m, 25), 13)
+ads = ta.ema(ta.ema(math.abs(m), 25), 13)
+tsi = ads == 0 ? na : 100 * ds / ads
+plot(tsi, "tsi", color = #38bdf8, linewidth = 2)
+// the signal is averaged over a zero where the TSI has no value yet, so that it starts with it
+plot(ta.ema(nz(tsi), 13), "signal", color = #fbbf24, linewidth = 2)
+hline(0, "Zero", color = color.gray, linestyle = hline.style_dashed)

@@ -79,11 +79,13 @@ export const unknownAnswer = (cid, detail = LOST) => ({ status: 400, body: { det
 // Every function of the ticket, the dock and the connection that these tests
 // drive, loaded for real; the rest of the page stubbed, recorded.
 export const TICKET_FNS = ['readResult', 'tpxSetMsg', 'tpbSpec', 'tpbPlainReason', 'tpbNotArmedText',
-  'brokerIdentity', 'brokerDisplayName', 'tpxOrder', 'tpxPlacing', 'tpxOnePress', 'tpxNewClientId',
+  'brokerIdentity', 'brokerDisplayName', 'isPersonalChart', 'tpxOrder', 'tpxPlacing', 'tpxOnePress', 'tpxNewClientId',
   'tpxSameOrder', 'tpxHeldText', 'tpxHeldFor', 'tpxHold', 'tpxShowHeld', 'tpxHeldDone', 'tpxRenderAgain',
   'tpxAskAgain', 'tpbOrder', 'tpxOnce', 'acdSend', 'acdClosePart', 'acdCloseFull', 'acdCancelOrder',
   'tpxPlacePending', 'tpxQuickOrder', 'acdModifyFromChart', 'tpbInstrumentChanged', 'tpbSubscribe',
-  'tpbSubscribeOnce', 'tpbSwitch', 'tpbStop', 'tpbViaConnector', 'tpbAwaitBrokerLogin', 'tpbBare'];
+  'tpbSubscribeOnce', 'tpbSwitch', 'tpbStop', 'tpbViaConnector', 'tpbAwaitBrokerLogin', 'tpbBare',
+  // the ticket's instrument for the charted symbol, and Follow chart / Pinned (tests/test_ticket_follows_chart.mjs)
+  'tpbVenueOption', 'tpbFollows', 'tpbRememberPinned', 'tpbPinnedFor', 'tpxNoBrokerInstrument', 'tpxChartApart'];
 // Loaded when the page has them.
 export const TICKET_HELPERS = ['tpxSameRequest', 'tpxHeldOverlap', 'tpxHeldGate', 'tpxSay', 'acdCloseSend',
   'tpxHeldSymbol', 'tpxHeldName', 'tpxPlaceNew', 'tpxLoadHeld', 'tpxRestoreHeld', 'acdHeldOrder',
@@ -109,12 +111,19 @@ export function page(opts = {}) {
     tpx: { acct: { id: 'a' }, placing: false, held: [], inflight: new Set(), positions: [], orders: [] },
     brokerPicker: { rows: [{ broker: 'my-oanda', identity: { display_name: 'OANDA' }, connected: true }] },
     state: { symbol: 'EUR_USD', hosted: false },
+    // the constants the ticket's instrument match reads (app.js holds the same)
+    LSE_SAVED_SYMBOLS: {}, TPB_SUFFIX_TWINS: { UK: 'L', L: 'UK', CA: 'TO', TO: 'CA' },
+    TPB_FOLLOW_KEY: 'lse.ticket.follow', TPB_PINNED_KEY: 'lse.ticket.pinned',
+    // one class for the harness's two instruments: the list is built as one run (the classes are tests/test_ticket_follows_chart.mjs's)
+    tpbClassName: () => 'Forex', tpbClassRank: () => 0, activeGridSymbol: () => null,
+    tpbSearchSetup() {},
     acdPx: (s, p) => String(p), acdPxLine: (s, p) => String(p),
     refreshed: 0, ordersTab: 0, intervals: [], resets: [],
     tpbRefreshAccount() {}, tpbRefreshPositions() { c.refreshed += 1; }, tpbUpdateQuote() {},
     tpxRefreshAccount() {}, tpxRefreshPositions() {}, tpxRefreshOrders() {}, tpxUpdateQuote() {},
+    tpxSyncInstrumentContext() {},
     acdShowOrdersTab() { c.ordersTab += 1; }, acdReset(note) { c.resets.push(note); },
-    tpbSyncBsymVisibility() {}, renderConnBar() {}, refreshProviders: async () => {},
+    tpbSyncBsymVisibility() {}, renderConnBar() {}, renderWatchlist() {}, refreshProviders: async () => {},
     // MARKETS's page at boot (marketsBootSource): another section of the page
     marketsBootSource() {},
     setInterval: (fn, ms) => { c.intervals.push(ms); return 1; }, clearInterval() {},

@@ -12,14 +12,14 @@ Two layers:
    tests/gen_ts_truth.mjs (needs the frontend's esbuild). This is how the
    full 103-indicator set was verified numerically against the reference outputs.
 
-Known, deliberate divergences from the reference chart library (Python is canonical):
-- tema: the earlier implementation time-shifts its third EMA term by period-1 bars.
-- stoch_rsi: the earlier implementation %D line was permanently NaN (NaN-poisoned running SMA).
+The browser and Python engine also agree across the entire series for TEMA
+and Stochastic RSI, including their warm-up and index alignment.
 """
 import json
 import math
 import pathlib
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -32,7 +32,6 @@ TRUTH_PATH = DATA / "ts_truth.json"
 # The reference dump used the chart registry's defaults; these Python defaults differ,
 # so parity passes them explicitly.
 TS_PARAMS = {"ema": {"length": 20}, "alma": {"length": 9}, "hma": {"length": 9}}
-KNOWN_TS_BUGS = {"tema", "stoch_rsi"}
 
 
 @pytest.fixture(scope="module")
@@ -66,8 +65,6 @@ def test_ts_parity(df):
     norm = lambda s: s.lower().replace("_", "")  # noqa: E731
     failures = []
     for name, cols in truth.items():
-        if name in KNOWN_TS_BUGS:
-            continue
         out = compute(name, df, **TS_PARAMS.get(name, {}))
         py_cols = {norm(c): c for c in out.columns}
         for idx, (tcol, arr) in enumerate(cols.items()):
@@ -78,6 +75,11 @@ def test_ts_parity(df):
             if pcol is None:
                 continue  # extra reference column (e.g. aroon oscillator) absent here
             b = out[pcol].tolist()
+            if name in ("tema", "stoch_rsi"):
+                np.testing.assert_allclose(
+                    np.asarray(arr, dtype=float), b, rtol=1e-9, atol=1e-8,
+                    err_msg=f"{name}.{tcol} must match on every bar, including warm-up")
+                continue
             max_err, nan_mm = 0.0, 0
             for i in range(300, len(df)):
                 a = arr[i] if arr[i] is not None else math.nan

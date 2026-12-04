@@ -1,0 +1,8 @@
+//@version=6
+indicator("Z-Score", overlay = false)
+mean = ta.sma(close, 20)
+sd = ta.stdev(close, 20)
+plot(sd == 0 ? 0.0 : (close - mean) / sd, "zscore", color = #38bdf8, linewidth = 2)
+hline(2, "Upper", color = color.gray, linestyle = hline.style_dashed)
+hline(0, "Zero", color = color.gray, linestyle = hline.style_dashed)
+hline(-2, "Lower", color = color.gray, linestyle = hline.style_dashed)

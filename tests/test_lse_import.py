@@ -232,7 +232,7 @@ def test_import_meta_filters_unimplemented_history():
     assert 'options' in meta['datasets']  # never mutate the SDK's cached metadata
 
 
-def test_prepare_reads_real_plan_caps_and_rejects_ticks():
+def test_sdk_candle_reader_checks_plan_caps_and_points_to_tick_archive():
     class Client:
         def vault_meta(self):
             return {'candle_classes': ['crypto'], 'timeframes': ['1m'], 'access': {'crypto': ['candles']}}
@@ -246,7 +246,7 @@ def test_prepare_reads_real_plan_caps_and_rejects_ticks():
     assert spec['row_cap'] == 1000 and spec['interval'] == 60 / 55
     assert spec['end'] == BASE + timedelta(days=2)
     body.timeframe = 'tick'
-    with pytest.raises(imports.ImportProblem, match='Tick history'):
+    with pytest.raises(imports.ImportProblem, match='market history instrument that offers Tick'):
         imports.prepare(Client(), body, userdata)
 
 

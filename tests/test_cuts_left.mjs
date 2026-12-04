@@ -66,7 +66,7 @@ await test('1. a directory row\'s welcome line is whole, on one line', () => {
 
 await test('1. the sign-out failure and a stream\'s exception say the words whole', () => {
   assert.ok(/Sign out failed: \$\{oneLine\(e\.message \|\| e\)\}/.test(src), 'the sign-out failure through oneLine');
-  assert.ok(/kind: "error", text: oneLine\(e\) \|\| "error"/.test(src), 'the stream exception through oneLine');
+  assert.ok(src.includes('note("error", oneLine(e.message || e) ||'), 'the stream exception through oneLine');
 });
 
 await test('2. a library row\'s status cell cuts with a visible "…" and keeps the whole line as its tooltip', () => {

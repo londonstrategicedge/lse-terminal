@@ -1,6 +1,4 @@
 import { useState, useEffect, useRef } from 'react';
-import { useAuth } from '@/contexts/AuthContext';
-import LoginModal from '@/components/auth/LoginModal';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -91,8 +89,6 @@ export default function DrawingShortcutsDialog({
   const [recordingFor, setRecordingFor] = useState<DrawingTool | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [favorites, setFavorites] = useState<string[]>(getDrawingFavorites);
-  const [showLoginForFavorites, setShowLoginForFavorites] = useState(false);
-  const { user } = useAuth();
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Listen for favorites changes from other components
@@ -262,10 +258,6 @@ export default function DrawingShortcutsDialog({
                             <button
                               className="p-1 rounded transition-all hover:bg-muted/80"
                               onClick={() => {
-                                if (!user) {
-                                  setShowLoginForFavorites(true);
-                                  return;
-                                }
                                 const updated = toggleDrawingFavorite(tool.id as string);
                                 setFavorites(updated);
                                 toast.success(updated.includes(tool.id as string) ? `${tool.name} added to favorites` : `${tool.name} removed from favorites`);
@@ -333,11 +325,6 @@ export default function DrawingShortcutsDialog({
           </div>
         </DialogContent>
       </Dialog>
-      <LoginModal
-        open={showLoginForFavorites}
-        onOpenChange={setShowLoginForFavorites}
-        message="Sign in to save your favorite drawing tools and sync them across devices."
-      />
     </>
   );
 }

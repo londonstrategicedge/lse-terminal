@@ -9,7 +9,7 @@
 // in ink tokens never in series color.
 // ============================================================================
 
-import type { EChartsOption } from 'echarts';
+import { format, type EChartsOption } from 'echarts';
 import {
   Table, Encoding, ChartType, asNum, numVals, histogram, boxStats, ohlcCols,
   axisValues,
@@ -20,6 +20,9 @@ export type Chrome = {
   up: string; down: string;
   palette: string[]; seq: string[];
 };
+
+// Tooltip formatters return HTML, so imported labels and headers need escaping.
+const tooltipText = (value: unknown) => format.encodeHTML(String(value ?? ''));
 
 const MAX_SLOTS = 8; // categorical palette size; series beyond it fold to "Other"
 
@@ -210,8 +213,8 @@ function scatter(type: 'scatter' | 'bubble', t: Table, enc: Encoding, c: Chrome)
   o.series = (groups ? groups.map(([g, rows]) => seriesOf(g, rows)) : [seriesOf(y, t.rows)]) as any;
   legend(o, c, groups?.length || 1);
   (o.tooltip as any).formatter = (p: any) =>
-    `${p.seriesName}<br/>${x}: ${p.value[0]}&nbsp;&nbsp;${y}: ${p.value[1]}` +
-    (size ? `&nbsp;&nbsp;${size}: ${p.value[2]}` : '');
+    `${tooltipText(p.seriesName)}<br/>${tooltipText(x)}: ${p.value[0]}&nbsp;&nbsp;${tooltipText(y)}: ${p.value[1]}` +
+    (size ? `&nbsp;&nbsp;${tooltipText(size)}: ${p.value[2]}` : '');
   return o;
 }
 
@@ -265,7 +268,7 @@ function box(t: Table, enc: Encoding, c: Chrome): EChartsOption {
   }] as any;
   (o.tooltip as any).formatter = (p: any) => {
     const [min, q1, med, q3, max] = p.value.slice(1);
-    return `${p.name}<br/>max ${max}<br/>q3 ${q3}<br/>median ${med}<br/>q1 ${q1}<br/>min ${min}`;
+    return `${tooltipText(p.name)}<br/>max ${max}<br/>q3 ${q3}<br/>median ${med}<br/>q1 ${q1}<br/>min ${min}`;
   };
   return o;
 }
@@ -309,7 +312,7 @@ function heatmap(t: Table, enc: Encoding, c: Chrome): EChartsOption {
   }] as any;
   (o.grid as any).bottom = 70;
   (o.tooltip as any).formatter = (p: any) =>
-    `${xs[p.value[0]]} / ${gs[p.value[1]]}<br/>${enc.ys[0]}: ${fmtShort(p.value[2])}`;
+    `${tooltipText(xs[p.value[0]])} / ${tooltipText(gs[p.value[1]])}<br/>${tooltipText(enc.ys[0])}: ${fmtShort(p.value[2])}`;
   return o;
 }
 

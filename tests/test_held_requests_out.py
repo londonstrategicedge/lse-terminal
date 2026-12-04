@@ -479,7 +479,9 @@ def test_a_record_kept_by_version_1_is_read_as_unknown_entries(home, capsys):
 def _kit_standin(name):
     import importlib.util
     import brueconnect
-    path = Path(brueconnect.__file__).resolve().parents[1] / "tests" / f"{name}.py"
+    kit_tests = Path(os.environ.get("BRUE_KIT_TESTS") or
+                     (Path(brueconnect.__file__).resolve().parents[1] / "tests"))
+    path = kit_tests / f"{name}.py"
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location(f"kit_{name}", path)

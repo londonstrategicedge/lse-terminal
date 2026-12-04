@@ -1,0 +1,19 @@
+.wlogo.import-instrument-icon .import-flags {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: inherit;
+}
+.wlogo.import-instrument-icon .import-flags img {
+  position: static;
+  height: 50%;
+  object-fit: cover;
+}
+.wlogo.import-instrument-icon .import-flags img:only-child {
+  height: 100%;
+}
+.wlogo.import-instrument-icon .import-flags:not(:has(img)) {
+  display: none;
+}

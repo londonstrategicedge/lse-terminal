@@ -50,8 +50,16 @@ Direct dependencies; each pulls its own MIT/BSD-style tree.
 - tailwind-merge 2.6.1 - MIT
 - three 0.160.1 - MIT
 
+## Pine Script worker
+
+The chart uses PineTS 0.13.1 by LuxAlgo. The worker and the bundled PineTS browser build use AGPL-3.0-only. See the [license](lse_terminal/ui/static/pine/LICENSE) and [source details](lse_terminal/ui/static/pine/README.md).
+
 ## Desktop app
 
 - Electron - MIT License (bundles Chromium and Node.js under their own licenses;
   the installer carries the generated Chromium license file)
 - electron-updater - MIT License
+
+## Model provider icons
+
+Selected LobeHub Icons are bundled under the MIT License. Provider names and marks belong to their owners. [Source revision](https://github.com/lobehub/lobe-icons/tree/05260484d9f4de68f90cc87a634ae68fa4043efd) and [included license](lse_terminal/ui/static/assets/providers/LICENSE.txt).

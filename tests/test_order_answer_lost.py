@@ -25,6 +25,7 @@ No broker's API is called: the brokers are the kit's paper engine
 (tests/data/terms_adapter.py) and the kit's stand-in on 127.0.0.1.
 """
 import importlib.util
+import os
 import socket
 import threading
 import time
@@ -258,7 +259,9 @@ def _kit_standin(name):
     a kit checkout (its tests folder), or None (a kit installed as a wheel
     carries no tests)."""
     import brueconnect
-    path = Path(brueconnect.__file__).resolve().parents[1] / "tests" / f"{name}.py"
+    kit_tests = Path(os.environ.get("BRUE_KIT_TESTS") or
+                     (Path(brueconnect.__file__).resolve().parents[1] / "tests"))
+    path = kit_tests / f"{name}.py"
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location(f"kit_{name}", path)

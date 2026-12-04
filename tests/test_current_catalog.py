@@ -37,14 +37,23 @@ class CurrentCatalogTests(unittest.TestCase):
     def provider(self, rows):
         client = CachedClient(rows)
         methods = extracted(ROOT/'providers/lse.py', {'_refresh_catalog','search'},
-            {'time':time, 'Instrument':SimpleNamespace, '_CANDLE_DATASETS':{'stocks','fx','crypto'}})
+            {'time':time, 'stock_listings':SimpleNamespace(market=lambda s:'us_stocks'), 'Instrument':SimpleNamespace, '_CANDLE_DATASETS':{'stocks','fx','crypto','futures'}})
         provider = SimpleNamespace(name='lse', _CATEGORY_ORDER=['Forex','Stocks','Crypto'],
-                                  _lse=lambda:client)
+                                  _lse=lambda:client, _regional_stocks=lambda:[])
         provider._instruments = lambda: provider._catalog
         provider.refresh = lambda:methods['_refresh_catalog'](provider)
         provider.search = lambda query='',limit=50:methods['search'](provider, query, limit)
         provider.refresh()
         return provider, client
+    def test_brent_uses_its_own_name_when_the_old_sdk_label_is_returned(self):
+        def row(symbol, name):
+            return dict(symbol=symbol, name=name, dataset='futures', category='Futures', current=1)
+        provider, _ = self.provider([row('BRENT.F', 'MSCI Europe Futures'), row('FMEU.F', 'MSCI Europe Futures')])
+        self.assertEqual(provider.search('BRENT')[0].name, 'Brent Crude Oil Futures')
+        self.assertEqual(provider.search('FMEU')[0].name, 'MSCI Europe Futures')
+        provider, _ = self.provider([row('BRENT.F', 'Brent Crude Futures')])
+        self.assertEqual(provider.search('BRENT')[0].name, 'Brent Crude Futures')
+
     def test_current_false_overrides_live_true_and_legacy_falls_back(self):
         rows=[{'symbol':s,'dataset':d,**flags} for s,d,flags in [
             ('CURRENT','stocks',{'live':0,'current':1}),
@@ -82,7 +91,8 @@ class CurrentCatalogTests(unittest.TestCase):
             calls.append((query,limit))
             return [SimpleNamespace(symbol='LAST',name='Last',category='Stocks',meta={})]
         fn=extracted(ROOT/'engine/server.py',{'instruments'},
-           {'reg':SimpleNamespace(get=lambda provider:SimpleNamespace(search=search)), 'HTTPException':HTTPException})['instruments']
+           {'reg':SimpleNamespace(get=lambda provider:SimpleNamespace(search=search)), 'HTTPException':HTTPException,
+            'cfg':SimpleNamespace(get_lse_api_key=lambda:'configured'), 'hosted':False})['instruments']
         return fn,calls
     def test_only_explicit_lse_empty_query_is_uncapped(self):
         route,calls=self.route()

@@ -35,9 +35,6 @@ def stoch_rsi(df, rsi_length=14, k=14, d=3):
     mn = rsi.rolling(k).min()
     mx = rsi.rolling(k).max()
     k_line = ((rsi - mn) / (mx - mn) * 100.0).mask(mx == mn, 50.0)
-    # Earlier-implementation bug, deliberately not replicated: its d uses the
-    # NaN-poisoning running-sum SMA on k's warm-up prefix, so that d line is
-    # permanently all-NaN. Canonical d is a plain SMA of k from the first valid
-    # value.
+    # %D is the mean of a complete window of valid %K values.
     d_line = k_line.rolling(d).mean()
     return pd.DataFrame({"k": k_line, "d": d_line})

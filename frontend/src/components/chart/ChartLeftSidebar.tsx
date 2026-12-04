@@ -12,7 +12,7 @@ import { useWatchlistPrices } from "@/hooks/useWatchlistPrices";
 import { useWatchlist } from "@/hooks/useWatchlist";
 import { useLandscape } from "@/hooks/useLandscape";
 import { Button } from "@/components/ui/button";
-import { Star, Newspaper, X, Home, LogIn, LogOut, Sun, Moon, Rocket } from "lucide-react";
+import { Star, Newspaper, X, Home, LogIn, LogOut, Sun, Moon, Palette, Rocket } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Link, useNavigate } from "react-router-dom";
@@ -214,7 +214,7 @@ function ChartLeftSidebarInner(props: ChartLeftSidebarProps) {
   const showShortcutsDialog = shortcutsDialogOpenProp !== undefined ? shortcutsDialogOpenProp : internalShortcutsDialog;
   const setShowShortcutsDialog = onShortcutsDialogChange || setInternalShortcutsDialog;
   const { user, signOut } = useAuth();
-  const [theme, toggleTheme] = useTheme();
+  const [theme, toggleTheme, hasThemePicker] = useTheme();
   const navigate = useNavigate();
   const [hamburgerOpen, setHamburgerOpen] = useState(false);
 
@@ -359,10 +359,19 @@ function ChartLeftSidebarInner(props: ChartLeftSidebarProps) {
                     <button onClick={() => { navigate('/'); setHamburgerOpen(false); }} className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-foreground hover:bg-muted/60 transition-colors"><Home className="h-4 w-4 text-muted-foreground" />Home</button>
                     <button onClick={() => { navigate('/get-started'); setHamburgerOpen(false); }} className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-foreground hover:bg-muted/60 transition-colors"><Rocket className="h-4 w-4 text-muted-foreground" />Get Started</button>
                     <div className="h-px bg-border/60 my-1" />
-                    <button onClick={() => { toggleTheme(); }} className="w-full flex items-center justify-between px-4 py-2.5 text-sm text-foreground hover:bg-muted/60 transition-colors">
-                      <div className="flex items-center gap-3">{theme === 'dark' ? <Moon className="h-4 w-4 text-muted-foreground" /> : <Sun className="h-4 w-4 text-muted-foreground" />}{theme === 'dark' ? 'Dark Theme' : 'Light Theme'}</div>
-                      <div className={`relative w-9 h-5 rounded-full transition-colors ${theme === 'dark' ? 'bg-[#2E7D32]' : 'bg-muted-foreground/30'}`}><div className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${theme === 'dark' ? 'translate-x-4' : 'translate-x-0.5'}`} /></div>
-                    </button>
+                    {hasThemePicker ? (
+                      <button onClick={() => {
+                        setHamburgerOpen(false);
+                        requestAnimationFrame(toggleTheme);
+                      }} className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-foreground hover:bg-muted/60 transition-colors">
+                        <Palette className="h-4 w-4 text-muted-foreground" />Themes
+                      </button>
+                    ) : (
+                      <button onClick={() => { toggleTheme(); }} className="w-full flex items-center justify-between px-4 py-2.5 text-sm text-foreground hover:bg-muted/60 transition-colors">
+                        <div className="flex items-center gap-3">{theme === 'dark' ? <Moon className="h-4 w-4 text-muted-foreground" /> : <Sun className="h-4 w-4 text-muted-foreground" />}{theme === 'dark' ? 'Dark Theme' : 'Light Theme'}</div>
+                        <div className={`relative w-9 h-5 rounded-full transition-colors ${theme === 'dark' ? 'bg-[#2E7D32]' : 'bg-muted-foreground/30'}`}><div className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${theme === 'dark' ? 'translate-x-4' : 'translate-x-0.5'}`} /></div>
+                      </button>
+                    )}
                     <div className="h-px bg-border/60 my-1" />
                     {user ? (
                       <button onClick={async () => { try { await signOut(); } catch {} setHamburgerOpen(false); }} className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-[#1B5E20] dark:text-[#2E7D32] hover:bg-muted/60 transition-colors font-medium"><LogOut className="h-4 w-4" />Sign Out</button>

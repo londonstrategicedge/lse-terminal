@@ -1,3 +1,4 @@
+import { useThemeIdentity } from '@/hooks/useTheme';
 import { useMemo, useState, useRef } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import { OrbitControls, Text } from '@react-three/drei';
@@ -80,6 +81,8 @@ function ImmersiveGrid({ show, size = 20 }: { show: boolean; size?: number }) {
 }
 
 function AxisLines({ show, range }: { show: boolean; range: number }) {
+  useThemeIdentity();
+  const textColor = getComputedStyle(document.documentElement).getPropertyValue('--text').trim();
   if (!show) return null;
 
   return (
@@ -122,9 +125,9 @@ function AxisLines({ show, range }: { show: boolean; range: number }) {
       </line>
 
       {/* Axis labels */}
-      <Text position={[range + 0.5, 0, 0]} fontSize={0.4} color="#b0b0b0">Strike</Text>
-      <Text position={[0, range + 0.5, 0]} fontSize={0.4} color="#b0b0b0">IV</Text>
-      <Text position={[0, 0, range + 0.5]} fontSize={0.4} color="#b0b0b0">Expiry</Text>
+      <Text position={[range + 0.5, 0, 0]} fontSize={0.4} color={textColor}>Strike</Text>
+      <Text position={[0, range + 0.5, 0]} fontSize={0.4} color={textColor}>IV</Text>
+      <Text position={[0, 0, range + 0.5]} fontSize={0.4} color={textColor}>Expiry</Text>
     </group>
   );
 }
@@ -246,7 +249,7 @@ export default function VolatilitySurfaceVisualization() {
   };
 
   return (
-    <div className="relative w-full h-[calc(100vh-180px)] min-h-[600px] bg-[var(--bg)] rounded-lg overflow-hidden border border-border">
+    <div className="vol-surface relative w-full h-[calc(100vh-180px)] min-h-[600px] bg-[var(--bg)] rounded-lg overflow-hidden border border-border">
       {/* Main 3D Canvas - Full Size */}
       <Canvas
         camera={{ position: [15, 10, 15], fov: 45 }}
@@ -276,7 +279,7 @@ export default function VolatilitySurfaceVisualization() {
       </Canvas>
 
       {/* Floating Header */}
-      <div className="absolute top-4 left-4 right-4 flex items-center justify-between pointer-events-none">
+      <div className="vol-title absolute top-4 left-4 right-4 flex items-center justify-between pointer-events-none">
         <div className="flex items-center gap-3 pointer-events-auto">
           <div className="bg-card rounded-lg px-4 py-2 border border-border flex items-center gap-2 text-[var(--text)]">
             <span className="font-semibold text-[var(--text)]">Implied Volatility Surface</span>
@@ -305,7 +308,7 @@ export default function VolatilitySurfaceVisualization() {
       </div>
 
       {/* Left Panel - Parameters */}
-      <div className="absolute left-4 top-20 w-72 space-y-2 pointer-events-auto">
+      <div className="vol-parameters absolute left-4 top-20 w-72 space-y-2 pointer-events-auto">
         <Collapsible open={showParams} onOpenChange={setShowParams}>
           <CollapsibleTrigger asChild>
             <Button variant="outline" className="w-full justify-between bg-card text-[var(--text)] hover:text-[var(--text)]">
@@ -508,7 +511,7 @@ export default function VolatilitySurfaceVisualization() {
       </div>
 
       {/* Right Panel - Statistics */}
-      <div className="absolute right-4 top-20 w-56 pointer-events-auto">
+      <div className="vol-stats absolute right-4 top-20 w-56 pointer-events-auto">
         <Collapsible open={showStats} onOpenChange={setShowStats}>
           <CollapsibleTrigger asChild>
             <Button variant="outline" className="w-full justify-between bg-card text-[var(--text)] hover:text-[var(--text)]">
@@ -566,7 +569,7 @@ export default function VolatilitySurfaceVisualization() {
       </div>
 
       {/* Bottom Controls */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-auto">
+      <div className="vol-help absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-auto">
         <div className="bg-card rounded-lg px-4 py-2 border border-border flex items-center gap-4 text-xs text-[var(--dim)] text-[var(--text)]">
           <span>Drag to rotate</span>
           <span className="text-border">•</span>

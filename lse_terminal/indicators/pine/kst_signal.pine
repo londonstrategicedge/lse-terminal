@@ -1,0 +1,8 @@
+//@version=6
+indicator("KST with Signal", overlay = false)
+// Know Sure Thing: four rates of change, each smoothed, the slower ones weighing more.
+kst = ta.sma(ta.roc(close, 10), 10) + 2 * ta.sma(ta.roc(close, 15), 10) + 3 * ta.sma(ta.roc(close, 20), 10) + 4 * ta.sma(ta.roc(close, 30), 15)
+plot(kst, "kst", color = #38bdf8, linewidth = 2)
+// the signal is averaged over a zero where the KST has no value yet, so that it starts with it
+plot(ta.sma(nz(kst), 9), "signal", color = #fbbf24, linewidth = 2)
+hline(0, "Zero", color = color.gray, linestyle = hline.style_dashed)

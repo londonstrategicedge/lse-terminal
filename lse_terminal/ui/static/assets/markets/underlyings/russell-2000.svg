@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <circle cx="24" cy="24" r="24" fill="#314d50"/>
+  <g text-anchor="middle" fill="#eff9f4" font-family="Arial, sans-serif" font-weight="700">
+    <text x="24" y="21" font-size="13">RUT</text>
+    <text x="24" y="36" font-size="14">2000</text>
+  </g>
+</svg>

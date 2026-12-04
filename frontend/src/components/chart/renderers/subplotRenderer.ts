@@ -13,6 +13,7 @@
 // ============================================================================
 
 import type { Candle } from '../core/types';
+import { renderPineIndicator, type PineHitLayer } from './pineRenderer';
 
 // ── Visible range descriptor, matching what getVisibleCandles() returns ──
 export interface VisibleRange {
@@ -42,6 +43,8 @@ export interface SimpleSubplotOpts {
 // These values are computed once per drawChart() frame and passed through
 // so renderers do not need access to React state or component-level variables.
 export interface SubplotRenderContext {
+  pineLayers?: PineHitLayer[];
+  selectedPineId?: string | null;
   ctx: CanvasRenderingContext2D;
   chartWidth: number;
   subplotHeight: number;
@@ -755,9 +758,12 @@ export function renderGenericSubplots(cx: SubplotRenderContext, startY: number):
   if (!skipIndicators && indicatorData?.customIndicators) {
     // Engine (Python) indicators tag their columns with a shared `group` so a
     // multi-line indicator draws in ONE pane with one scale. Entries without a
-    // group (Brue plots, formula indicators) keep the one-pane-per-entry path.
+    // group (formula indicators) keep the one-pane-per-entry path.
     const drawnGroups = new Set<string>();
     for (const ci of indicatorData.customIndicators) {
+      // A Pine Script indicator: worked out beforehand in a worker (src/lib/pine), drawn by its own renderer, over
+      // the price or in ONE pane of its own. Every other entry takes the paths below.
+      if ((ci as any).pineRun) { currentSubplotY = renderPineIndicator(cx, ci as any, currentSubplotY); continue; }
       if (ci.display === 'subplot' && ci.data?.length > 0 && (ci as any).group) {
         const g = (ci as any).group as string;
         if (drawnGroups.has(g)) continue;

@@ -1,0 +1,7 @@
+//@version=6
+indicator("HMA/WMA Cross", overlay = true)
+// Hull's average, its half length and its root both rounded down.
+hma(float src, int len) =>
+    ta.wma(2 * ta.wma(src, math.floor(len / 2)) - ta.wma(src, len), math.floor(math.sqrt(len)))
+plot(hma(close, 21), "hma21", color = #38bdf8, linewidth = 2)
+plot(ta.wma(close, 50), "wma50", color = #fbbf24, linewidth = 2)

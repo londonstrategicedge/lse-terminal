@@ -56,7 +56,7 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
   });
   const electron = { app, BrowserWindow, Menu: {}, dialog: { showErrorBox: (a, b) => { t.errorBox = b; } },
     shell: { openExternal: (u) => t.external.push(u) }, nativeTheme: {},
-    ipcMain: { handle: (name, fn) => { t.handlers[name] = fn; } },
+    ipcMain: { on() {}, handle: (name, fn) => { t.handlers[name] = fn; } },
     screen: { getAllDisplays: () => t.displays,
       getDisplayMatching: (b) => t.displays.find((d) => b.x >= d.workArea.x && b.x < d.workArea.x + d.workArea.width) || t.displays[0] } };
   const fakes = {
@@ -71,7 +71,7 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
     path, fs, os: { ...os, homedir: () => dir }, './package.json': { lseChannel: channel }, 'electron-updater': {},
   };
   const sandbox = { require: (n) => { if (!(n in fakes)) throw new Error('unexpected require ' + n); return fakes[n]; },
-    __dirname: dir, process: { platform: 'win32', resourcesPath: dir, env: { PATH: '' } }, console, Buffer, URL, URLSearchParams, Promise, JSON, Math, Number, String, Object, Array, Set, Map, Date,
+    __dirname: dir, process: { argv: [], platform: 'win32', resourcesPath: dir, env: { PATH: '' } }, console, Buffer, URL, URLSearchParams, Promise, JSON, Math, Number, String, Object, Array, Set, Map, Date,
     setTimeout: (f, ms) => { const id = ++t.timerId; t.timers.push({ id, f, ms }); return id; }, setInterval: () => 0,
     clearTimeout: (id) => { t.timers = t.timers.filter((x) => x.id !== id); } };
   vm.createContext(sandbox);
@@ -183,7 +183,7 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
   await tick();
   assert.deepEqual(t.windows[1].loads, ['http://127.0.0.1:7799/?win=w2&view=markets%2Fsub-mk-options']);
   for (const url of ['https://londonstrategicedge.com/data', 'http://127.0.0.1:7799/api/research/pdf?id=1', 'http://127.0.0.1:9999/',
-                     'http://localhost:7799/', 'https://127.0.0.1:7799/', 'not a url']) {
+                     'http://localhost:7799/', 'https://127.0.0.1:7799/', 'mailto:support@example.com', 'not a url', 'unregistered-test:fixture']) {
     assert.deepEqual(plain(main.webContents.opener({ url })), { action: 'deny' });
   }
   assert.equal(t.windows.length, 2, 'an address that is not the terminal\'s page opened a window');
@@ -191,6 +191,13 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
   // a new window answers window.open the same way
   t.windows[1].webContents.opener({ url: 'https://github.com/londonstrategicedge/lse-terminal' });
   assert.equal(t.external.length, 7);
+  const prevent = { preventDefault() { this.prevented = true; } };
+  main.webContents.emit('will-navigate', prevent, 'http://127.0.0.1:7799/?view=markets');
+  assert.equal(prevent.prevented, undefined);
+  main.webContents.emit('will-navigate', prevent, 'https://example.com/guide');
+  assert.equal(prevent.prevented, true);
+  assert.equal(t.external.at(-1), 'https://example.com/guide');
+  assert.equal(t.external.some(link => link.startsWith('unregistered-test:')), false);
   console.log('window.open: the terminal\'s own page opens a window; six other addresses went to the browser.');
 }
 

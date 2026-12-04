@@ -45,7 +45,7 @@ const ROWS = (oanda = {}) => [
 ];
 const store = (init = {}) => { const kept = { ...init };
   return { kept, getItem: (k) => (k in kept ? kept[k] : null), setItem: (k, v) => { kept[k] = String(v); } }; };
-const FNS = ['tpbSetup', 'pickBroker', 'csConnect', 'brokerIsPaper', 'brokerDisconnect']
+const FNS = ['tpbSetup', 'pickBroker', 'csConnect', 'brokerIsPaper', 'brokerSidebarDisconnected', 'brokerDisconnect']
   .concat(src.includes('\nasync function tpxConnectHeld(') ? ['tpxConnectHeld'] : []);
 
 function loaded(rows = ROWS(), ls = store({ 'lse.ticket.broker': 'my-oanda' })) {

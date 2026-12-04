@@ -1,7 +1,7 @@
 // ============================================================================
 // EconomicCalendar.tsx - the terminal's economic calendar view.
 //
-// Reached from MY DATA. A classic pro-terminal two-pane screen: a day-grouped
+// The Economic rail opens a two-pane screen: a day-grouped
 // release table on the left (region / impact / date-range / text filters),
 // and, for the selected event, its full release history charted on the right
 // (actual vs consensus vs previous, bar/line/area, beat-miss coloring).
@@ -22,6 +22,7 @@ import type { ReactNode } from 'react';
 // bypassed on purpose. Do not "simplify" back to <ReactECharts>.
 import * as echarts from 'echarts';
 import { getEventImpact } from '@/lib/eventImpact';
+import { useThemeIdentity } from '@/hooks/useTheme';
 
 type EconEvent = {
   id: number;
@@ -40,23 +41,29 @@ type EconEvent = {
   consensus_revised?: number;
 };
 
-// Terminal chrome tokens, read from the shell's style.css variables so the
-// calendar follows the terminal's light/dark class. Module-init read is safe:
-// the theme boot script settles the html class before any bundle runs, and a
-// theme switch reloads the page (see app.js), so the values never go stale.
-const cssVar = (name: string, fallback: string): string =>
-  (typeof document !== 'undefined' &&
-    getComputedStyle(document.documentElement).getPropertyValue(name).trim()) || fallback;
+// CSS variables update the calendar controls in place. Canvas chart options
+// need resolved colours and refresh when the terminal palette changes.
 const C = {
-  bg: cssVar('--bg', '#0d0e10'), panel: cssVar('--panel', '#151619'),
-  edge: cssVar('--edge', '#26282c'), active: cssVar('--active', '#1b1d20'),
-  text: cssVar('--text', '#e6e8ea'), dim: cssVar('--dim', '#8b8e94'),
-  up: cssVar('--up', '#21b3a4'), down: cssVar('--down', '#f0426c'),
-  // Series colors validated (dataviz six checks) against the dark surface:
-  // marks also differ (bar / dashed / dotted) so identity never rides on
-  // color alone.
+  bg: 'var(--bg, #0d0e10)', panel: 'var(--panel, #151619)',
+  edge: 'var(--edge, #26282c)', active: 'var(--active, #1b1d20)',
+  text: 'var(--text, #e6e8ea)', dim: 'var(--dim, #8b8e94)',
+  up: 'var(--up, #21b3a4)', down: 'var(--down, #f0426c)',
+  // Series use different colours and line styles to separate their roles.
   actual: '#5b8def', consensus: '#c58435', previous: '#9575dd',
 };
+
+function usePlotPalette() {
+  const theme = useThemeIdentity();
+  return useMemo(() => {
+    const style = typeof document === 'undefined' ? null : getComputedStyle(document.documentElement);
+    const color = (name: string, fallback: string) => style?.getPropertyValue(name).trim() || fallback;
+    return {
+      panel: color('--panel', '#151619'), edge: color('--edge', '#26282c'),
+      text: color('--text', '#e6e8ea'), dim: color('--dim', '#8b8e94'),
+      up: color('--up', '#21b3a4'), down: color('--down', '#f0426c'),
+    };
+  }, [theme]);
+}
 
 // Region -> ISO 3166-1 alpha-2 for flagcdn.com (the same source the chart
 // engine's flagImageCache uses). IF/WL have no flag and render code-only.
@@ -224,13 +231,28 @@ const FALLBACK_COUNTRIES = ['US', 'EU', 'UK', 'JP', 'DE', 'CN', 'CA', 'AU',
   'FR', 'BR', 'IN', 'ES', 'IT', 'MX', 'TR', 'SG', 'ZA', 'KR', 'RU', 'ID',
   'SA', 'AR'];
 
+type EconomicState = 'loading' | 'ok' | number;
+
+class EconomicRequestError extends Error {
+  constructor(readonly status: number) { super('Economic data request failed'); }
+}
+
+function economicStatus(error: unknown) {
+  return error instanceof EconomicRequestError ? error.status : 0;
+}
+
+async function fetchEconomicRows<T>(url: string): Promise<T[]> {
+  const res = await fetch(url);
+  if (!res.ok) throw new EconomicRequestError(res.status);
+  const rows = await res.json();
+  if (!Array.isArray(rows)) throw new EconomicRequestError(0);
+  return rows;
+}
+
 async function fetchCalendar(params: Record<string, string>): Promise<EconEvent[]> {
   const url = new URL('/api/economic-calendar', window.location.origin);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-  const res = await fetch(url.toString());
-  if (res.status === 409) throw new Error('no-key');
-  if (!res.ok) throw new Error(`calendar fetch failed: ${res.status}`);
-  return res.json();
+  return fetchEconomicRows(url.toString());
 }
 
 // ── macro datasets (INDICATORS / BOND YIELDS / CENTRAL BANKS) ──────────────
@@ -255,13 +277,15 @@ type SeriesPoint = { date: string; value: number };
 // engine caches it for an hour on its side too.
 let macroCatalogCache: Promise<MacroRow[]> | null = null;
 
+if (typeof document !== 'undefined') {
+  document.addEventListener('lse-account-changed', () => { macroCatalogCache = null; });
+}
+
 function fetchMacroCatalog(): Promise<MacroRow[]> {
   if (!macroCatalogCache) {
-    macroCatalogCache = fetch('/api/macro/catalog').then((res) => {
-      if (res.status === 409) throw new Error('no-key');
-      if (!res.ok) throw new Error(`macro catalog failed: ${res.status}`);
-      return res.json();
-    }).catch((e) => { macroCatalogCache = null; throw e; });
+    const request = fetchEconomicRows<MacroRow>('/api/macro/catalog');
+    macroCatalogCache = request;
+    request.catch(() => { if (macroCatalogCache === request) macroCatalogCache = null; });
   }
   return macroCatalogCache;
 }
@@ -273,11 +297,8 @@ async function fetchMacroSeries(symbol: string, dataset: string,
   url.searchParams.set('dataset', dataset);
   if (start) url.searchParams.set('start', start);
   url.searchParams.set('limit', '5000');
-  const res = await fetch(url.toString());
-  if (res.status === 409) throw new Error('no-key');
-  if (!res.ok) throw new Error(`series failed: ${res.status}`);
-  const rows = await res.json();
-  return (rows as any[])
+  const rows = await fetchEconomicRows<{ date: string; value: number }>(url.toString());
+  return rows
     .map((r) => ({ date: String(r.date).slice(0, 10), value: Number(r.value) }))
     .filter((r) => Number.isFinite(r.value));
 }
@@ -325,7 +346,7 @@ function fmtChange1y(v: number | null): { text: string; title: string } {
 // Yield curve order. Bond symbols carry a maturity label ("10Y", "5Y TIPS");
 // sorting on days keeps 3M left of 1Y and never string-sorts 10Y before 2Y.
 const TENOR_DAYS: Record<string, number> = {
-  '1M': 30, '2M': 60, '3M': 90, '6M': 180, '1Y': 365, '2Y': 730, '3Y': 1095,
+  '1M': 30, '2M': 60, '3M': 90, '4M': 120, '6M': 180, '9M': 270, '1Y': 365, '2Y': 730, '3Y': 1095,
   '4Y': 1460, '5Y': 1825, '6Y': 2190, '7Y': 2555, '8Y': 2920, '9Y': 3285,
   '10Y': 3650, '15Y': 5475, '20Y': 7300, '25Y': 9125, '30Y': 10950, '40Y': 14600,
   '50Y': 18250,
@@ -512,12 +533,20 @@ export default function EconomicCalendarPage(
   const [prefs, setPrefs] = useState<Prefs>(DEFAULT_PREFS);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [events, setEvents] = useState<EconEvent[]>([]);
-  const [listState, setListState] = useState<'loading' | 'ok' | 'no-key' | 'error'>('loading');
+  const [listState, setListState] = useState<EconomicState>('loading');
   const [search, setSearch] = useState('');
   const [regionOpen, setRegionOpen] = useState(false);
   const [selected, setSelected] = useState<{ region: string; event: string } | null>(null);
   const [history, setHistory] = useState<EconEvent[] | null>(null);
   const [histLoading, setHistLoading] = useState(false);
+  const [histError, setHistError] = useState<number | null>(null);
+  const [accountRevision, setAccountRevision] = useState(0);
+  const [liveRegions, setLiveRegions] = useState<string[] | null>(null);
+  useEffect(() => {
+    const changed = () => { setLiveRegions(null); setAccountRevision(revision => revision + 1); };
+    document.addEventListener('lse-account-changed', changed);
+    return () => document.removeEventListener('lse-account-changed', changed);
+  }, []);
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
 
   // The native title bar mirrors what is on screen:
@@ -598,11 +627,12 @@ export default function EconomicCalendarPage(
     const { start, end } = rangeFor(prefs.range, { start: prefs.customStart, end: prefs.customEnd });
     let dead = false;
     setListState('loading');
+    setEvents([]);
     fetchCalendar({ region: prefs.regions.join(','), start, end, order: 'asc', limit: '5000' })
       .then((rows) => { if (!dead) { setEvents(rows); setListState('ok'); } })
-      .catch((e) => { if (!dead) setListState(e.message === 'no-key' ? 'no-key' : 'error'); });
+      .catch((e) => { if (!dead) setListState(economicStatus(e)); });
     return () => { dead = true; };
-  }, [prefsLoaded, prefs.view, prefs.regions, prefs.range, prefs.customStart, prefs.customEnd]);
+  }, [prefsLoaded, prefs.view, prefs.regions, prefs.range, prefs.customStart, prefs.customEnd, accountRevision]);
 
   // Full history for the selected event. The server's event filter is a
   // contains-match (so it also returns the old period-suffixed name variants,
@@ -610,7 +640,9 @@ export default function EconomicCalendarPage(
   // "GDP Growth Rate" never charts "GDP Growth Rate Final" points but does
   // chart "GDP Growth Rate Q1" ones.
   useEffect(() => {
-    if (!selected) { setHistory(null); return; }
+    setHistory(null);
+    setHistError(null);
+    if (!selected) return;
     let dead = false;
     setHistLoading(true);
     // start is explicit because the feed defaults to "the last year" when
@@ -630,30 +662,32 @@ export default function EconomicCalendarPage(
         }
         setHistory([...byTime.values()]);
       })
-      .catch(() => { if (!dead) setHistory([]); })
+      .catch((error) => { if (!dead) setHistError(economicStatus(error)); })
       .finally(() => { if (!dead) setHistLoading(false); });
     return () => { dead = true; };
-  }, [selected]);
+  }, [selected, accountRevision]);
 
   // ── COUNTRIES mode data ───────────────────────────────────────────────────
   // Which countries actually have data: distinct region codes over a recent
   // window, so the strip tracks the feed instead of a hand-kept list. The
   // static list is a probe-failure fallback only.
-  const [liveRegions, setLiveRegions] = useState<string[] | null>(null);
   const [countryRows, setCountryRows] = useState<EconEvent[]>([]);
-  const [countryState, setCountryState] = useState<'loading' | 'ok' | 'no-key' | 'error'>('loading');
+  const [countryState, setCountryState] = useState<EconomicState>('loading');
   useEffect(() => {
     if (!prefsLoaded || prefs.view !== 'countries' || liveRegions) return;
+    let dead = false;
     const now = new Date();
     fetchCalendar({ start: isoDay(addDays(now, -60)), end: isoDay(addDays(now, 14)), order: 'asc', limit: '5000' })
       .then((rows) => {
+        if (dead) return;
         const codes = [...new Set(rows.map((r) => r.region_code))].filter((c) => REGIONS[c]);
         const rank = (c: string) => { const i = MAJORS.indexOf(c); return i === -1 ? 100 : i; };
         codes.sort((a, b) => rank(a) - rank(b) || REGIONS[a].name.localeCompare(REGIONS[b].name));
         setLiveRegions(codes.length ? codes : FALLBACK_COUNTRIES);
       })
-      .catch(() => setLiveRegions(FALLBACK_COUNTRIES));
-  }, [prefsLoaded, prefs.view, liveRegions]);
+      .catch(() => { if (!dead) setLiveRegions(FALLBACK_COUNTRIES); });
+    return () => { dead = true; };
+  }, [prefsLoaded, prefs.view, liveRegions, accountRevision]);
 
   // Per-country history for the overview grid: the newest 5000 rows within
   // ~3 years (desc, then reversed to ascending). Deep enough for the card
@@ -662,13 +696,14 @@ export default function EconomicCalendarPage(
     if (!prefsLoaded || prefs.view !== 'countries') return;
     let dead = false;
     setCountryState('loading');
+    setCountryRows([]);
     const now = new Date();
     fetchCalendar({ region: prefs.country, start: isoDay(addDays(now, -365 * 3)),
                     end: isoDay(addDays(now, 60)), order: 'desc', limit: '5000' })
       .then((rows) => { if (!dead) { setCountryRows(rows.reverse()); setCountryState('ok'); } })
-      .catch((e) => { if (!dead) setCountryState(e.message === 'no-key' ? 'no-key' : 'error'); });
+      .catch((e) => { if (!dead) setCountryState(economicStatus(e)); });
     return () => { dead = true; };
-  }, [prefsLoaded, prefs.view, prefs.country]);
+  }, [prefsLoaded, prefs.view, prefs.country, accountRevision]);
 
   const indicators = useMemo<CountryIndicator[]>(() => {
     if (prefs.view !== 'countries') return [];
@@ -828,13 +863,13 @@ export default function EconomicCalendarPage(
             own detail pane; the calendar's `selected` event state is release
             data and does not apply to them. */}
         {prefs.view === 'indicators' && (
-          <IndicatorsView prefs={prefs} update={update} search={search} />
+          <IndicatorsView key={accountRevision} prefs={prefs} update={update} search={search} />
         )}
         {prefs.view === 'yields' && (
-          <YieldsView prefs={prefs} update={update} search={search} />
+          <YieldsView key={accountRevision} prefs={prefs} update={update} search={search} />
         )}
         {prefs.view === 'banks' && (
-          <BanksView prefs={prefs} update={update} search={search} />
+          <BanksView key={accountRevision} prefs={prefs} update={update} search={search} />
         )}
 
         {/* country monitor, Workspace "Key Economic Indicators" layout:
@@ -843,13 +878,7 @@ export default function EconomicCalendarPage(
             full-history detail pane as the calendar view. */}
         {prefs.view === 'countries' && (
         <div style={{ flex: 1, overflowY: 'auto', minWidth: 0 }}>
-          {countryState === 'no-key' && (
-            <div style={{ padding: 40, color: C.dim, textAlign: 'center', lineHeight: 1.8 }}>
-              <div style={{ fontSize: 14, color: C.text }}>Connect your LSE API key to load the country monitor.</div>
-              Get a free key at londonstrategicedge.com/data, then connect it from the key manager in the top-left corner.
-            </div>
-          )}
-          {countryState === 'error' && <div style={{ padding: 40, color: C.down }}>Feed unavailable. Retry shortly.</div>}
+          {typeof countryState === 'number' && <EconomicProblem status={countryState} what="the country monitor" />}
           {countryState === 'loading' && <div style={{ padding: 40, color: C.dim }}>Loading {REGIONS[prefs.country]?.name || prefs.country}…</div>}
           {countryState === 'ok' && (() => {
             const isSel = (ind: CountryIndicator) =>
@@ -962,13 +991,7 @@ export default function EconomicCalendarPage(
         {/* event table */}
         {prefs.view === 'calendar' && (
         <div style={{ flex: 1, overflowY: 'auto', minWidth: 0 }}>
-          {listState === 'no-key' && (
-            <div style={{ padding: 40, color: C.dim, textAlign: 'center', lineHeight: 1.8 }}>
-              <div style={{ fontSize: 14, color: C.text }}>Connect your LSE API key to load the economic calendar.</div>
-              Get a free key at londonstrategicedge.com/data, then connect it from the key manager in the top-left corner.
-            </div>
-          )}
-          {listState === 'error' && <div style={{ padding: 40, color: C.down }}>Calendar feed unavailable. Retry shortly.</div>}
+          {typeof listState === 'number' && <EconomicProblem status={listState} what="the economic calendar" />}
           {listState === 'loading' && <div style={{ padding: 40, color: C.dim }}>Loading events…</div>}
           {listState === 'ok' && byDay.length === 0 && (
             <div style={{ padding: 40, color: C.dim }}>No events match the current filters.</div>
@@ -1015,7 +1038,7 @@ export default function EconomicCalendarPage(
         {/* detail pane: release history, so calendar/countries only (the macro
             views chart vault series and render their own pane). */}
         {selected && (prefs.view === 'calendar' || prefs.view === 'countries') && (
-          <EventDetail selected={selected} history={history} loading={histLoading}
+          <EventDetail selected={selected} history={history} loading={histLoading} error={histError}
             prefs={prefs} update={update} onClose={() => setSelected(null)} />
         )}
       </div>
@@ -1035,18 +1058,20 @@ function Num({ label, v, revised, strong }: { label: string; v: string | null; r
 
 // ── the per-event history chart pane ───────────────────────────────────────
 
-function EventDetail({ selected, history, loading, prefs, update, onClose }: {
+function EventDetail({ selected, history, loading, error, prefs, update, onClose }: {
   selected: { region: string; event: string };
-  history: EconEvent[] | null; loading: boolean;
+  history: EconEvent[] | null; loading: boolean; error: number | null;
   prefs: Prefs; update: (p: Partial<Prefs>) => void; onClose: () => void;
 }) {
   const today = isoDay(new Date());
+  const palette = usePlotPalette();
+  const lastPalette = useRef(palette);
   const chartRef = useRef<HTMLDivElement>(null);
   const instRef = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
     if (!chartRef.current) return;
-    const inst = echarts.init(chartRef.current);
+    const inst = echarts.init(chartRef.current, 'v5');
     instRef.current = inst;
     // The pane resizes with the window and with toolbar wrapping; echarts
     // only watches nothing by itself, so observe the container.
@@ -1091,7 +1116,7 @@ function EventDetail({ selected, history, loading, prefs, update, onClose }: {
         name: 'Actual', type: 'bar', data: actualData.map((v, i) => ({
           value: v,
           itemStyle: prefs.surpriseColors && v != null && cut[i].c != null
-            ? { color: v >= (cut[i].c as number) ? C.up : C.down, borderRadius: [2, 2, 0, 0] }
+            ? { color: v >= (cut[i].c as number) ? palette.up : palette.down, borderRadius: [2, 2, 0, 0] }
             : { color: C.actual, borderRadius: [2, 2, 0, 0] },
         })),
         barMaxWidth: 14, barCategoryGap: '30%',
@@ -1123,23 +1148,23 @@ function EventDetail({ selected, history, loading, prefs, update, onClose }: {
       animation: false,
       legend: {
         show: series.length > 1, top: 0, right: 8, icon: 'roundRect',
-        itemWidth: 10, itemHeight: 4, textStyle: { color: C.dim, fontSize: 10 },
+        itemWidth: 10, itemHeight: 4, textStyle: { color: palette.dim, fontSize: 10 },
       },
       grid: { left: 8, right: 16, top: 26, bottom: 8, containLabel: true },
       tooltip: {
-        trigger: 'axis', axisPointer: { type: 'cross', label: { backgroundColor: C.edge, color: C.text } },
-        backgroundColor: 'rgba(21,22,25,.96)', borderColor: C.edge,
-        textStyle: { color: C.text, fontSize: 11 },
+        trigger: 'axis', axisPointer: { type: 'cross', label: { backgroundColor: palette.edge, color: palette.text } },
+        backgroundColor: palette.panel, borderColor: palette.edge,
+        textStyle: { color: palette.text, fontSize: 11 },
         valueFormatter: (v: any) => (v == null ? '—' : fmt(v as number)),
       },
       xAxis: {
         type: 'category', data: x,
-        axisLine: { lineStyle: { color: C.edge } }, axisTick: { show: false },
-        axisLabel: { color: C.dim, fontSize: 10 },
+        axisLine: { lineStyle: { color: palette.edge } }, axisTick: { show: false },
+        axisLabel: { color: palette.dim, fontSize: 10 },
       },
       yAxis: {
         type: 'value', scale: true,
-        axisLabel: { color: C.dim, fontSize: 10, formatter: (v: number) => fmtVal(v, unit) },
+        axisLabel: { color: palette.dim, fontSize: 10, formatter: (v: number) => fmtVal(v, unit) },
         splitLine: { lineStyle: { color: 'rgba(255,255,255,0.05)', type: 'dashed' } },
       },
       // Inside zoom only (wheel / drag). The slider mini-map bar that used to
@@ -1147,11 +1172,13 @@ function EventDetail({ selected, history, loading, prefs, update, onClose }: {
       dataZoom: [{ type: 'inside' }],
       series,
     };
-  }, [cut, unit, prefs.chartType, prefs.showConsensus, prefs.showPrevious, prefs.surpriseColors]);
+  }, [cut, unit, prefs.chartType, prefs.showConsensus, prefs.showPrevious, prefs.surpriseColors, palette]);
 
   useEffect(() => {
-    instRef.current?.setOption(option as echarts.EChartsOption, { notMerge: true });
-  }, [option]);
+    const themeChanged = lastPalette.current !== palette;
+    lastPalette.current = palette;
+    instRef.current?.setOption(option as echarts.EChartsOption, { notMerge: !themeChanged });
+  }, [option, palette]);
 
   const hasNumbers = rows.some((r) => r.a != null || r.c != null);
 
@@ -1200,9 +1227,10 @@ function EventDetail({ selected, history, loading, prefs, update, onClose }: {
         {/* The chart div stays mounted through loading/empty states so the
             echarts instance and its ResizeObserver live exactly once. */}
         <div ref={chartRef} style={{ width: '100%', height: '100%' }} />
-        {(loading || !hasNumbers || cut.length === 0) && (
+        {(loading || error !== null || !hasNumbers || cut.length === 0) && (
           <div style={{ position: 'absolute', inset: 0, padding: 30, color: C.dim, lineHeight: 1.7, background: C.bg }}>
             {loading ? 'Loading history…'
+              : error !== null ? <EconomicProblem status={error} what="the event history" />
               : !hasNumbers && history
                 ? 'This event has no numeric prints (speeches and auctions list results without a chartable series). Pick a data release to see its history.'
                 : 'No releases inside this range. Widen it to All.'}
@@ -1231,12 +1259,12 @@ type MacroViewProps = {
 // calendar does.
 function useMacroCatalog() {
   const [rows, setRows] = useState<MacroRow[] | null>(null);
-  const [state, setState] = useState<'loading' | 'ok' | 'no-key' | 'error'>('loading');
+  const [state, setState] = useState<EconomicState>('loading');
   useEffect(() => {
     let dead = false;
     fetchMacroCatalog()
       .then((r) => { if (!dead) { setRows(r); setState('ok'); } })
-      .catch((e) => { if (!dead) setState(e.message === 'no-key' ? 'no-key' : 'error'); });
+      .catch((e) => { if (!dead) setState(economicStatus(e)); });
     return () => { dead = true; };
   }, []);
   return { rows, state };
@@ -1244,16 +1272,29 @@ function useMacroCatalog() {
 
 // Shared empty/loading/no-key body, so a missing key reads identically in
 // every macro view (and never as a broken table).
-function MacroState({ state, what }: { state: string; what: string }) {
-  if (state === 'no-key') {
-    return (
-      <div style={{ padding: 40, color: C.dim, textAlign: 'center', lineHeight: 1.8 }}>
-        <div style={{ fontSize: 14, color: C.text }}>Connect your LSE API key to load {what}.</div>
-        Get a free key at londonstrategicedge.com/data, then connect it from the key manager in the top-left corner.
-      </div>
-    );
-  }
-  if (state === 'error') return <div style={{ padding: 40, color: C.down }}>Macro feed unavailable. Retry shortly.</div>;
+function EconomicProblem({ status, what }: { status: number; what: string }) {
+  const message = status === 409 ? `Enter your LSE API key at the top to load ${what}.`
+    : status === 401 ? 'LSE did not accept this key. Replace your LSE API key in Connections.'
+    : status === 403 ? 'LSE denied economic data access for this key. Check the plan and key permissions in your LSE account.'
+    : status === 429 ? 'The LSE request limit was reached. Try again shortly.'
+    : `Could not load ${what}. Try again shortly.`;
+  return (
+    <div role="status" style={{ padding: 40, color: C.dim, textAlign: 'center', lineHeight: 1.8 }}>
+      <div style={{ fontSize: 14, color: C.text }}>{message}</div>
+      {status === 409 && (
+        <button type="button" onClick={() => document.dispatchEvent(new Event('lse-focus-key-entry'))}
+          style={{ color: C.text, textDecoration: 'underline', cursor: 'pointer' }}>Enter LSE API key</button>
+      )}
+      {status === 401 && (
+        <button type="button" onClick={() => document.getElementById('conn-bar')?.click()}
+          style={{ color: C.text, textDecoration: 'underline', cursor: 'pointer' }}>Open Connections</button>
+      )}
+    </div>
+  );
+}
+
+function MacroState({ state, what }: { state: EconomicState; what: string }) {
+  if (typeof state === 'number') return <EconomicProblem status={state} what={what} />;
   return <div style={{ padding: 40, color: C.dim }}>Loading {what}…</div>;
 }
 
@@ -1310,16 +1351,18 @@ function CountryPicker({ countries, value, onChange }: {
 function SeriesPane({ title, subtitle, unit, points, loading, error, range, onRange,
                      onClose, extra }: {
   title: string; subtitle: string; unit: string;
-  points: SeriesPoint[] | null; loading: boolean; error?: boolean;
+  points: SeriesPoint[] | null; loading: boolean; error: number | null;
   range: Prefs['macroRange']; onRange: (r: Prefs['macroRange']) => void;
   onClose: () => void; extra?: ReactNode;
 }) {
+  const palette = usePlotPalette();
+  const lastPalette = useRef(palette);
   const chartRef = useRef<HTMLDivElement>(null);
   const instRef = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
     if (!chartRef.current) return;
-    const inst = echarts.init(chartRef.current);
+    const inst = echarts.init(chartRef.current, 'v5');
     instRef.current = inst;
     const ro = new ResizeObserver(() => inst.resize());
     ro.observe(chartRef.current);
@@ -1351,19 +1394,19 @@ function SeriesPane({ title, subtitle, unit, points, loading, error, range, onRa
       animation: false,
       grid: { left: 8, right: 16, top: 18, bottom: 8, containLabel: true },
       tooltip: {
-        trigger: 'axis', axisPointer: { type: 'cross', label: { backgroundColor: C.edge, color: C.text } },
-        backgroundColor: 'rgba(21,22,25,.96)', borderColor: C.edge,
-        textStyle: { color: C.text, fontSize: 11 },
+        trigger: 'axis', axisPointer: { type: 'cross', label: { backgroundColor: palette.edge, color: palette.text } },
+        backgroundColor: palette.panel, borderColor: palette.edge,
+        textStyle: { color: palette.text, fontSize: 11 },
         valueFormatter: (v: any) => (v == null ? '—' : fmtMacro(v as number, unit)),
       },
       xAxis: {
         type: 'category', data: cut.map((p) => p.date),
-        axisLine: { lineStyle: { color: C.edge } }, axisTick: { show: false },
-        axisLabel: { color: C.dim, fontSize: 10 },
+        axisLine: { lineStyle: { color: palette.edge } }, axisTick: { show: false },
+        axisLabel: { color: palette.dim, fontSize: 10 },
       },
       yAxis: {
         type: 'value', scale: true,
-        axisLabel: { color: C.dim, fontSize: 10, formatter: (v: number) => fmtMacro(v, unit) },
+        axisLabel: { color: palette.dim, fontSize: 10, formatter: (v: number) => fmtMacro(v, unit) },
         splitLine: { lineStyle: { color: 'rgba(255,255,255,0.05)', type: 'dashed' } },
       },
       dataZoom: [{ type: 'inside' }],
@@ -1378,8 +1421,10 @@ function SeriesPane({ title, subtitle, unit, points, loading, error, range, onRa
         areaStyle: { color: C.actual + '1f' },
       }],
     };
-    instRef.current?.setOption(option as echarts.EChartsOption, { notMerge: true });
-  }, [cut, unit, title]);
+    const themeChanged = lastPalette.current !== palette;
+    lastPalette.current = palette;
+    instRef.current?.setOption(option as echarts.EChartsOption, { notMerge: !themeChanged });
+  }, [cut, unit, title, palette]);
 
   return (
     <div style={{ width: '44%', minWidth: 400, borderLeft: `1px solid ${C.edge}`, display: 'flex',
@@ -1425,10 +1470,10 @@ function SeriesPane({ title, subtitle, unit, points, loading, error, range, onRa
 
       <div style={{ flex: 1, minHeight: 0, padding: '4px 4px 0 4px', position: 'relative' }}>
         <div ref={chartRef} style={{ width: '100%', height: '100%' }} />
-        {(loading || error || cut.length === 0) && (
-          <div style={{ position: 'absolute', inset: 0, padding: 30, color: error ? C.down : C.dim, lineHeight: 1.7, background: C.bg }}>
+        {(loading || error !== null || cut.length === 0) && (
+          <div style={{ position: 'absolute', inset: 0, padding: 30, color: error !== null ? C.down : C.dim, lineHeight: 1.7, background: C.bg }}>
             {loading ? 'Loading history…'
-              : error ? 'This series could not be loaded.'
+              : error !== null ? <EconomicProblem status={error} what="the series history" />
               : 'No observations inside this range. Widen it to All.'}
           </div>
         )}
@@ -1443,14 +1488,14 @@ function SeriesPane({ title, subtitle, unit, points, loading, error, range, onRa
 function useSeries(sel: { symbol: string; dataset: string } | null) {
   const [points, setPoints] = useState<SeriesPoint[] | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<number | null>(null);
   useEffect(() => {
     if (!sel) { setPoints(null); return; }
     let dead = false;
-    setLoading(true); setError(false);
+    setLoading(true); setError(null);
     fetchMacroSeries(sel.symbol, sel.dataset)
       .then((p) => { if (!dead) setPoints(p); })
-      .catch(() => { if (!dead) { setPoints([]); setError(true); } })
+      .catch((e) => { if (!dead) { setPoints([]); setError(economicStatus(e)); } })
       .finally(() => { if (!dead) setLoading(false); });
     return () => { dead = true; };
   }, [sel?.symbol, sel?.dataset]);
@@ -1592,6 +1637,7 @@ function IndicatorsView({ prefs, update, search }: MacroViewProps) {
 // per tenor, so a country switch fetches its tenors in parallel; the board
 // needs none (the catalog carries each symbol's last print and its changes).
 function YieldsView({ prefs, update, search }: MacroViewProps) {
+  const palette = usePlotPalette();
   const { rows, state } = useMacroCatalog();
   const [mode, setMode] = useState<'curve' | 'board'>('curve');
   const [boardTenor, setBoardTenor] = useState('10Y');
@@ -1698,16 +1744,16 @@ function YieldsView({ prefs, update, search }: MacroViewProps) {
   const curveOption = {
     backgroundColor: 'transparent', animation: false,
     legend: { top: 0, right: 8, icon: 'roundRect', itemWidth: 10, itemHeight: 4,
-              textStyle: { color: C.dim, fontSize: 10 } },
+              textStyle: { color: palette.dim, fontSize: 10 } },
     grid: { left: 8, right: 16, top: 26, bottom: 6, containLabel: true },
-    tooltip: { trigger: 'axis', backgroundColor: 'rgba(21,22,25,.96)', borderColor: C.edge,
-               textStyle: { color: C.text, fontSize: 11 },
+    tooltip: { trigger: 'axis', backgroundColor: palette.panel, borderColor: palette.edge,
+               textStyle: { color: palette.text, fontSize: 11 },
                valueFormatter: (v: any) => (v == null ? '—' : `${Number(v).toFixed(3)}%`) },
     xAxis: { type: 'category', data: curveAxis.map((c) => c.tenor),
-             axisLine: { lineStyle: { color: C.edge } }, axisTick: { show: false },
-             axisLabel: { color: C.dim, fontSize: 10 } },
+             axisLine: { lineStyle: { color: palette.edge } }, axisTick: { show: false },
+             axisLabel: { color: palette.dim, fontSize: 10 } },
     yAxis: { type: 'value', scale: true,
-             axisLabel: { color: C.dim, fontSize: 10, formatter: (v: number) => `${v.toFixed(2)}%` },
+             axisLabel: { color: palette.dim, fontSize: 10, formatter: (v: number) => `${v.toFixed(2)}%` },
              splitLine: { lineStyle: { color: 'rgba(255,255,255,0.05)', type: 'dashed' } } },
     series: [
       { name: 'Latest', type: 'line', data: curveAxis.map((c) => c.now), connectNulls: true,
@@ -1718,7 +1764,7 @@ function YieldsView({ prefs, update, search }: MacroViewProps) {
         lineStyle: { color: C.previous, width: 1.5, type: 'dotted' }, itemStyle: { color: C.previous }, symbol: 'none' },
       ...(hasReal ? [{
         name: 'Real (linked)', type: 'line', data: curveAxis.map((c) => realAt(c.tenor)),
-        connectNulls: true, lineStyle: { color: C.up, width: 1.5 }, itemStyle: { color: C.up },
+        connectNulls: true, lineStyle: { color: palette.up, width: 1.5 }, itemStyle: { color: palette.up },
         symbol: 'circle', symbolSize: 4,
       }] : []),
     ],
@@ -1870,7 +1916,7 @@ function CurveChart({ option }: { option: any }) {
   const inst = useRef<echarts.ECharts | null>(null);
   useEffect(() => {
     if (!ref.current) return;
-    const i = echarts.init(ref.current);
+    const i = echarts.init(ref.current, 'v5');
     inst.current = i;
     const ro = new ResizeObserver(() => i.resize());
     ro.observe(ref.current);

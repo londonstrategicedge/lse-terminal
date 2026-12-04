@@ -1,0 +1,123 @@
+/* Alternate themes use the dark layout with a different neutral surface
+   palette. Market gains, losses and warnings keep their own colours. */
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"]) {
+  color-scheme: dark;
+  --hairline: rgba(255, 255, 255, .07);
+  --up: #8ab8a9;
+  --down: #d0979a;
+  --warning: #c5b18c;
+  --err: #d9a0a2;
+  --err-bg: #32282a;
+  --err-edge: #6a4b4e;
+  --ohlcv-bg: #273732;
+  --ohlcv-tx: #aed0c4;
+  --cs-act: var(--bg2);
+  --cs-act-h: var(--hover);
+  --cs-act-ink: var(--text);
+  --cs-act-edge: var(--line-strong);
+  --cs-act-edge-h: var(--accent-bar);
+  --cs-on: var(--text);
+  --cs-on-ink: var(--bg);
+  --cs-ring: rgba(255, 255, 255, .17);
+  --cs-input-bg: var(--bg);
+  --cs-input-border: var(--line-strong);
+  --cs-placeholder: var(--dim);
+  --cs-code-bg: var(--bg);
+  --cs-thread: var(--edge);
+  --terminal-chart-bg: var(--bg);
+  --terminal-chart-axis: var(--dim);
+  --terminal-chart-divider: var(--edge);
+}
+
+/* Midnight uses cool grey surfaces and a slate chart grid. */
+html[data-terminal-theme="midnight"] {
+  --bg: #191d24;
+  --bg2: #20252d;
+  --panel: #242a33;
+  --edge: #3d444e;
+  --hover: #303741;
+  --active: #373f4b;
+  --quote: #2b323c;
+  --item: #292f39;
+  --raise: #353e4a;
+  --raise-h: #414b58;
+  --text: #e3e6eb;
+  --dim: #b4bbc5;
+  --title: #c8ced5;
+  --line-strong: #76808f;
+  --accent-bar: #aeb8c5;
+  --dash: #555f6c;
+  --scroll: #49515d;
+  --scroll-h: #626c7a;
+  --terminal-chart-grid: #2c333e;
+}
+
+/* Forest gives the charcoal surfaces a slight grey-green cast. */
+html[data-terminal-theme="forest"] {
+  --bg: #1b211e;
+  --bg2: #212824;
+  --panel: #272e29;
+  --edge: #3d4740;
+  --hover: #323b35;
+  --active: #38433c;
+  --quote: #2d3730;
+  --item: #2c352e;
+  --raise: #364239;
+  --raise-h: #424f45;
+  --text: #e5e9e5;
+  --dim: #b6c0b7;
+  --title: #cbd3cc;
+  --line-strong: #758479;
+  --accent-bar: #aebbb0;
+  --dash: #556358;
+  --scroll: #49574d;
+  --scroll-h: #626f65;
+  --terminal-chart-grid: #303a33;
+}
+
+/* High Contrast uses clear white text and stronger grey rules. */
+html[data-terminal-theme="contrast"] {
+  --bg: #101010;
+  --bg2: #161616;
+  --panel: #1c1c1c;
+  --edge: #777;
+  --hover: #303030;
+  --active: #3b3b3b;
+  --quote: #272727;
+  --item: #252525;
+  --raise: #383838;
+  --raise-h: #484848;
+  --text: #fafafa;
+  --dim: #d4d4d4;
+  --title: #ededed;
+  --line-strong: #bdbdbd;
+  --accent-bar: #e6e6e6;
+  --dash: #929292;
+  --scroll: #777;
+  --scroll-h: #aaa;
+  --up: #a2c9b9;
+  --down: #e1acaf;
+  --terminal-chart-grid: #3d3d3d;
+}
+
+/* Bridge the neutral utilities used by the React analytics panels. */
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  [class~="bg-[#1c1c1c]"] { background-color: var(--bg); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  :is([class~="bg-[#262626]"], [class~="hover:bg-[#262626]"]:hover) { background-color: var(--bg2); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  :is([class~="bg-[#343434]"], [class~="hover:bg-[#343434]"]:hover) { background-color: var(--hover); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  [class~="bg-[#3a3a3a]"] { background-color: var(--edge); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  :is([class~="border-[#3a3a3a]"], [class~="border-[#2a2a35]"]) { border-color: var(--edge); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  :is([class~="text-[#e8e8e8]"], [class~="hover:text-[#e8e8e8]"]:hover) { color: var(--text); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  :is([class~="text-[#808080]"], [class~="text-[#b0b0b0]"], [class~="hover:text-[#b0b0b0]"]:hover) { color: var(--dim); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  [class~="text-[#21b3a4]"] { color: var(--up); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  [class~="text-[#f0426c]"] { color: var(--down); }
+html:is([data-terminal-theme="midnight"], [data-terminal-theme="forest"], [data-terminal-theme="contrast"])
+  [class~="text-[#c58435]"] { color: var(--warning); }

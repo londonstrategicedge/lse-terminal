@@ -86,10 +86,11 @@ function screen(store) {
                   acctPreview: {}, examples: [], linkOld: false, addOpen: false, addBusy: false, addFocus: '',
                   addDraft: { name: '', path: '', args: '' }, addError: null, ownGuide: undefined, notes: {},
                   errors: {}, keysOpen: {}, keyDrafts: {} },
-    LSE_DEMO_KEYS: new Set(['lse-sim']),
+    BUILT_IN_BROKERS: new Set(['lse-hosted', 'lse-sim', 'paper', 'paper-fast']),
     localStorage: store,
     csSection: (t) => node('SECTION', 'section:' + t),
     csLseCard: () => node('DIV', 'lse'),
+    personalMarkets: { rows: body => body.appendChild(node('DIV', 'exchange feeds')) },
     csExampleRow: (x) => node('DIV', 'listed:' + x.key),
     csBrokerRow: (e) => node('DIV', 'row:' + e.key),
     csAddBrokerRow: () => node('DIV', 'add'),
@@ -602,15 +603,14 @@ if (!CHROME) {
       const listedIn = (f) => f.kids.filter((k) => k.key).map((k) => k.key);
       const has = (f, cls) => f.kids.some((k) => new RegExp('\\b' + cls + '\\b').test(k.cls));
       const found = [];
-      // a window where the sheet stays under its cap;
-      // and a shorter one, where the rows below take the sheet past its cap
+      // Include a viewport whose broker rows overflow the sheet.
       for (const height of [1000, 800]) {
         const frames = await opened(page, base, { width: 1600, height, kept: true });
         const first = frames[0], last = frames.at(-1);
         assert.deepEqual(listedIn(first), keys, 'the first paint has the listed rows');
         assert.ok(has(first, 'cs-wait') && !has(first, 'cs-add'), 'the rows below wait at the first paint');
         assert.ok(has(last, 'cs-add') && !has(last, 'cs-wait'), 'the rows below came');
-        if (height === 800) assert.ok(!first.capped && last.capped, 'the rows below took the sheet past its cap');
+        if (height === 800) assert.ok(last.capped, 'the short sheet scrolls after all its rows arrive');
         for (const m of moves(frames)) found.push(`1600x${height}: ${m}`);
       }
       // none known (the first open): what is painted first holds still

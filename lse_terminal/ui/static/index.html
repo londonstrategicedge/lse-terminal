@@ -1,25 +1,12 @@
 <!doctype html>
 <!-- The "dark" class is how the chart engine (and its Tailwind tokens) select
      the dark palette, matching the terminal's near-black chrome. -->
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="dark" data-terminal-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./terminal-theme.js"></script>
 <script>
-// Theme boot: replay the saved choice BEFORE the stylesheets paint, so a
-// light-mode relaunch never flashes dark. app.js owns the toggle button;
-// the html tag ships class="dark", light mode is that class removed (the
-// chart bundle's Tailwind dark: tokens key off the same class).
-try {
-  if (localStorage.getItem("lset-theme") === "light")
-    document.documentElement.classList.remove("dark");
-} catch (e) { /* storage disabled: stay dark */ }
-// Mirror the class onto data-theme. The chart bundle's Tailwind config
-// compiles every dark: variant against [data-theme="dark"] (not .dark), so
-// without this attribute the React islands' dark styles never fire and
-// their panels render light on a dark app (seen on QUANT MODELS cards).
-document.documentElement.setAttribute("data-theme",
-  document.documentElement.classList.contains("dark") ? "dark" : "light");
 // This window's name. The terminal can be open in several windows (one per
 // monitor); the address says which this is (?win=) and which view it opened
 // on (?view=), and `token` is new for every page load. Every request the
@@ -52,9 +39,15 @@ document.documentElement.setAttribute("data-theme",
 })();
 </script>
 <title>LSE Terminal</title>
+<link rel="icon" type="image/png" href="./assets/terminal.png">
 <link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./import-instrument.css">
 <link rel="stylesheet" href="./chart/chart.css">
 <link rel="stylesheet" href="./dash/dash.css">
+<link rel="stylesheet" href="./assistant.css">
+<link rel="stylesheet" href="./exchange-book.css">
+<link rel="stylesheet" href="./terminal-palettes.css">
+<link rel="stylesheet" href="./theme-picker.css">
 <script src="./vendor/lightweight-charts.4.2.0.js"></script>
 <link rel="stylesheet" href="./vendor/xterm.css">
 <script src="./vendor/xterm.js"></script>
@@ -76,7 +69,7 @@ document.documentElement.setAttribute("data-theme",
       <button id="conn-bar" title="Manage API keys and data sources">
         <span id="conn-main">
           <span id="conn-title">London Strategic Edge</span>
-          <span id="conn-sub">No data key</span>
+          <span id="conn-sub">Checking data connection…</span>
         </span>
         <span id="conn-caret">&#9662;</span>
       </button>
@@ -121,7 +114,13 @@ document.documentElement.setAttribute("data-theme",
          it is not a section. app.js setupWindows() wires it and hides it on
          the hosted page. -->
     <button id="win-new" title="Open this view in a new window (Ctrl+Shift+N). Ctrl-click any tab to open that tab in a new window." aria-label="Open this view in a new window"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.7" y="4.7" width="9.6" height="9.6" rx="1"/><path d="M4.7 4.7V2.7a1 1 0 0 1 1-1h7.6a1 1 0 0 1 1 1v7.6a1 1 0 0 1-1 1h-2"/></svg><span>NEW WINDOW</span></button>
-    <button id="theme-toggle" title="Switch between light and dark">&#9728;&#65039;</button>
+    <div id="terminal-theme">
+      <button id="theme-toggle" type="button" title="Colour theme"
+              aria-label="Colour theme" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-options">
+        Theme<span class="theme-chevron" aria-hidden="true"></span>
+      </button>
+      <div id="theme-options" role="menu" aria-label="Colour theme" hidden></div>
+    </div>
   </div>
   <!-- Pro-terminal secondary bar: the active section's sub-views,
        centered under the rail. app.js renderSubrail() fills it per section
@@ -129,6 +128,33 @@ document.documentElement.setAttribute("data-theme",
        without a handler render as quiet Coming-soon placeholders). MY DATA
        keeps it hidden entirely rather than showing an empty strip. -->
   <nav id="subrail" class="hidden"></nav>
+  <div id="lse-key-prompt" hidden>
+    <label id="lse-key-label" for="lse-key">Enter your LSE API key for full data access.</label>
+    <span id="lse-key-connection-state" role="status" hidden></span>
+    <button id="lse-key-retry" type="button" hidden>Retry</button>
+    <div id="browse-key">
+      <form class="lse-api-key-form">
+        <div class="lse-key-row">
+          <input id="lse-key" type="text" class="cs-secret" data-key-clipboard="true" aria-label="LSE API key" placeholder="LSE API key" required autocomplete="off" spellcheck="false">
+          <button type="submit">Enter</button>
+        </div>
+        <p class="lse-key-status" role="status" aria-live="polite"></p>
+        <details class="lse-key-guide">
+          <summary>How do I get a key?</summary>
+          <ol class="lse-key-global">
+            <li>Sign in to <a href="https://londonstrategicedge.com/data#api" target="_blank" rel="noopener noreferrer">LSE API keys</a>.</li>
+            <li>Under <strong>London Strategic Edge Global Markets</strong>, copy an active key or select <strong>Issue key</strong>.</li>
+            <li>Paste the key here and select <strong>Enter</strong>.</li>
+          </ol>
+          <ol class="lse-key-exchange" hidden>
+            <li>If you need a subscription, <a class="lse-key-plans" target="_blank" rel="noopener noreferrer"></a>.</li>
+            <li>Complete any required subscriber agreement in <a class="lse-key-billing" target="_blank" rel="noopener noreferrer">Billing</a>.</li>
+            <li>In <a href="https://londonstrategicedge.com/data#api" target="_blank" rel="noopener noreferrer">LSE API keys</a>, copy the active key under <strong class="lse-key-product"></strong>. Paste it here and select <strong>Enter</strong>.</li>
+          </ol>
+        </details>
+      </form>
+    </div>
+  </div>
   <div id="controls">
   <!-- No data-source dropdown: the active rail tab decides the source.
        MARKETS is live LSE data (API key), BACKTEST / MY DATA are the
@@ -163,6 +189,9 @@ document.documentElement.setAttribute("data-theme",
        access AND the charted instrument maps to a recorded futures contract
        (/api/mbo/status). For everyone else the button never exists, so the
        toolbar advertises nothing the plan cannot serve. -->
+  <button id="order-book-open" class="hidden" type="button" aria-controls="exchange-book" title="Show the order book beside the chart">Order book</button>
+  <!-- The order book through time behind the candles: a Nasdaq or a CME chart of the LSE connection (depth-map.js). -->
+  <button id="depth-map-open" class="hidden" type="button" aria-pressed="false" title="Draw the order book through time behind the candles">Depth map</button>
   <button id="l3-open" class="hidden" title="Order-by-order flow for this instrument">Level 3 data</button>
   <!-- Right group order: layout grid, then Templates,
        then Chart layout. Templates is the toolbar door to the same store as
@@ -182,7 +211,7 @@ document.documentElement.setAttribute("data-theme",
 <div id="ind-panel" class="hidden">
   <input id="ind-search" placeholder="Search indicators&hellip;" spellcheck="false" autocomplete="off">
   <div id="ind-list"></div>
-  <button id="ind-create">+ Create custom indicator (Python)</button>
+  <button id="ind-create">Open indicator editor</button>
 </div>
 <!-- Per-indicator parameter editor, opened from a chip or an active row. -->
 <div id="ind-cfg" class="hidden"></div>
@@ -207,8 +236,8 @@ document.documentElement.setAttribute("data-theme",
   </div>
   <div id="ed-body">
   <div id="ed-side">
-    <button id="ed-new">+ New indicator (Python)</button>
-    <button id="ed-new-brue">+ New indicator (Brue)</button>
+    <button id="ed-new-pine">+ New Pine indicator</button>
+    <button id="ed-new">+ New Python indicator</button>
     <div class="ed-side-label">Your indicators</div>
     <div id="ed-list"></div>
     <div class="ed-side-label">Examples</div>
@@ -216,7 +245,7 @@ document.documentElement.setAttribute("data-theme",
   </div>
   <div id="ed-main">
     <div id="ed-bar">
-      <input id="ed-name" placeholder="my_indicator.py" spellcheck="false">
+      <input id="ed-name" placeholder="my_indicator.pine" spellcheck="false">
       <button id="ed-save">Save</button>
       <button id="ed-ask" title="Send this code to the assistant on the right">Ask AI</button>
       <button id="ed-delete">Delete</button>
@@ -247,6 +276,16 @@ document.documentElement.setAttribute("data-theme",
        Opt-in via the header Docs toggle (hidden by default;
        it was eating 360px the code column needs). -->
   <div id="ed-help" class="hidden">
+    <div id="ed-help-pine">
+      <div class="ed-help-title">Pine Script indicators</div>
+      <p>Use <code>overlay = true</code> to draw over the candles, or <code>overlay = false</code> for a separate pane.</p>
+      <pre class="ed-help-code">//@version=6
+indicator("EMA 20", overlay = true)
+length = input.int(20, "Length")
+plot(ta.ema(close, length))</pre>
+      <p>The preview runs on the open chart’s candles. Save your <code>.pine</code> file to add it to Indicators.</p>
+    </div>
+    <div id="ed-help-python" hidden>
     <div class="ed-help-title">How it works</div>
     <ol class="ed-steps">
       <li><span>1</span><div>You write one function. It receives
@@ -288,10 +327,11 @@ def my_ind(df, length=20):
       <code>Share</code>
       <div>An indicator is one file; send it to someone and they drop it in
         their editor.</div>
-      <code>.brue</code>
-      <div>Prefer a script? Every <code>plot()</code> is a line,
-        <code># title:</code> names it, <code># panel: price|below</code>
-        places it.</div>
+      <code>.pine</code>
+      <div>A Pine Script indicator, written or pasted as it is. It runs here
+        in the app, on the chart's own bars, and draws its plots, shapes,
+        labels, lines, boxes and tables on the chart.</div>
+    </div>
     </div>
   </div>
   </div>
@@ -312,9 +352,15 @@ def my_ind(df, length=20):
       <span class="air-exp-chev">&#187;</span>
       <span class="air-exp-label">Watchlist</span>
     </button>
+    <div id="market-search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+      <input type="search" id="market-search-input" aria-label="Search symbols or companies" placeholder="Search symbols or companies" autocomplete="off" spellcheck="false" aria-controls="watchlist">
+      <button id="market-search-clear" type="button" aria-label="Clear symbol search" hidden>&times;</button>
+    </div>
     <div id="watchlist"></div>
   </aside>
   <section id="charts">
+    <div id="chart-feed" hidden><span id="chart-feed-price"></span><span id="chart-feed-status" role="status"></span></div>
     <div id="ind-active"></div>
     <div id="chart-wrap">
       <div id="legend"></div>
@@ -367,10 +413,8 @@ def my_ind(df, length=20):
             <option value="walkforward">Walk-forward</option>
           </select>
           <button id="bt-run">&#9654; Run</button>
-          <button id="bt-algo" title="Run this strategy live on the paper broker (Brue Connect)">&#9889; Live paper</button>
           <button id="bt-close">Close</button>
         </div>
-        <div id="algo-strip" class="hidden"></div>
         <div id="bt-options">
           <label>From <input id="bt-from" type="date" title="Trade window start (UTC)"></label>
           <label>To <input id="bt-to" type="date" title="Trade window end (UTC)"></label>
@@ -402,30 +446,22 @@ def my_ind(df, length=20):
        retired: the tab now lands straight in the
        last-used mode (Algo Development on first launch) and the subrail
        switches modes, with the old card descriptions as its tooltips. -->
-  <!-- MARKETS without a key lands here: live data needs the free LSE API
-       key, so the tab itself is the connect form until one is saved. -->
   <section id="lse-connect" class="hidden">
-    <div class="bt-choice-inner">
-      <div class="bt-choice-title">Connect your LSE API key</div>
-      <div class="bt-choice-sub">Markets streams live data from London
-      Strategic Edge, so it needs your free API key. Get one at
-      <!-- #api lands on the Databank's API section, whose credential panel
-           mints the key ("Sign in to get your key" -> "Generate key"). The
-           bare /data URL drops a new user at the top of a long catalogue
-           page, and on mobile the overview copy of that panel is
-           hidden md:block, so the one thing they came for is not on screen. -->
-      <a href="https://londonstrategicedge.com/data#api" target="_blank"
-      rel="noopener">londonstrategicedge.com/data</a>, then paste it below.
-      The key is saved in this machine's local config file and never leaves
-      it. Your own imported files live under BACKTEST and MY DATA.</div>
-      <div id="lse-keyline" class="ai-keyline">
-        <!-- A key box no browser offers to save: a text box masked by the
-             stylesheet (.cs-secret), never a password box (csSecretBox). -->
-        <input id="lse-key" type="text" class="cs-secret" placeholder="lse_live_..."
-               spellcheck="false" autocomplete="off">
-        <button id="lse-connect-btn">Connect</button>
-      </div>
-      <pre id="lse-key-err" class="hidden"></pre>
+    <div class="guest-chart-bar">
+      <img id="guest-chart-logo" alt="" hidden>
+      <select id="guest-sample" aria-label="Chart symbol"></select>
+      <select id="guest-interval" aria-label="Chart interval">
+        <option value="1m">1m</option><option value="5m">5m</option><option value="15m">15m</option><option value="1h" selected>1h</option><option value="1d">1D</option>
+      </select>
+      <span id="guest-price" aria-label="Chart price"></span>
+      <span id="guest-sample-label">Global Markets</span>
+      <button type="button" id="guest-exchange-key" hidden></button>
+      <time id="guest-chart-date"></time>
+      <button type="button" id="guest-chart-retry" hidden>Retry</button>
+    </div>
+    <div id="guest-plot">
+      <div id="guest-chart" role="img" aria-label="Market chart"></div>
+      <p id="guest-chart-status" role="status"></p>
     </div>
   </section>
   <!-- Host for the ported manual backtester (mounted on demand). -->
@@ -440,6 +476,7 @@ def my_ind(df, length=20):
   <div id="conn-screen" class="hidden">
     <div id="cs-card">
       <div id="cs-head"><span>Connections</span>
+        <button type="button" id="cs-models" hidden>AI providers</button>
         <button id="cs-close" title="Close">&times;</button></div>
       <div id="cs-body"></div>
     </div>
@@ -495,36 +532,90 @@ def my_ind(df, length=20):
        pick an instrument or dataset, and pull its history straight into the
        library. The engine pages through supported customer reads with your LSE key. -->
   <div id="lsb-modal" class="hidden">
-    <div id="lsb-card">
-      <div id="lsb-head"><span>Import from LSE</span>
-        <button id="lsb-close" title="Close">&times;</button></div>
-      <p class="src-help">Import available market candles, economic series and
-      bond yields with your LSE key. Choose an instrument and range to add a
-      complete dataset to your library for charts and backtests.</p>
-      <div id="lsb-key-hint" class="hidden">No LSE API key set. Add your free
-        key under <b>MARKETS</b> first; the databank uses the same key.</div>
+    <div id="lsb-card" role="dialog" aria-modal="true" aria-labelledby="lsb-title">
+      <div id="lsb-head"><span id="lsb-title">Import market data</span>
+        <button id="lsb-close" type="button" aria-label="Close">&times;</button></div>
+      <div id="lsb-sources" role="group" aria-label="Data provider">
+        <button type="button" data-provider="lse" aria-label="LSE" aria-controls="lsb-lse-sources">
+          <span class="import-provider-mark" data-import-mark="lse" aria-hidden="true"></span>
+        </button>
+        <button type="button" data-provider="massive" data-source="massive">
+          <span class="import-provider-mark" data-import-mark="massive" aria-hidden="true"></span><span>Massive</span>
+        </button>
+        <button type="button" data-provider="databento" data-source="databento">
+          <span class="import-provider-mark" data-import-mark="databento" aria-hidden="true"></span><span>Databento</span>
+        </button>
+        <button type="button" data-provider="polymarket" data-source="polymarket">
+          <span class="import-provider-mark" data-import-mark="polymarket" aria-hidden="true"></span><span>Polymarket</span>
+        </button>
+      </div>
+      <div id="lsb-lse-sources" role="group" aria-label="LSE market source">
+        <button type="button" data-source="lse">Global Markets</button>
+        <button type="button" data-source="cme">CME</button>
+        <button type="button" data-source="nasdaq">Nasdaq</button>
+      </div>
+      <div id="lsb-access" class="hidden">
+        <div id="lsb-access-heading"></div>
+        <p id="lsb-key-hint" role="status"></p>
+        <div id="lsb-access-actions"></div>
+        <form id="lsb-credential" class="hidden">
+          <label for="lsb-key-input" id="lsb-key-label">API key</label>
+          <div class="lsb-credential-row">
+            <input id="lsb-key-input" type="text" class="cs-secret" data-key-clipboard="true" autocomplete="off" spellcheck="false" required>
+            <button type="submit" id="lsb-connect-key">Connect</button>
+            <button type="button" id="lsb-cancel-key">Cancel</button>
+          </div>
+          <label id="lsb-remember-label" class="hidden"><input id="lsb-remember-key" type="checkbox"> Remember on this Windows account</label>
+          <p id="lsb-credential-status" role="status"></p>
+        </form>
+      </div>
+      <div id="lsb-source-summary" class="hidden">
+        <span id="lsb-connected-label"></span>
+        <span id="lsb-discovery" role="status"></span>
+        <span id="lsb-catalogue-notice" role="status"></span>
+        <button type="button" id="lsb-refresh-source">Refresh</button>
+      </div>
       <div id="lsb-body" class="hidden">
         <div id="lsb-sets"></div>
         <div id="lsb-mid">
-          <input id="lsb-search" placeholder="Search symbol or name" spellcheck="false">
-          <div id="lsb-list"></div>
+          <input id="lsb-search" type="search" aria-label="Search symbol or name" placeholder="Search symbol or name" spellcheck="false">
+          <label id="lsb-prediction-filter" class="hidden">Market status
+            <select id="lsb-prediction-status">
+              <option value="all">All markets</option><option value="open">Open</option>
+              <option value="closed">Closed</option><option value="resolved">Resolved</option>
+            </select>
+          </label>
+          <div id="lsb-list" aria-label="Instruments"></div>
+          <div id="lsb-event-filters" class="hidden">
+            <label>Region <input id="lsb-region" placeholder="Optional, e.g. US" maxlength="80"></label>
+            <label>Event <input id="lsb-event" placeholder="Optional, e.g. CPI" maxlength="80"></label>
+          </div>
+          <button id="lsb-more" class="hidden" type="button">Show more</button>
         </div>
         <div id="lsb-side">
           <div id="lsb-info" class="md-help">Pick a dataset on the left, then an instrument.</div>
-          <!-- Presets over pickers: timeframe and range
-               are one-click chip rows; the date inputs stay as the custom
-               escape hatch and are auto-filled by the Range chips. -->
+          <div id="lsb-plan" class="hidden"><span id="lsb-plan-copy"></span>
+            <a href="https://londonstrategicedge.com/pricing" target="_blank" rel="noopener noreferrer">Upgrade for older history</a>
+          </div>
+          <label id="lsb-product-wrap" class="hidden">Data type
+            <select id="lsb-product"></select></label>
+          <label id="lsb-schema-wrap" class="hidden">Databento schema
+            <select id="lsb-schema"></select></label>
           <div class="lsb-field" id="lsb-tf-wrap">Timeframe<div id="lsb-tf" class="lsb-chips"></div></div>
-          <div class="lsb-field">Range<div id="lsb-range" class="lsb-chips"></div></div>
-          <label>From <input id="lsb-start" type="date"></label>
-          <label>To <input id="lsb-end" type="date"></label>
+          <div class="lsb-field"><span id="lsb-date-label">Date range (UTC)</span><div id="lsb-range" class="lsb-chips"></div></div>
+          <label id="lsb-intraday-wrap" class="hidden"><input id="lsb-intraday" type="checkbox"> Enter UTC times</label>
+          <div id="lsb-dates">
+            <label>From <input id="lsb-start" type="date"></label>
+            <label>To <input id="lsb-end" type="date"></label>
+          </div>
           <label>Library folder <input id="lsb-folder" list="lsb-folders" placeholder="LSE" spellcheck="false">
             <datalist id="lsb-folders"></datalist></label>
           <button id="lsb-go" disabled>Download to library</button>
-          <div id="lsb-status" class="hidden"></div>
+          <button id="lsb-approve-cost" class="hidden" type="button"></button>
           <div id="lsb-quota" class="md-help"></div>
         </div>
       </div>
+      <div id="lsb-status" class="hidden" role="status"></div>
     </div>
   </div>
   <!-- Algo Development IDE (BACKTEST > Algo Development): a real folder
@@ -566,12 +657,14 @@ def my_ind(df, length=20):
         <div id="py-preview-head">
           <span id="py-preview-title"></span>
           <span class="ml-code-spacer"></span>
+          <a id="py-preview-download" download>Download CSV</a>
           <button id="py-preview-close" title="Back to the editor">&#10005;</button>
         </div>
         <div id="py-preview-table"></div>
-        <!-- Reveals more of the already-fetched window (the rows endpoint
-             ships up to 5000 at once), so no engine change is needed. -->
-        <button id="py-preview-more" class="hidden"></button>
+        <div id="py-preview-pages" class="hidden" role="group" aria-label="Dataset pages">
+          <button id="py-preview-back" type="button">Previous</button>
+          <button id="py-preview-more" type="button">Next</button>
+        </div>
       </div>
       <!-- Same two-layer highlighted editor as the workspace IDE and the
            ML blueprint: coloured tokens underneath, transparent-text
@@ -817,10 +910,8 @@ def my_ind(df, length=20):
         </div>
       </div>
     </div>
-    <!-- In-terminal paper reader. The engine fetches
-         the publisher's PDF (/api/research/pdf, user-machine egress, local
-         app only) and the iframe shows it same-origin as a blob. Hosted
-         terminals never enter this view; their titles stay external links. -->
+    <!-- The desktop reader displays a stored PDF from the LSE research
+         library. Titles in the hosted preview open as external links. -->
     <div id="rs-reader" class="hidden">
       <div id="rs-reader-head">
         <button id="rs-reader-back">&#8592; ARTICLES</button>
@@ -876,10 +967,31 @@ def my_ind(df, length=20):
            or by the AI assistant; this row is editor tabs + RUN only. -->
       <div id="wsx-tabs-row">
         <div id="wsx-tabs"></div>
+        <span id="wsx-review-tab" hidden></span>
         <span class="ml-code-spacer"></span>
         <button id="wsx-run" title="Run the open file below: a strategy runs as a backtest, anything else as a script">RUN</button>
       </div>
       <div id="wsx-edwrap">
+        <section id="wsx-file-review" aria-label="Assistant file changes" hidden>
+          <div class="wsx-review-head"><span id="wsx-review-state" role="status"></span><span id="wsx-review-count"></span><button type="button" id="wsx-review-edit" hidden>Edit file</button><button type="button" id="wsx-review-close" aria-label="Close file changes">×</button></div>
+          <pre id="wsx-review-code" tabindex="0" aria-label="File changes"></pre>
+        </section>
+        <!-- A data file clicked in the explorer opens here, as a tab beside
+             the code: its columns and 100 rows a page (wsxOpenData). -->
+        <div id="wsx-preview" class="hidden">
+          <div id="wsx-preview-head">
+            <span id="wsx-preview-title"></span>
+            <span class="ml-code-spacer"></span>
+            <button id="wsx-preview-copy" type="button" title="Copy the Python that loads this file">Copy code</button>
+            <a id="wsx-preview-download" download>Download CSV</a>
+            <button id="wsx-preview-close" type="button" title="Close this tab">&#10005;</button>
+          </div>
+          <div id="wsx-preview-table"></div>
+          <div id="wsx-preview-pages" class="hidden" role="group" aria-label="Dataset pages">
+            <button id="wsx-preview-back" type="button">Previous</button>
+            <button id="wsx-preview-more" type="button">Next</button>
+          </div>
+        </div>
         <!-- Highlight backdrop: the textarea's text is transparent, this pre
              carries the VS Code style token colours underneath it. The
              gutter is the VS Code line-number strip, scroll-synced in JS.
@@ -1014,7 +1126,7 @@ def my_ind(df, length=20):
         <p class="md-help">Files import instantly under their file name;
         rename or drag them into folders in the library. Price files become
         chartable symbols; anything else with a time column becomes an
-        <b>alternative dataset</b> your Brue strategies can <code>use</code>.</p>
+        <b>alternative dataset</b>.</p>
         <button id="md-econcal" title="Global macro releases with full history charts">
           <span class="md-ec-title">Economic Calendar</span>
           <span class="md-ec-sub">Every macro release worldwide, charted: CPI, NFP,
@@ -1022,16 +1134,7 @@ def my_ind(df, length=20):
         </button>
       </div>
     </section>
-  <!-- AI rail: the permanent right-hand panel, the mirror of the left
-       sidebar, present on every tab (no close button
-       for the same reason the watchlist has none). The provider dropdown
-       leads with the hosted LSE Assistant (works with just the LSE API key)
-       and then the user's OWN agent CLIs (Claude, ChatGPT/Codex, Gemini,
-       Kimi, Qwen, Copilot, OpenCode), signed in to their own account.
-       Agent CLIs get two views: Chat (/api/ai/chat structured turns) and
-       Terminal (the agent's TUI over /api/ai/pty, needed once for
-       interactive sign-in); the LSE Assistant is chat-only over the
-       /api/assistant SSE proxy. A drag handle on the left edge resizes. -->
+  <!-- AI rail for managed models, personal endpoints and connected agent CLIs. -->
   <!-- Level 3 rail: order-by-order flow, between the charts and the trade
        ticket. Opened by the toolbar Level 3 button;
        lives outside #ai-rail so the assistant keeps its own width. -->
@@ -1053,6 +1156,62 @@ def my_ind(df, length=20):
     <div class="l3-label">Order flow <span id="l3-win"></span></div>
     <div id="l3-tape"></div>
   </aside>
+    <aside id="exchange-book" aria-label="Exchange order book" hidden>
+      <div id="depth-resize" role="separator" tabindex="0" aria-label="Resize order book" aria-orientation="vertical" aria-valuemin="270" aria-valuemax="620"></div>
+      <div class="depth-heading">
+        <span class="depth-section-title">Order book</span>
+        <button type="button" id="depth-source" title="Choose the order book data provider and instrument">Source ▾</button>
+      </div>
+      <div class="depth-heading depth-instrument">
+        <div><h2 id="depth-symbol"></h2><small id="depth-provider"></small></div>
+        <button type="button" id="depth-close" aria-label="Close order book" title="Close order book">×</button>
+      </div>
+      <div class="depth-segments" role="group" aria-label="Depth level">
+        <button type="button" id="depth-l1">Level 1</button><button type="button" id="depth-l2">Level 2</button><button type="button" id="depth-l3">Level 3 · Order flow</button>
+      </div>
+      <div id="depth-inside" aria-label="Inside market"><div><small>Best bid</small><strong id="depth-best-bid">—</strong></div><div><small>Spread</small><strong id="depth-spread">—</strong></div><div><small>Best ask</small><strong id="depth-best-ask">—</strong></div></div>
+      <div class="depth-mode" id="depth-demo-mode" hidden>
+        <strong id="depth-demo-label" hidden>Simulated data</strong>
+        <button id="depth-preview" type="button" hidden>Try simulated Level 3</button>
+        <button id="depth-return" type="button" hidden>Back to live</button>
+      </div>
+      <p id="depth-explain"></p>
+      <div id="depth-plan" hidden><span id="depth-access-note" role="status"></span></div>
+      <section id="depth-map-ladder" class="depth-l3-section" hidden aria-labelledby="depth-ladder-title">
+        <h3 id="depth-ladder-title">Resting orders by price</h3>
+        <table aria-labelledby="depth-ladder-title">
+          <thead><tr><th>Side</th><th>Price</th><th>Orders</th><th class="depth-qty">Quantity</th></tr></thead>
+          <tbody id="depth-ladder-asks"></tbody><tbody id="depth-ladder-bids"></tbody>
+        </table>
+      </section>
+      <section id="depth-queue" class="depth-l3-section" hidden aria-labelledby="depth-queue-title">
+        <div class="depth-queue-heading"><h3 id="depth-queue-title">Orders at price</h3>
+          <select id="depth-price" aria-label="Inspect orders at a price"></select></div>
+        <p id="depth-queue-note"></p>
+        <div class="depth-scroll"><table aria-label="Individual resting orders">
+          <thead><tr><th>Order ID</th><th class="depth-qty">Quantity</th></tr></thead>
+          <tbody id="depth-queue-orders"></tbody>
+        </table></div>
+        <button type="button" id="depth-queue-more" hidden>Show more orders</button>
+      </section>
+      <div id="depth-live" class="depth-tables">
+        <section id="depth-flow" hidden>
+          <div class="depth-flow-heading"><h3 id="depth-flow-title">Recent order flow</h3>
+            <button id="depth-pause" type="button">Pause</button>
+          </div>
+          <div class="depth-pages"><span id="depth-range"></span>
+            <button id="depth-newer" type="button">Newer</button><button id="depth-older" type="button">Older</button>
+          </div>
+          <div class="depth-scroll" tabindex="0" aria-labelledby="depth-flow-title"><table aria-labelledby="depth-flow-title">
+            <thead><tr><th id="depth-event-header">Order</th><th>Price</th><th class="depth-qty">Quantity</th><th>Time (UTC)</th></tr></thead>
+            <tbody id="depth-events"></tbody>
+          </table></div>
+        </section>
+        <section><h3 class="depth-bid">Buy orders</h3><div class="depth-scroll"><table aria-label="Bids"><thead><tr><th>Price</th><th class="depth-qty">Quantity</th><th class="depth-detail">Count</th></tr></thead><tbody id="depth-bids"></tbody></table></div></section>
+        <section><h3 class="depth-ask">Sell orders</h3><div class="depth-scroll"><table aria-label="Asks"><thead><tr><th>Price</th><th class="depth-qty">Quantity</th><th class="depth-detail">Count</th></tr></thead><tbody id="depth-asks"></tbody></table></div></section>
+      </div>
+      <div class="depth-feedback"><span id="depth-status" role="status"></span><button type="button" id="depth-retry" hidden>Retry</button></div>
+    </aside>
   <aside id="ai-rail">
     <div id="air-resize" title="Drag to resize"></div>
     <!-- Trade panel: MARKETS mode only, the FIRST thing in the rail; the
@@ -1074,7 +1233,17 @@ def my_ind(df, length=20):
            venue, this is the way to switch without leaving what you charted. -->
       <div id="tpx-brokerrow">
         <select id="tpx-broker" class="hidden" title="Trading account / broker"></select>
-        <select id="tpx-bsym" class="hidden" title="Broker symbol"></select>
+        <select id="tpx-bsym" class="hidden" title="Everything this account deals, by class"></select>
+        <!-- Follow chart (tpbSetFollow): ticked, a symbol picked for the chart
+             moves the ticket too; clear, the ticket is pinned. Shown with the
+             list beside it. -->
+        <label id="tpx-follow-wrap" class="hidden"><input id="tpx-follow" type="checkbox" checked> Follow chart</label>
+        <!-- The search of the account's own list (tpbSearch): by symbol or
+             by name, found in groups. It sits above the list and the box. -->
+        <div id="tpx-bsearch-wrap">
+          <input id="tpx-bsearch" type="search" autocomplete="off" spellcheck="false" aria-label="Search this account's instruments" placeholder="Search this account: symbol or name" aria-controls="tpx-bresults">
+          <div id="tpx-bresults" class="hidden" role="listbox" aria-label="Instruments found"></div>
+        </div>
       </div>
       <!-- The instrument's logo rides the ticket too (it used to show
            only in the sidebar). Same tile as a watchlist row (.wlogo:
@@ -1083,10 +1252,11 @@ def my_ind(df, length=20):
       <!-- The account line is now the only account statement in the ticket,
            and clicking it opens the connection screen that owns the choice. -->
       <div id="tpx-acct" title="Connected account. Click to change it in the connection panel."><span id="tpx-acct-name">demo</span><span id="tpx-equity"></span></div>
+      <p id="tpx-instrument-context" role="status" aria-atomic="true" hidden></p>
       <div id="tpx-btns">
-        <button id="tpx-sell" title="Sell at the bid"><span class="tpx-side">SELL</span><span id="tpx-bid">–</span></button>
+        <button id="tpx-sell" title="Sell at the bid" aria-describedby="tpx-instrument-context"><span class="tpx-side">SELL</span><span id="tpx-bid">–</span></button>
         <div id="tpx-spread" title="Spread">–</div>
-        <button id="tpx-buy" title="Buy at the ask"><span class="tpx-side">BUY</span><span id="tpx-ask">–</span></button>
+        <button id="tpx-buy" title="Buy at the ask" aria-describedby="tpx-instrument-context"><span class="tpx-side">BUY</span><span id="tpx-ask">–</span></button>
       </div>
       <!-- The size field is named in the venue's OWN unit, never a generic
            "quantity" (no trader uses that term).
@@ -1169,7 +1339,7 @@ def my_ind(df, length=20):
     <div id="air-head">
       <!-- Collapse folds the rail to a slim reopen strip; lives on the LEFT
            edge, next to the edge it folds toward. -->
-      <button id="air-collapse" title="Collapse the assistant">&#187;</button>
+      <button id="air-collapse" title="Collapse the assistant" aria-label="Collapse assistant"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button>
       <!-- Chat management, VS Code style: the clock lists previous chats
            (archived in this browser's local storage at every turn), the
            plus starts a fresh conversation. Wired by setupAiPanel. -->
@@ -1182,7 +1352,7 @@ def my_ind(df, length=20):
         </button>
         <div id="air-hist-menu" class="hidden"></div>
       </div>
-      <button id="air-new" title="New chat">+</button>
+      <button id="air-new" title="New chat" aria-label="New chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7"/><path d="m15.5 4.5 4 4M10 14l1-4 7-7a1.5 1.5 0 0 1 2 0l1 1a1.5 1.5 0 0 1 0 2l-7 7z"/></svg></button>
       <!-- Autonomy level for local agent providers (hidden for the hosted
            LSE Assistant, which has no tools): Ask / Auto-edit / Full auto,
            VS Code agent-mode style. Wired by setupAiPanel; risky actions
@@ -1203,27 +1373,7 @@ def my_ind(df, length=20):
            Fable/Opus/Sonnet/Haiku without digging into the "/" menu.
            Hidden for the hosted LSE Assistant, which has
            no model choice. Wired by setupAiPanel. -->
-      <div id="air-model">
-        <button id="air-model-btn" title="Which model answers this chat"></button>
-        <div id="air-model-menu" class="hidden"></div>
-      </div>
-      <!-- Provider picker: top right of the header (it sat in the
-           composer bottom-right before, twice moved). Custom
-           control, not a native <select>: each row carries the provider's
-           real logo + install/sign-in status. Populated and wired by
-           setupAiPanel; the menu drops DOWN from here. -->
-      <!-- The "i" next to the provider picker: for
-           the hosted LSE Assistant it states that it is free, the daily
-           allowance and what a message sends; hidden for local agents,
-           whose account and cost live with their own vendor. -->
-      <div id="air-info">
-        <button id="air-info-btn" title="About Veron">i</button>
-        <div id="air-info-pop" class="hidden"></div>
-      </div>
-      <div id="air-picker">
-        <button id="air-picker-btn" title="Which AI answers here"></button>
-        <div id="air-picker-menu" class="hidden"></div>
-      </div>
+      <button type="button" id="air-connection" aria-haspopup="dialog" aria-controls="model-connection" aria-expanded="false" hidden>Usage</button>
       <!-- Settings (the old collapse spot): the .md instruction files every
            agent in the panel reads. USER.md is editable custom instructions;
            the generated briefs are shown read-only. Wired by setupAiPanel. -->
@@ -1238,11 +1388,7 @@ def my_ind(df, length=20):
         <div id="air-set-menu" class="hidden"></div>
       </div>
     </div>
-    <!-- Tool browser: one slim strip under the header listing every native
-         function the local agents can call (/api/ai/tools mirrors the
-         bridge's CAPABILITY_TOOLS). Click a name for its description and
-         parameters. Hidden for the hosted LSE Assistant, which has no
-         tools. Wired by setupAiPanel. -->
+    <!-- Tools supplied to the selected local agent or personal model. -->
     <div id="air-tools" class="hidden">
       <div id="air-tools-strip"></div>
       <div id="air-tools-menu" class="hidden"></div>
@@ -1268,24 +1414,168 @@ def my_ind(df, length=20):
       <span class="air-exp-label">Assistant</span>
     </button>
     <div id="air-chat">
-      <div id="air-msgs"></div>
+      <div id="air-msgs" role="region" aria-label="Conversation"></div>
       <div id="air-slash" class="hidden"></div>
       <div id="air-composer">
-        <button id="air-plus" title="Commands and context (or type /)">+</button>
-        <textarea id="air-input" rows="1" spellcheck="false"
-          placeholder="Ask anything, or type / for commands&hellip;"></textarea>
-        <button id="air-send" title="Send (Enter)">&#9654;</button>
-        <button id="air-stop" class="hidden" title="Stop this turn">&#9632;</button>
+        <div id="air-draft-file" class="attach-chip" hidden><span class="attach-filename"></span><button type="button" id="air-remove-file" aria-label="Remove attached file" title="Remove attached file">×</button></div>
+        <textarea id="air-input" rows="1" spellcheck="false" aria-label="Message the assistant" placeholder="Message the assistant…"></textarea>
+        <div id="air-compose-tools">
+          <button type="button" id="air-plus" title="Commands and context (or type /)" aria-label="Commands and context">+</button>
+          <select id="air-ide-task" aria-label="Assistant task" title="Assistant task">
+            <option value="auto">Auto</option><option value="chart">Chart</option><option value="backtest">Backtest</option><option value="chat">Chat</option>
+            <option value="review">Review</option><option value="improve">Improve</option><option value="convert">Convert</option>
+          </select>
+          <button id="air-ide-file" type="button" hidden>Attach file</button>
+          <div id="air-model-group">
+            <div id="air-picker">
+              <button type="button" id="air-picker-btn" title="Choose a model" aria-expanded="false" aria-controls="air-picker-menu"></button>
+              <div id="air-picker-menu" class="hidden" role="group" aria-label="Choose a model or agent account"></div>
+            </div>
+            <!-- The agent's own models (ChatGPT's, Claude's), beside the agent, where ChatGPT's own box has its model. -->
+            <div id="air-model">
+              <button type="button" id="air-model-btn" title="Which model answers this chat"></button>
+              <div id="air-model-menu" class="hidden"></div>
+            </div>
+            <select id="air-level" aria-label="Thinking level" title="How long the model thinks before it answers" hidden></select>
+          </div>
+          <button type="button" id="air-send" title="Send (Enter)" aria-label="Send message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg></button>
+          <button type="button" id="air-stop" class="hidden" title="Stop this turn" aria-label="Stop response"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg></button>
+        </div>
       </div>
       <input type="file" id="air-file" class="hidden">
     </div>
     <div id="air-term" class="hidden"></div>
-    <div id="air-hint">Providers other than Veron run locally
-    on your own account.</div>
   </aside>
 </main>
 <!-- The old #ai-panel Assistant slide-over is gone: the hosted assistant is
      now the "LSE Assistant" provider inside the permanent right rail. -->
+<dialog id="ide-files" class="assistant-dialog" aria-labelledby="ide-files-title" aria-describedby="attach-help">
+  <div class="ad-heading"><h2 id="ide-files-title">Attach a file</h2><button type="button" id="attach-close" class="ad-close" aria-label="Close">×</button></div>
+  <div class="ad-body">
+    <p class="ad-intro" id="attach-help">Choose a file, then tell the assistant what to do with it.</p>
+    <button type="button" id="attach-computer" class="attach-drop">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m-4 4 4-4 4 4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+      <span><strong>Choose from computer</strong><small>Or drop a text, code or CSV file · up to 64 KB</small></span>
+    </button>
+    <input type="file" id="attach-upload" hidden accept="text/*,.py,.pine,.csv,.tsv,.json,.ipynb,.md,.toml,.yaml,.yml,.js,.ts,.sql,.log,.xml,.cpp,.mq4,.mq5,.r">
+    <p id="attach-error" class="ad-error" role="alert" hidden></p>
+    <section id="attach-workspace" aria-labelledby="attach-workspace-title">
+      <h3 id="attach-workspace-title">Workspace files</h3>
+      <p id="ide-files-status" class="ad-muted" role="status"></p><div id="ide-file-list"></div>
+      <button type="button" id="attach-retry" class="ad-link" hidden>Try again</button>
+      <button type="button" id="attach-pair" class="ad-link" hidden>Connect LSE account</button>
+    </section>
+  </div>
+</dialog>
+<dialog id="model-connection" class="assistant-dialog" aria-labelledby="model-dialog-title">
+  <div class="ad-heading">
+    <button id="model-back" type="button" class="ad-close" aria-label="Back" hidden>‹</button>
+    <span id="model-dialog-logo" hidden></span><h2 id="model-dialog-title" tabindex="-1">Usage</h2>
+    <a id="usage-upgrade" target="_blank" rel="noopener noreferrer" hidden>View plans <span aria-hidden="true">↗</span></a>
+    <button type="button" id="usage-refresh" aria-label="Refresh balance" title="Refresh balance" hidden>↻</button>
+    <button type="button" id="model-close" class="ad-close" aria-label="Close">×</button>
+  </div>
+  <div class="ad-body">
+    <section id="model-provider-step" hidden>
+      <p class="ad-intro">No LSE credits needed. Run an open-source model on your computer for free, or use a hosted API at your provider’s rates.</p>
+      <h3 class="model-section-label">Use your provider’s API key</h3>
+      <div id="model-provider-list"></div>
+      <section id="model-saved-providers" hidden>
+        <h3 class="model-section-label">Saved connections</h3>
+        <div id="model-saved-list"></div>
+      </section>
+      <h3 class="model-section-label">Use your own model</h3>
+      <div id="model-local-list"></div>
+      <button type="button" id="model-other" class="provider-other">Custom endpoint <span aria-hidden="true">›</span></button>
+    </section>
+    <form id="model-custom-form" hidden>
+      <p id="model-setup-help" class="ad-intro"></p>
+      <label id="model-key-label"><span id="model-key-caption">API key</span><input id="model-secret" type="text" class="cs-secret" autocomplete="off" spellcheck="false"></label>
+      <a id="model-get-key" class="ad-link" target="_blank" rel="noopener noreferrer" hidden>Get an API key ↗</a>
+      <div id="model-endpoint-fields" hidden>
+        <label id="model-label-field">Connection name<input id="model-label" placeholder="My model" maxlength="72"></label>
+        <label><span id="model-base-caption">API base URL</span><input id="model-base" type="url" placeholder="http://localhost:11434/v1" autocomplete="off"></label>
+      </div>
+      <details id="model-options"><summary>Model and tools</summary>
+        <label><span id="model-id-caption">Model ID</span><input id="model-id" maxlength="200" autocomplete="off" placeholder="Choose automatically"></label>
+        <label class="model-check"><input id="model-tools" type="checkbox" checked> Enable terminal tools</label>
+      </details>
+      <div id="model-preset-actions" hidden>
+        <button type="button" id="model-load-catalogue">Load models</button>
+        <label id="model-discovered-label" hidden>Models listed by the provider<select id="model-discovered"></select></label>
+        <label class="model-check"><input id="model-pin" type="checkbox"> Pin an exact model ID without discovery</label>
+      </div>
+      <button type="submit" id="model-save" class="ad-primary">Connect</button>
+    </form>
+    <form id="model-account-form" hidden>
+      <div id="model-usage-balance" hidden>
+        <p id="usage-loading" role="status" class="ad-intro"></p>
+        <div id="usage-summary" hidden>
+          <dl class="usage-rows" aria-live="polite">
+            <div><dt>Credits left</dt><dd id="usage-total"></dd></div>
+            <div><dt id="usage-reset-label">Next reset</dt><dd id="usage-reset"></dd></div>
+          </dl>
+        </div>
+      </div>
+      <div id="model-signin">
+        <p id="model-account-help" class="ad-intro"></p>
+        <button type="submit" id="model-pair" class="ad-primary">Connect LSE account</button>
+      </div>
+      <details id="usage-details" hidden>
+        <summary id="usage-details-label">Plan details</summary>
+        <div id="usage-plan-fields" hidden>
+          <dl class="usage-rows">
+            <div id="usage-plan-row"><dt>Plan</dt><dd id="usage-plan"></dd></div>
+            <div id="usage-allowance-row"><dt>Plan credits left</dt><dd id="usage-fraction"></dd></div>
+            <div id="usage-topup-row"><dt>Top-up credits</dt><dd id="usage-topup"></dd></div>
+          </dl>
+          <p id="usage-rule" class="usage-caption" hidden></p>
+          <p id="usage-topup-note" class="usage-caption" hidden>Top-ups carry over. Plan credits are used first.</p>
+          <p class="usage-caption">Shared with the Backtesting IDE.</p>
+        </div>
+        <div id="usage-account-actions"></div>
+      </details>
+      <div class="usage-actions">
+        <button type="button" id="usage-connect-model" aria-describedby="usage-own-billing">Connect your own API key or your own model</button>
+        <p id="usage-own-billing">No LSE credits needed.</p>
+        <button type="button" id="usage-manage-model" hidden>Manage connection</button>
+      </div>
+    </form>
+    <div id="model-saved" hidden>
+      <p id="model-saved-info"></p>
+      <button type="button" id="model-test-saved">Test connection</button>
+      <p class="usage-caption">A test sends one short message to this model. Provider charges may apply.</p>
+      <button type="button" id="model-refresh-saved" hidden>Refresh models</button>
+      <label id="model-saved-choice" hidden>Choose another listed model<select id="model-saved-model"></select></label>
+      <button type="button" id="model-add-saved" hidden>Add model with this key</button>
+      <button type="button" id="model-remove">Remove connection</button>
+    </div>
+    <p id="model-status" role="status"></p>
+  </div>
+</dialog>
+<dialog id="venue-login" class="assistant-dialog" aria-labelledby="venue-login-title">
+  <div class="ad-heading"><h2 id="venue-login-title">LSE API key</h2><button type="button" class="ad-close" id="venue-login-close" aria-label="Close">×</button></div>
+  <div id="venue-key-entry" class="ad-body"></div>
+</dialog>
+<script src="./exchange-book-state.js"></script>
+<script src="./exchange-book-sample.js"></script>
+<script src="./personal-market.js"></script>
+<script src="./exchange-book.js"></script>
+<script src="./guest-chart.js"></script>
+<script src="./guest-markets.js"></script>
+<script src="./depth-map.js"></script>
+<script src="./chat-files.js"></script>
+<script src="./chat-import.js"></script>
+<script src="./chat-tool-details.js"></script>
+<script src="./model-usage.js"></script>
+<script src="./model-connections.js"></script>
+<script src="./market-search.js"></script>
+<script src="./chart-controls.js"></script>
+<script src="./chat-chart-requests.js"></script>
+<script src="./chat-charts.js"></script>
+<script src="./chat-python.js"></script>
+<script src="./chat-workspace.js"></script>
+<script src="./import-instrument.js"></script>
 <script src="./app.js"></script>
 <script src="./dash/dash.js"></script>
 </body>

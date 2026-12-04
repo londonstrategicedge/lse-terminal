@@ -907,7 +907,6 @@ MONEY_AND_CODE = [
     ("/api/ml/run-code", {"code": "   "}),
     ("/api/ml/train", {"model_key": "nope", "provider": "userdata",
                        "symbol": "X"}),
-    ("/api/algo/start", {"script": "   "}),
     ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
     ("/api/ai/tool-run", {"token": "no-such-token", "name": "x"}),
 ]

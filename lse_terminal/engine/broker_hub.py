@@ -74,9 +74,10 @@ def fetch_directory(cache_path: Path) -> dict | None:
 def connect_base(checkout: Path | None = None) -> Path:
     """Locate the brueconnect package and return its directory.
 
-    A user install resolves the installed wheel (brueconnect is a real
-    dependency, present on every machine the terminal runs on); a dev
-    checkout (LSE_BRUE_CONNECT_DIR, or a sibling checkout) wins when present
+    brueconnect ships with the terminal: a folder of the terminal's own
+    repository and a package of its wheel, so it is present on every
+    machine the terminal runs on. A dev checkout of the kit
+    (LSE_BRUE_CONNECT_DIR, or a sibling checkout) wins when present
     because its root is pushed onto sys.path first. Raises ImportError
     when neither exists; callers surface that as "install brue-connect".
     """
@@ -3019,9 +3020,8 @@ class BrokerHub:
 
     # == arming ==========================================================
     # The rule itself lives in brueconnect.Connector: one definition of "real
-    # money", one enforcement point, one way to consent, shared with the
-    # strategy runner and the brue package. This is the HTTP shape of it, and
-    # nothing more.
+    # money", one enforcement point, one way to consent, for whatever uses
+    # the kit. This is the HTTP shape of it, and nothing more.
     def is_paper(self, broker: str) -> bool:
         c = self.conns.get(broker)
         if c is not None:

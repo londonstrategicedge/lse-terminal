@@ -1,30 +1,14 @@
-// What MARKETS shows on a page just loaded with no LSE key: the key form, or
-// the charts with the ticket and the dock. The shipped functions are cut
-// out of app.js by name and run in node:vm with a few elements.
-//
-// Guarded against: the rail's test (no key and the source not a live one)
-// running while the source is still being chosen at boot. The same engine
-// and the same page then show the key form on two loads and the charts on a
-// third; after a reload with a request held, its warning sits on a ticket
-// that is off screen until the user presses Use on its broker's card.
-//
-// What is pinned:
-//   1. The view is decided from what is known, and decided again whenever
-//      the source changes while MARKETS's own page is up, so it does not
-//      depend on which came first. With no key: the key form unless the
-//      source is one of the user's own (a vendor key, a broker's source);
-//      with a key: the charts.
-//   2. With no key, once the ticket has chosen its broker and the engine's
-//      record is read: a request out or held (on any broker) puts MARKETS
-//      on the ticket broker's own source, so the ticket and its line are on
-//      screen. Nothing held: the key form, as on a first run.
-//   3. Never on another tab: a user who has moved on is left there.
+// Exercise the Markets rail and provider switch together: the guest preview
+// depends on credentials and active source. The key form lives in the shell.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { test, done, settle, element } from './ticket_page.mjs';
 
 const src = fs.readFileSync(new URL('../lse_terminal/ui/static/app.js', import.meta.url), 'utf8');
+const railStart = src.indexOf('$("rail-markets").onclick = () => {');
+assert.ok(railStart >= 0);
+const railHandler = src.slice(railStart, src.indexOf('\n  };', railStart) + '\n  };'.length);
 function cut(name) {
   let start = src.indexOf('\nasync function ' + name + '(');
   if (start < 0) start = src.indexOf('\nfunction ' + name + '(');
@@ -38,7 +22,6 @@ function page({ key = false, providers = [], record = [], ticket = 'paper', rail
   for (const id of ['lse-connect', 'optpage', 'scrpage', 'news']) $(id).classList.add('hidden');
   for (const id of ['rail-markets', 'rail-backtest', 'rail-data']) $(id);
   $(rail).classList.add('active');
-  $('lse-key').focus = () => {};
   const c = {
     $, els, String, Array, Object, JSON, Promise, Math, Number, Set,
     state: { provider: null, providers: [{ name: 'lse', timeframes: ['1h'] }, ...providers], lseConfigured: key,
@@ -46,27 +29,38 @@ function page({ key = false, providers = [], record = [], ticket = 'paper', rail
     tpb: { broker: ticket }, tpx: { record, synced: 0, sync() { c.tpx.synced += 1; } },
     brokerPicker: { rows: [{ broker: ticket, connected: true }] },
     switched: [],
+    setActive: id => {
+      for (const rail of ['rail-markets', 'rail-backtest', 'rail-data']) {
+        $(rail).classList.toggle('active', rail === id);
+      }
+    },
+    setTitle() {}, setSidebar() {}, renderSubrail() {}, closeManualBacktest() {},
     syncPricePollBudget() {}, loadPriceCache() {}, renderTimeframes() {}, loadInstruments: async () => {},
     loadLogos() {}, renderWatchlist() {}, loadChart: async () => {}, connectStream() {}, tpbFollowChart() {},
+    clearInterval() {}, paintPersonalChartFeed() {},
     renderConnBar() {}, tfOffered: () => [], tfNearest: (t) => t,
     isBrokerSource: (n) => String(n || '').startsWith('broker:'),
   };
   vm.createContext(c);
-  for (const n of ['runSwitchProvider', 'isLiveSource', 'tpbViaConnector', 'tpbSourceName', 'enterLiveSource',
-                   'marketsWantsKey', 'marketsMainShowing', 'marketsDecide', 'marketsBootSource']) {
-    if (src.includes('\nfunction ' + n + '(') || src.includes('\nasync function ' + n + '(')) vm.runInContext(cut(n), c);
+  for (const name of ['isPersonalChart', 'switchProvider', 'runSwitchProvider', 'isLiveSource', 'tpbViaConnector',
+                      'tpbSourceName', 'enterLiveSource', 'marketsWantsPreview', 'marketsMainShowing', 'marketsShowChart',
+                      'marketsBootSource']) {
+    vm.runInContext(cut(name), c);
   }
-  // switchProvider as the page has it: one switch at a time, recorded
-  c.switchProvider = (name) => { c.switched.push(name); return c.runSwitchProvider(name); };
-  c.view = () => (c.$('charts').classList.contains('hidden') ? 'key form'
-    : c.$('lse-connect').classList.contains('hidden') ? 'charts' : 'both');
+  vm.runInContext(railHandler, c);
+  const switchProvider = c.switchProvider;
+  c.switchProvider = (name, handoff) => {
+    c.switched.push(name);
+    return switchProvider(name, handoff);
+  };
+  c.view = () => {
+    const preview = !c.$('lse-connect').classList.contains('hidden');
+    const chart = !c.$('charts').classList.contains('hidden');
+    return preview && chart ? 'both' : preview ? 'preview' : chart ? 'charts' : 'neither';
+  };
   return c;
 }
-// the rail's own decision, as its handler makes it at the click
-const railClick = (c) => (typeof c.marketsDecide === 'function' ? c.marketsDecide()
-  : (!c.state.lseConfigured && !c.isLiveSource(c.state.provider)
-      ? (c.$('charts').classList.add('hidden'), c.$('lse-connect').classList.remove('hidden'))
-      : (c.$('lse-connect').classList.add('hidden'), c.$('charts').classList.remove('hidden'))));
+const railClick = c => c.$('rail-markets').onclick();
 
 await test('1. no key: the same view whichever comes first, the rail\'s click or the source', async () => {
   const a = page();
@@ -78,29 +72,36 @@ await test('1. no key: the same view whichever comes first, the rail\'s click or
   railClick(b);                                  // then the click
   await settle();
   assert.equal(a.view(), b.view(), `the click first: ${a.view()}; the source first: ${b.view()}`);
-  assert.equal(a.view(), 'key form', 'no key and no source of the user\'s own: the key form');
+  assert.equal(a.view(), 'preview', 'no key and no source of the user\'s own: the guest preview');
 });
 
 await test('1. a key: the charts; a source of the user\'s own: the charts with no key', async () => {
   const a = page({ key: true });
   await a.runSwitchProvider('lse'); railClick(a); await settle();
   assert.equal(a.view(), 'charts');
-  const b = page({ providers: [{ name: 'broker:my-oanda', broker: true, timeframes: ['1h'] }] });
-  railClick(b);
-  await b.runSwitchProvider('broker:my-oanda');
-  await settle();
-  assert.equal(b.view(), 'charts');
+  for (const provider of [
+    { name: 'broker:my-oanda', broker: true, timeframes: ['1h'] },
+    { name: 'databento', custom: true, timeframes: ['1h'] },
+  ]) {
+    const b = page({ providers: [provider] });
+    railClick(b);
+    await b.state.providerReady;
+    await b.runSwitchProvider(provider.name);
+    await settle();
+    assert.equal(b.view(), 'charts');
+    assert.equal(b.state.provider, provider.name);
+  }
 });
 
 await test('2. no key, a request held: MARKETS opens on the ticket broker\'s source, the ticket on screen', async () => {
   const c = page({ providers: [{ name: 'broker:paper', broker: true, timeframes: ['1h'] }],
                    record: [{ broker: 'my-oanda', client_id: 'lset-close-e84c991719b8', state: 'unknown' }] });
   railClick(c);
-  assert.equal(c.view(), 'key form');
-  await c.runSwitchProvider('lse');               // the boot's fallback source
+  assert.equal(c.view(), 'preview');
+  await c.state.providerReady;                    // the rail's fallback source
   c.marketsBootSource();                          // the ticket chose its broker; the record is read
   await settle();
-  assert.deepEqual(c.switched, ['broker:paper'], 'the ticket broker\'s own source');
+  assert.deepEqual(c.switched, ['lse', 'broker:paper'], 'the ticket broker\'s own source');
   assert.equal(c.view(), 'charts');
   assert.ok(c.tpx.synced > 0, 'the ticket is shown with it');
   // and the rail's click afterwards keeps it
@@ -108,15 +109,15 @@ await test('2. no key, a request held: MARKETS opens on the ticket broker\'s sou
   assert.equal(c.view(), 'charts');
 });
 
-await test('2. no key, nothing held: the key form, as on a first run', async () => {
+await test('2. no key, nothing held: the guest preview, as on a first run', async () => {
   const c = page({ providers: [{ name: 'broker:paper', broker: true, timeframes: ['1h'] }],
                    record: [{ broker: 'my-oanda', client_id: 'lset-close-e84c991719b8', state: 'answered' }] });
   railClick(c);
-  await c.runSwitchProvider('lse');
-  if (typeof c.marketsBootSource === 'function') c.marketsBootSource();
+  await c.state.providerReady;
+  c.marketsBootSource();
   await settle();
-  assert.deepEqual(c.switched, []);
-  assert.equal(c.view(), 'key form');
+  assert.deepEqual(c.switched, ['lse']);
+  assert.equal(c.view(), 'preview');
 });
 
 await test('3. a user on another tab is left there', async () => {
@@ -133,11 +134,45 @@ await test('3. a user on another tab is left there', async () => {
 });
 
 await test('1. the rail\'s handler and the boot use the one decision', () => {
-  const at = src.indexOf('$("rail-markets").onclick = () => {');
-  const body = src.slice(at, src.indexOf('\n  };', at));
-  assert.ok(/marketsWantsKey\(\)/.test(body), 'the handler decides by marketsWantsKey');
+  assert.ok(/marketsWantsPreview\(\)/.test(railHandler), 'the handler checks whether the guest preview is needed');
   assert.ok(/marketsBootSource\(\)/.test(cut('tpbSetup')), 'tpbSetup asks once the ticket has chosen');
-  assert.ok(/marketsDecide\(\)/.test(cut('runSwitchProvider')), 'a source switch decides again');
+  assert.ok(/marketsShowChart\(\)/.test(cut('runSwitchProvider')), 'a source switch decides again');
+});
+
+await test('refreshing source choices during boot leaves the initial chart to boot', async () => {
+  const c = page({ key: true });
+  c.fetch = async () => ({ json: async () => [{ name: 'lse' }] });
+  vm.runInContext(cut('refreshProviders'), c);
+  await c.refreshProviders();
+  assert.deepEqual(c.switched, []);
+  assert.equal(c.state.provider, null);
+
+  c.state.provider = 'removed-source';
+  await c.refreshProviders();
+  assert.deepEqual(c.switched, ['lse']);
+});
+
+await test('a Global Markets preference restores its chart and interval after the catalogue', async () => {
+  const c = page({ key: true });
+  c.GLOBAL_CHART_KEY = 'lse.global-chart.main';
+  c.localStorage = { getItem: key => key === c.GLOBAL_CHART_KEY
+    ? JSON.stringify({ symbol: 'USD/CHF', interval: '5m' }) : null };
+  c.exchangeBooks = { split: () => null };
+  c.catalogInstrument = symbol => c.state.instruments.find(row => row.symbol === symbol);
+  c.state.instruments = [{ symbol: 'EUR/USD' }, { symbol: 'USD/CHF' }];
+  c.tfOffered = () => ['1h', '5m'];
+  await c.runSwitchProvider('lse');
+  assert.equal(c.state.symbol, 'USD/CHF');
+  assert.equal(c.state.timeframe, '5m');
+
+  const storage = new Map([['lse-directory-pick', 'EUR/USD'], ['lse-directory-interval', '1h']]);
+  c.sessionStorage = { getItem: key => storage.get(key), removeItem: key => storage.delete(key) };
+  let explicit;
+  c.setSymbol = symbol => { explicit = symbol; };
+  await c.runSwitchProvider('lse');
+  assert.equal(explicit, 'EUR/USD');
+  assert.equal(c.state.timeframe, '1h');
+  assert.equal(storage.size, 0);
 });
 
 done('test_markets_view.mjs');

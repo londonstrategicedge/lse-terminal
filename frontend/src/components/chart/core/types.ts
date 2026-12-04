@@ -20,8 +20,8 @@ export interface Candle {
   volume?: number;
 }
 
-// Supported chart visualization types
-export type ChartType = 'candlestick' | 'line' | 'area' | 'renko';
+// Supported chart visualization types ('bars' is OHLC bars: renderers/ohlcBarRenderer.ts)
+export type ChartType = 'candlestick' | 'bars' | 'line' | 'area' | 'renko';
 
 // Ratio of gap between candles relative to candle width.
 // A value of 0.2 means the gap is 20% of the candle body width, so total
@@ -84,14 +84,6 @@ export interface ProChartProps {
   indicators?: IndicatorConfig;
   onIndicatorsChange?: (config: IndicatorConfig) => void;
   /**
-   * Per-Brue-plot delete handler from the legend toolbar. Wired all the way
-   * up to ChartPage which routes the action to the right backing store
-   * (clear editor render data when the editor is open, otherwise disable
-   * the named script in customBrueScripts). Optional so consumers that
-   * don't render Brue plots can omit it.
-   */
-  onRemoveBruePlot?: (scriptId?: string) => void;
-  /**
    * Delete handler for an ENGINE-computed indicator (one that arrived already
    * calculated and carries a `local:` expression), given the engine's label
    * for it. Such an entry cannot be removed by editing customIndicators: that
@@ -107,6 +99,8 @@ export interface ProChartProps {
    * asked the engine for them. Omit and the menu shows no Settings entry.
    */
   onEditEngineIndicator?: (label: string) => void;
+  selectedPineId?: string | null;
+  onSelectPine?: (id: string | null) => void;
   onConverterReady?: (converter: {
     timeToX: (time: number) => number | null;
     xToTime: (x: number) => number | null;
@@ -125,6 +119,10 @@ export interface ProChartProps {
   scrollOffsetRef?: React.MutableRefObject<number>; // Scroll offset in pixels for CSS transform sync
   optionsPdfEnabled?: boolean; // Whether to show the Options PDF probability cloud
   heatmapEnabled?: boolean; // Whether to show the Order Book L2 Heatmap
+  // The exchange's own symbol (NVDA) when the order book through time is to be drawn behind the candles; the chart
+  // asks the local engine for the window on screen. Null or absent: no layer.
+  depthMapSymbol?: string | null;
+  onDepthMapStatus?: (status: import('../depthMapSource').DepthMapStatus) => void;
   externalDimensions?: { width: number; height: number }; // Override internal ResizeObserver with explicit dimensions
   economicEvents?: EconomicEvent[]; // Economic events to display as vertical markers
   positionLines?: Array<{ id: string; price: number; side: 'buy' | 'sell'; quantity: number; symbol: string; pnl?: number; stopLoss?: number; takeProfit?: number }>;

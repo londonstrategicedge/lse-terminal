@@ -17,6 +17,9 @@ import pandas as pd
 
 from lse_terminal.contracts import CANDLE_COLUMNS, Instrument, Provider
 from lse_terminal.engine.config import get_lse_api_key
+from lse_terminal.engine import market_account
+from lse_terminal.providers import exchange_markets, stock_listings
+import httpx
 from lse_terminal.providers.spread import QuoteSynthesizer
 
 # Catalog datasets the /candles endpoint serves. Options and economics exist
@@ -96,6 +99,7 @@ class LseProvider(Provider):
         self._client = None
         self._catalog: list[Instrument] | None = None
         self._catalog_at = 0.0
+        self._european_stocks = []
         self._catalog_refreshing = False
         self._lock = threading.Lock()
 
@@ -151,6 +155,13 @@ class LseProvider(Provider):
         finally:
             self._catalog_refreshing = False
 
+    def _regional_stocks(self):
+        try:
+            self._european_stocks = stock_listings.european(self._key)
+        except (httpx.HTTPError, ValueError, KeyError):
+            pass  # A temporary European catalogue outage must not hide the vault.
+        return self._european_stocks
+
     def _refresh_catalog(self) -> None:
         cli = self._lse()
         # Both SDK views cache the same payload. Clear both so a newly
@@ -168,13 +179,25 @@ class LseProvider(Provider):
         current = {(d.get("dataset"), d.get("symbol")) for d in cli.datasets()
                    if d.get("dataset") in _CANDLE_DATASETS
                    and d.get("current", d.get("live"))}
+        def display_name(row):
+            name = row.get("name") or ""
+            if (row.get("dataset") == "futures" and row.get("symbol") == "BRENT.F"
+                    and name == "MSCI Europe Futures"):
+                return "Brent Crude Oil Futures"
+            return name
+
         items = [
-            Instrument(symbol=r["symbol"], name=r.get("name") or "",
+            Instrument(symbol=r["symbol"], name=display_name(r),
                        category=r.get("category") or "", provider=self.name,
                        meta={"dataset": r.get("dataset", ""), "live": True})
             for r in rows
             if r.get("symbol") and (r.get("dataset"), r["symbol"]) in current
         ]
+        for ins in items:
+            if ins.meta["dataset"] == "stocks":
+                ins.meta["listing_market"] = stock_listings.market(ins.symbol)
+        seen = {ins.symbol for ins in items}
+        items.extend(ins for ins in self._regional_stocks() if ins.symbol not in seen)
         # Group-contiguous in display order, stable within each group, so
         # the UI can render folders from a single pass. Categories outside
         # _CATEGORY_ORDER rank by first appearance rather than sharing one
@@ -254,6 +277,13 @@ class LseProvider(Provider):
 
     def candles(self, symbol: str, timeframe: str, limit: int = 500,
                 start: str | None = None, end: str | None = None) -> pd.DataFrame:
+        venue = exchange_markets.contract(symbol)
+        if symbol.endswith(".EU") and timeframe != "tick":
+            return exchange_markets.candles(self._key, "eu_stocks", symbol[:-3], timeframe, limit, start, end)
+        if venue and timeframe != "tick":
+            market, name = venue
+            return exchange_markets.candles(market_account.credential(market, self._key), market, name,
+                                            timeframe, limit, start, end)
         if timeframe == "tick":
             return self._tick_candles(symbol, limit=limit, start=start, end=end)
         # Paged load. One call returns at most _PAGE_ROWS, which capped every
@@ -313,6 +343,7 @@ class LseProvider(Provider):
         import json as _json
         import urllib.parse
         import urllib.request
+        symbols = [s for s in symbols if not exchange_markets.contract(s)]
         out: list[dict] = []
         for i in range(0, len(symbols), 50):
             q = urllib.parse.urlencode({"symbols": ",".join(symbols[i:i + 50])})
@@ -362,9 +393,10 @@ class LseProvider(Provider):
                                         "data": data}
                 return data
         except urllib.error.HTTPError as e:
-            if e.code == 304 and cached:
-                return cached["data"]
-            if cached:
+            if e.code in (401, 403):
+                self._screener_cache = None
+                raise
+            if cached and (e.code == 304 or e.code >= 500):
                 return cached["data"]
             raise
         except Exception:
@@ -561,7 +593,8 @@ class LseProvider(Provider):
     async def stream(self, symbols: list[str]):
         """Read all terminal markets from the LSE shared price stream."""
         from lse_terminal.providers.site_stream import stream
-        upstream = stream(self, symbols)
+        upstream = (exchange_markets.combined_stream(self, symbols, stream)
+                    if any(exchange_markets.contract(s) or s.endswith(".EU") for s in symbols) else stream(self, symbols))
         try:
             async for item in upstream:
                 yield item

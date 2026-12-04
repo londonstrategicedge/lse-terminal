@@ -12,14 +12,20 @@ CSV exported from any broker or spreadsheet drops in unchanged.
 
 from __future__ import annotations
 
+import base64
+from collections import deque
+import csv
+import hashlib
+import hmac
 import json
 import os
 import tempfile
 import threading
 from functools import wraps
 import re
+import secrets
 import time
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import pandas as pd
@@ -366,8 +372,8 @@ def import_csv(symbol: str, text: str, name: str = "", folder: str = "",
     """Normalize + store one dataset; returns its manifest entry.
 
     kind: '' = auto-detect; 'ohlcv' = chartable candles; 'series' =
-    alternative data (any timestamped numeric columns), stored engine-ready
-    so Brue strategies can `use` it directly.
+    alternative data (any timestamped numeric columns), stored with `time`
+    in epoch ms first, so a strategy reads the file as it is.
     """
     kind = kind or detect_kind(text)
     repaired_dp = None
@@ -384,9 +390,8 @@ def import_csv(symbol: str, text: str, name: str = "", folder: str = "",
     data_dir().mkdir(parents=True, exist_ok=True)
     path = data_dir() / f"{slug}.csv"
     if kind == "series":
-        # Engine-ready format: `time` in EPOCH MS first, then the columns
-        # (brue's parse_data_file contract), so backtests reference the file
-        # as-is with --data.
+        # `time` in EPOCH MS first, then the columns, so backtests reference
+        # the file as-is.
         eng = df.rename(columns={"ts": "time"}).copy()
         eng["time"] = eng["time"] * 1000
         eng.to_csv(path, index=False)
@@ -578,6 +583,145 @@ def update_dataset(symbol: str, name: str | None = None,
     return entry
 
 
+
+# Bound file reads as well as payload rows. Use stat-bound cursors so a file
+# replaced between requests cannot continue at a stale CSV record boundary.
+PREVIEW_BYTES = 4 * 1024 * 1024
+PREVIEW_RECORD_BYTES = 256 * 1024
+_PREVIEW_SIGNING_KEY = secrets.token_bytes(32)
+
+
+def _preview_cursor(symbol, stat, position, row):
+    token = f"{position}.{row}"
+    context = f"{symbol}\0{stat.st_size}\0{stat.st_mtime_ns}\0{stat.st_ino}\0{token}".encode()
+    tag = hmac.digest(_PREVIEW_SIGNING_KEY, context, hashlib.sha256)[:16]
+    return token + "." + base64.urlsafe_b64encode(tag).decode().rstrip("=")
+
+
+def preview_page(path, symbol, limit, cursor, dtype):
+    """Read one bounded set of complete CSV records, including quoted newlines."""
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        record_start = 0
+
+        def lines():
+            while True:
+                remaining = PREVIEW_RECORD_BYTES - (stream.tell() - record_start)
+                line = stream.readline(remaining + 1)
+                if not line:
+                    return
+                if len(line) > remaining:
+                    raise ImportError_("A CSV record exceeds the preview limit. Download the file to inspect it.")
+                yield line.decode("utf-8-sig" if stream.tell() == len(line) else "utf-8")
+
+        reader = csv.reader(lines(), strict=True)
+        header = next(reader, None)
+        if not header:
+            raise ImportError_("This CSV has no header.")
+        header_end = stream.tell()
+        stream.seek(0)
+        raw = BytesIO(stream.read(header_end))
+        raw.seek(0, os.SEEK_END)
+        offset = 0
+        if cursor:
+            match = re.fullmatch(r"([0-9]{1,19})\.([0-9]{1,19})\.[A-Za-z0-9_-]{22}", cursor)
+            if not match:
+                raise ImportError_("Invalid preview cursor.")
+            position, offset = map(int, match.groups())
+            if (not header_end <= position < stat.st_size
+                    or not hmac.compare_digest(cursor, _preview_cursor(symbol, stat, position, offset))):
+                raise ImportError_("The preview cursor is invalid or the file changed. Reopen the dataset.")
+            stream.seek(position)
+        record_start = page_start = stream.tell()
+        limit = min(limit, max(1, 100_000 // len(header)))
+        rows = 0
+        while rows < limit and record_start < stat.st_size and record_start - page_start < PREVIEW_BYTES:
+            record = next(reader, None)
+            if record is None:
+                break
+            end = stream.tell()
+            stream.seek(record_start)
+            if record:
+                size = end - record_start
+                if raw.tell() + size > PREVIEW_BYTES:
+                    break
+                raw.write(stream.read(size))
+                rows += 1
+            stream.seek(end)
+            record_start = end
+        next_cursor = (_preview_cursor(symbol, stat, record_start, offset + rows)
+                       if record_start < stat.st_size else None)
+    raw.seek(0)
+    return pd.read_csv(raw, dtype=dtype), offset, next_cursor
+
+
+def preview_tail(path, limit, dtype):
+    """Scan a CSV with bounded memory and retain its latest complete records."""
+    with path.open("rb") as stream:
+        raw = bytearray()
+
+        def lines():
+            first = True
+            while True:
+                remaining = PREVIEW_RECORD_BYTES - len(raw)
+                line = stream.readline(remaining + 1)
+                if not line:
+                    return
+                if len(line) > remaining:
+                    raise ImportError_("A CSV record exceeds the preview limit. Download the file to inspect it.")
+                raw.extend(line)
+                yield line.decode("utf-8-sig" if first else "utf-8")
+                first = False
+
+        reader = csv.reader(lines(), strict=True)
+        header = next(reader, None)
+        if not header:
+            raise ImportError_("This CSV has no header.")
+        limit = min(limit, max(1, 100_000 // len(header)))
+        header_bytes = bytes(raw)
+        raw.clear()
+        tail = deque()
+        size = len(header_bytes)
+        total = 0
+        for record in reader:
+            if record:
+                item = bytes(raw)
+                tail.append(item)
+                size += len(item)
+                total += 1
+                while len(tail) > limit or size > PREVIEW_BYTES:
+                    size -= len(tail.popleft())
+            raw.clear()
+    data = BytesIO(header_bytes + b"".join(tail))
+    return pd.read_csv(data, dtype=dtype), total - len(tail), total
+
+
+def candle_tail(path, count, *, usecols=None):
+    """Read recent normalized OHLCV rows without scanning the body of the file."""
+    with path.open("rb") as stream:
+        header = stream.readline(PREVIEW_RECORD_BYTES)
+        if not header.endswith(b"\n"):
+            return None
+        first = stream.tell()
+        stop = stream.seek(0, os.SEEK_END)
+        blocks = []
+        newlines = 0
+        remaining = PREVIEW_BYTES
+        while stop > first and newlines <= count and remaining:
+            size = min(64 * 1024, stop - first, remaining)
+            stop -= size
+            stream.seek(stop)
+            block = stream.read(size)
+            blocks.append(block)
+            newlines += block.count(b"\n")
+            remaining -= size
+        if stop > first and newlines <= count:
+            return None
+    body = b"".join(reversed(blocks))
+    lines = body.splitlines(keepends=True)
+    return pd.read_csv(BytesIO(header + b"".join(lines[-count:])), usecols=usecols)
+
+
 def dataset_path(symbol: str):
     entry = load_manifest().get(symbol)
     if entry is None:
@@ -628,38 +772,71 @@ class UserDataProvider(Provider):
         entry = load_manifest().get(symbol)
         if entry is None:
             raise NotSupported(f"no imported dataset named {symbol}")
-        df = pd.read_csv(data_dir() / entry["file"])
-
+        path = data_dir() / entry["file"]
         native = entry.get("timeframe", "?")
+        want_s = None
         if timeframe != native:
             native_s = _TF_SECONDS.get(native)
             want_s = _TF_SECONDS.get(timeframe)
             if native_s is None or want_s is None or want_s % native_s != 0:
-                raise NotSupported(
-                    f"{symbol} was imported as {native}; cannot serve {timeframe}")
-            # epoch-floor buckets, same rule as everywhere else in the app:
-            # never local-calendar truncation.
-            bucket = (df["ts"] // want_s) * want_s
-            df = df.groupby(bucket).agg(
+                raise NotSupported(f"{symbol} was imported as {native}; cannot serve {timeframe}")
+
+        low = int(pd.to_datetime(start, utc=True).timestamp()) if start else None
+        high = int(pd.to_datetime(end, utc=True).timestamp()) if end else None
+
+        def aggregate(frame):
+            bucket = (frame["ts"] // want_s) * want_s
+            return frame.groupby(bucket).agg(
                 open=("open", "first"), high=("high", "max"),
                 low=("low", "min"), close=("close", "last"),
                 volume=("volume", "sum"),
-            ).reset_index().rename(columns={"ts": "ts"})
-            df.columns = CANDLE_COLUMNS
+            ).reset_index()[CANDLE_COLUMNS]
 
-        # Window filters, same semantics as the other providers. Imported
-        # datasets were previously served whole-file-newest-N only, which the
-        # chart tolerated; the manual backtester's windowed replay load needs
-        # real bounds.
-        if start:
-            df = df[df["ts"] >= int(pd.Timestamp(start, tz="UTC").timestamp())]
-        if end:
-            df = df[df["ts"] <= int(pd.Timestamp(end, tz="UTC").timestamp())]
-        # Start-anchored queries page FORWARD (oldest N from start); everything
-        # else returns the newest N. The frontend's pagination depends on this.
-        if limit and len(df) > limit:
-            df = (df.head(limit) if start else df.tail(limit)).reset_index(drop=True)
-        return df[CANDLE_COLUMNS].reset_index(drop=True)
+        def filtered(frame):
+            if low is not None:
+                frame = frame[frame["ts"] >= low]
+            if high is not None:
+                frame = frame[frame["ts"] <= high]
+            return frame
+
+        if not limit:
+            data = pd.read_csv(path, usecols=CANDLE_COLUMNS)
+            return filtered(aggregate(data) if want_s else data)[CANDLE_COLUMNS].reset_index(drop=True)
+        if not (want_s or start or end):
+            latest = candle_tail(path, limit, usecols=CANDLE_COLUMNS)
+            if latest is not None:
+                return latest[CANDLE_COLUMNS].reset_index(drop=True)
+
+        # Archive candles are normalized ascending. Keep at most the requested
+        # window plus one CSV chunk, and carry one unfinished aggregate bucket.
+        selected = pd.DataFrame(columns=CANDLE_COLUMNS)
+        carry = None
+        with pd.read_csv(path, usecols=CANDLE_COLUMNS, chunksize=50_000) as reader:
+            for chunk in reader:
+                chunk = chunk[CANDLE_COLUMNS]
+                if want_s:
+                    if carry is not None:
+                        chunk = pd.concat([carry, chunk], ignore_index=True)
+                    chunk = aggregate(chunk)
+                    carry, chunk = chunk.tail(1), chunk.iloc[:-1]
+                page = filtered(chunk)
+                if not page.empty:
+                    if selected.empty:
+                        selected = page
+                    else:
+                        selected = pd.concat([selected, page], ignore_index=True)
+                    selected = selected.head(limit) if start else selected.tail(limit)
+                if start and len(selected) >= limit:
+                    break
+                if high is not None and not chunk.empty and chunk["ts"].iloc[-1] > high:
+                    break
+        if carry is not None and (not start or len(selected) < limit):
+            final = filtered(carry)
+            if not final.empty:
+                selected = (final if selected.empty else pd.concat([selected, final], ignore_index=True))
+                selected = selected.head(limit) if start else selected.tail(limit)
+        return selected[CANDLE_COLUMNS].reset_index(drop=True)
+
 
 
 # ── Folder management (explorer-style; empty folders persist) ─────────────

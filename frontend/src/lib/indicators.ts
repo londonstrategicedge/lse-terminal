@@ -842,31 +842,20 @@ export function calculateDEMA(data: number[], period: number = 21): number[] {
 
 /** TEMA - Triple Exponential Moving Average */
 export function calculateTEMA(data: number[], period: number = 21): number[] {
-  const ema1 = calculateEMA(data, period);
-  const valid1 = ema1.filter(v => !isNaN(v));
-  const ema2 = calculateEMA(valid1, period);
-  const valid2 = ema2.filter(v => !isNaN(v));
-  const ema3 = calculateEMA(valid2, period);
-
-  const result: number[] = new Array(data.length).fill(NaN);
-  const offset1 = ema1.findIndex(v => !isNaN(v));
-  const offset2 = offset1 + ema2.findIndex(v => !isNaN(v));
-  const offset3 = offset2 + ema3.findIndex(v => !isNaN(v));
-
-  for (let i = 0; i < ema3.length; i++) {
-    if (!isNaN(ema3[i])) {
-      const idx = offset3 + i;
-      if (idx < data.length) {
-        const e1 = ema1[idx];
-        const e2 = ema2[idx - offset1];
-        const e3 = ema3[i];
-        if (!isNaN(e1) && !isNaN(e2) && !isNaN(e3)) {
-          result[idx] = 3 * e1 - 3 * e2 + e3;
-        }
-      }
-    }
-  }
-  return result;
+  // Seed all three recursive EMAs with the first close, as the engine does.
+  // EMA3 is calculated from EMA2 of this same bar.
+  const alpha = 2 / (period + 1);
+  const decay = 1 - alpha;
+  let ema1 = data[0];
+  let ema2 = ema1;
+  let ema3 = ema1;
+  return data.map((value, i) => {
+    if (i === 0) return value;
+    ema1 = alpha * value + decay * ema1;
+    ema2 = alpha * ema1 + decay * ema2;
+    ema3 = alpha * ema2 + decay * ema3;
+    return 3 * (ema1 - ema2) + ema3;
+  });
 }
 
 /** HMA - Hull Moving Average */
@@ -1076,23 +1065,40 @@ export function calculateStochRSI(
   closes: number[], rsiPeriod: number = 14, kPeriod: number = 14, dPeriod: number = 3
 ): { k: number[]; d: number[] } {
   const rsiVals = calculateRSI(closes, rsiPeriod);
-  const k: number[] = [];
-  for (let i = 0; i < rsiVals.length; i++) {
-    if (isNaN(rsiVals[i]) || i < rsiPeriod + kPeriod - 1) { k.push(NaN); continue; }
+  const k = new Array<number>(closes.length).fill(NaN);
+  for (let i = rsiPeriod + kPeriod - 1; i < rsiVals.length; i++) {
+    if (!Number.isFinite(rsiVals[i])) continue;
     let validCount = 0;
     let max = -Infinity;
     let min = Infinity;
     for (let j = i - kPeriod + 1; j <= i; j++) {
-      if (!isNaN(rsiVals[j])) {
+      if (Number.isFinite(rsiVals[j])) {
         validCount++;
         if (rsiVals[j] > max) max = rsiVals[j];
         if (rsiVals[j] < min) min = rsiVals[j];
       }
     }
-    if (validCount < kPeriod) { k.push(NaN); continue; }
-    k.push(max === min ? 50 : ((rsiVals[i] - min) / (max - min)) * 100);
+    if (validCount === kPeriod) {
+      k[i] = max === min ? 50 : ((rsiVals[i] - min) / (max - min)) * 100;
+    }
   }
-  const d = calculateSMA(k, dPeriod);
+  // The leading undefined %K values belong to the warm-up. Once a full
+  // finite window exists, use its ordinary mean on the same bar.
+  const d = new Array<number>(k.length).fill(NaN);
+  let sum = 0;
+  let valid = 0;
+  for (let i = 0; i < k.length; i++) {
+    if (Number.isFinite(k[i])) {
+      sum += k[i];
+      valid++;
+    }
+    const evicted = k[i - dPeriod];
+    if (Number.isFinite(evicted)) {
+      sum -= evicted;
+      valid--;
+    }
+    if (valid === dPeriod) d[i] = sum / dPeriod;
+  }
   return { k, d };
 }
 

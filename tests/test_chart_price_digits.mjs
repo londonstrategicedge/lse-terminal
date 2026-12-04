@@ -7,8 +7,7 @@
 // its source declares for each instrument (a broker's catalog), and it prints
 // those, as a maximum.
 //
-// What is pinned, on the SHIPPED bundle (its own code cut out and run) and on
-// the page:
+// What is pinned in the chart source and the page:
 //   1. a declared precision is a maximum. Where a price of its size can use
 //      it (about seven significant figures) it is printed in full, so every
 //      label of an instrument carries it alike (a pair's 1.27100); a venue
@@ -28,20 +27,19 @@
 //      value that is not a precision is ignored;
 //   3. with none declared, a pair spelt AAA_BBB is read as a pair (JPY to 3),
 //      not as a share, and every other rule is as before;
-//   4. the bundle's mount and update hand `priceDigits` and its source to the
+//   4. the chart's mount and update hand `priceDigits` and its source to the
 //      formatter and keep both out of the chart's props; the shell's chart,
 //      its grid's panels and the panes chart the shell's source and say so;
 //      the formatter's memos (the labels and the axis width) are redone when
 //      the declarations or the source change; the backtest's chart, which
 //      replays a source that declares none, reads none;
-//   5. the source the bundle is built from says the same;
-//   6. the page sends the active source's declarations, named by the source
+//   5. the page sends the active source's declarations, named by the source
 //      they came from, when they change, and only then.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
+import { loadChartUtils } from './chart_utils.mjs';
 
-const bundle = fs.readFileSync(new URL('../lse_terminal/ui/static/chart/chart.js', import.meta.url), 'utf8');
 const app = fs.readFileSync(new URL('../lse_terminal/ui/static/app.js', import.meta.url), 'utf8');
 const utils = fs.readFileSync(new URL('../frontend/src/lib/utils.ts', import.meta.url), 'utf8');
 const mount = fs.readFileSync(new URL('../frontend/src/mount.tsx', import.meta.url), 'utf8');
@@ -49,55 +47,6 @@ const prochart = fs.readFileSync(new URL('../frontend/src/components/chart/ProCh
 const btchart = fs.readFileSync(new URL('../frontend/src/components/chart/BTChart.tsx', import.meta.url), 'utf8');
 const grid = fs.readFileSync(new URL('../frontend/src/components/chart/TerminalMultiGrid.tsx', import.meta.url), 'utf8');
 
-// ── 1-3. the shipped formatter, and the source it is built from ────────────
-// The same cases run on both: the bundle's own code, and utils.ts with its
-// type annotations taken out (there is no TypeScript compiler here, and the
-// bundle cannot be rebuilt), so the two are pinned alike by what they print.
-const from = bundle.indexOf('let __lsePxDigits=');
-assert.ok(from >= 0, 'the bundle keeps the declared digits beside its formatter');
-const to = bundle.indexOf('const sF=', bundle.indexOf('function iF(', from));
-function shipped() {
-  const c = { Object, Number, Map, Math, String, isFinite };
-  vm.createContext(c);
-  vm.runInContext(bundle.slice(from, to) + ';globalThis.fmt=rF;globalThis.width=iF;'
-    + 'globalThis.set=__lseSetPxDigits;globalThis.ver=__lsePxDigitsVersion;'
-    + 'globalThis.axis=typeof __lseAxisScale==="function"?__lseAxisScale:null;', c);
-  return c;
-}
-// utils.ts's registry and formatter, its annotations removed
-function source() {
-  const begin = utils.indexOf('const declaredDigits = ');
-  const end = utils.indexOf('/**', utils.indexOf('export function formatPriceForSymbol('));
-  assert.ok(begin > 0 && end > begin, 'utils.ts has the registry and the formatter');
-  let code = utils.slice(begin, end).replace(/\/\*\*[\s\S]*?\*\//g, '').replace(/^export /gm, '');
-  for (let i = 0; i < 5; i++) code = code.replace(/<[^<>()]*>/g, '');         // generics
-  code = code.replace(/\(([^()]*)\)\s*(?::\s*[A-Za-z]+)?\s*(=>|\{)/g, (m, params, tail) =>
-    '(' + params.split(',').map((x) => x.replace(/\??\s*:[\s\S]*$/, '').trim()).join(', ') + ') ' + tail);
-  code = code.replace(/ as string\b/g, '');
-  const c = { Object, Number, Map, Math, String, isFinite };
-  vm.createContext(c);
-  // the axis's scale (priceAxisScale): its signature's types removed by
-  // reading the parameter list to its matching bracket (one parameter is a
-  // function type); its body has none
-  const a0 = utils.indexOf('export function priceAxisScale(');
-  let axis = '';
-  if (a0 > 0) {
-    const fn = utils.slice(a0, utils.indexOf('\n}\n', a0) + 2).replace(/^export /, '');
-    const open = fn.indexOf('(');
-    let depth = 0, i = open, cuts = [open + 1];
-    for (; i < fn.length; i++) {
-      if (fn[i] === '(') depth++;
-      else if (fn[i] === ')') { depth--; if (depth === 0) break; }
-      else if (fn[i] === ',' && depth === 1) cuts.push(i + 1);
-    }
-    cuts.push(i + 1);
-    const names = cuts.slice(0, -1).map((c0, k) => fn.slice(c0, cuts[k + 1] - 1).split(':')[0].replace('?', '').trim());
-    axis = 'function priceAxisScale(' + names.join(', ') + ') ' + fn.slice(fn.indexOf('{', i));
-  }
-  vm.runInContext(code + axis + ';globalThis.fmt=formatPriceForSymbol;globalThis.set=setPriceDigits;'
-    + 'globalThis.ver=priceDigitsVersion;globalThis.axis=typeof priceAxisScale==="function"?priceAxisScale:null;', c);
-  return c;
-}
 const SRC = 'broker:my-broker';
 function formatterCases(c) {
   const fmt = (p, s, src, scale) => c.fmt(p, s, src, scale);
@@ -217,9 +166,13 @@ function formatterCases(c) {
   assert.equal(fmt(1.27705, 'EURUSD', ''), '1.28');
   assert.equal(fmt(1.27705, 'EURUSD'), '1.28');
 }
-formatterCases(source());
+async function chartFormatter() {
+  const { formatPriceForSymbol: fmt, calculatePriceAxisWidth: width, setPriceDigits: set,
+    priceDigitsVersion: ver, priceAxisScale: axis } = await loadChartUtils();
+  return { fmt, width, set, ver, axis };
+}
 {
-  const c = shipped();
+  const c = await chartFormatter();
   formatterCases(c);
   // the axis is measured with the same formatter, for the same source
   c.set({ 'BTC/USD': 9 }, SRC);
@@ -230,55 +183,7 @@ formatterCases(source());
             'a third place declared widens it');
 }
 
-// ── 4. the bundle's mount and update, the charts that read them, the memos ──
-{
-  const yj = bundle.slice(bundle.indexOf('function Yj(n){'), bundle.indexOf('const qj={'));
-  assert.match(yj, /"priceDigits"in n&&\(__lseSetPxDigits\(n\.priceDigits,"priceSource"in n\?n\.priceSource:n\.provider\),delete e\.priceDigits\),delete e\.priceSource,e\}/);
-  assert.match(bundle, /const qj=\{async mount\(n,e=\{\}\)\{wA=\{\.\.\.wA,\.\.\.Yj\(e\)\}/);
-  assert.match(bundle, /update\(n\)\{wA=\{\.\.\.wA,\.\.\.Yj\(n\)\},AK\(\)\}/);
-  // the formatter reads a source's own; the axis width passes it on
-  assert.match(bundle, /function __lseSetPxDigits\(n,s\)\{/);
-  assert.match(bundle, /function rF\(n,e,s,S\)\{/);
-  assert.match(bundle, /function iF\(n,e,t,r,S\)\{const i=t\|\|100,s=typeof window<"u"&&window\.innerWidth>=1024,l=rF\(i,e,S\)\.length/);
-  // ProChart takes the source it charts, and its two memos read and follow it
-  const kf = bundle.slice(bundle.indexOf('const KF=({candles:n,'), bundle.indexOf('})=>{', bundle.indexOf('const KF=({candles:n,')));
-  assert.match(kf, /,priceSource:__lsePs\b/);
-  assert.equal([...bundle.matchAll(/w\.useMemo\(\(\)=>iF\([^)]*,__lsePs\),\[[^\]]*,__lsePs,__lsePxDigitsVersion\(\)\]\)/g)].length, 1);
-  // the shell's chart, its grid's panels and the panes say which source they chart
-  const tc = bundle.slice(bundle.indexOf('function mwt({provider:n,symbol:e,'), bundle.indexOf('function vwt('));
-  assert.match(tc, /u\.jsx\(KF,\{candles:r,symbol:e,priceSource:n,/);
-  assert.match(tc, /u\.jsx\(S7e,\{layout:ge,syncSettings:ne,pair:e,timeframe:t,colors:Nt,quote:o,priceSource:n\}\)/);
-  assert.match(bundle, /function S7e\(\{layout:n,syncSettings:e,pair:t,timeframe:r,colors:i,quote:s,priceSource:__lsePs\}\)/);
-  assert.match(bundle, /onViewportTimeChange:y,quote:s,priceSource:__lsePs\},S\)/);
-  assert.match(bundle, /function w7e\(\{symbol:n,timeframe:e,colors:t,active:r,onActivate:i,syncedCrosshairTime:s,onCrosshairMove:a,syncedViewportTime:l,onViewportTimeChange:o,quote:c,priceSource:__lsePs\}\)/);
-  assert.match(bundle, /u\.jsx\(KF,\{candles:d,symbol:n,priceSource:__lsePs,timeframe:e,/);
-  assert.match(bundle, /function vwt\(\{symbol:n,timeframe:e,candles:t,quote:r,provider:__lsePs\}\)/);
-  assert.match(bundle, /u\.jsx\(KF,\{candles:t,symbol:n,priceSource:__lsePs,timeframe:e,/);
-  // 1b. ProChart chooses its places once a draw, from the quote's
-  // max(|bid|,|ask|) (brokerBid:D, brokerAsk:H), before any label is drawn, and
-  // its one formatter reads them; the label loop below still draws the gridlines
-  assert.match(bundle, /ni=w\.useRef\(null\),Br=w\.useRef\(0\),__lseAx=w\.useRef\(void 0\),/);
-  assert.match(bundle, /__lseAx\.current=\(\(\)=>\{const zs=\[D,H\]\.map\(Number\)\.filter\(zv=>isFinite\(zv\)&&zv!==0\)\.map\(Math\.abs\);return zs\.length\?Math\.max\(\.\.\.zs\):void 0\}\)\(\);j\.beginPath\(\);/);
-  assert.ok(!bundle.includes('__lseAx.current=__lseAxisScale('), 'the axis is no longer the chart\'s label size');
-  assert.equal([...bundle.matchAll(/w\.useCallback\((\w+)=>rF\(\1,t,__lsePs,__lseAx\.current\),\[t,__lsePs,__lsePxDigitsVersion\(\)\]\)/g)].length, 1);
-  {
-    // the formatter's first use after its definition is in the draw, after the places are chosen
-    const def = bundle.indexOf('cd=w.useCallback(ze=>rF(');
-    const draw = bundle.indexOf('__lseAx.current=(()=>{const zs=[D,H]');
-    const first = def + 30 + bundle.slice(def + 30).search(/[^\w.$]cd\(/);
-    assert.ok(def > 0 && draw > def && first > draw, 'the places are chosen before the first label of a draw');
-    // the label loop still draws the gridlines over the same price geometry
-    const loop = bundle.slice(draw, draw + 1000);
-    assert.match(loop, /for\(let Lt=xh;Lt<=Ca\.max;Lt\+=Nl\)\{const Ve=Xa\(Lt\);/);
-  }
-  // the backtest's chart (BTChart) names no source, so it reads no declarations
-  assert.match(bundle, /la=w\.useMemo\(\(\)=>iF\(Vg,t,as\|\|100,F\),\[Vg,zp,t,as,F\]\)/);
-  assert.match(bundle, /Jo=w\.useCallback\(Et=>rF\(Et,t\),\[t\]\)/);
-  // nothing else formats a price without saying which source's it is
-  assert.equal([...bundle.matchAll(/=>rF\(\w+,t\)/g)].length, 1, 'only the backtest\'s chart calls rF with no source');
-}
-
-// ── 5. the source says the same ───────────────────────────────────────────
+// ── 4. chart wiring ───────────────────────────────────────────
 {
   assert.match(utils, /export function setPriceDigits\(map: Record<string, unknown> \| null \| undefined, source\?: string \| null\): void \{/);
   assert.match(utils, /export function priceDigitsVersion\(\): number \{/);
@@ -315,7 +220,7 @@ formatterCases(source());
   const p = { Number, Math, isFinite, String };
   vm.createContext(p);
   vm.runInContext(app.slice(s0, app.indexOf('\n}\n', s0) + 2), p);
-  const c = shipped();
+  const c = await chartFormatter();
   const plain = (t) => t.replace(/,/g, '');
   // EUR_USD: BUY 1.28040 beside SELL 1.28022, filled @ 1.28080
   assert.equal(p.fmtPx(1.2804, 5), '1.28040');
@@ -332,7 +237,7 @@ formatterCases(source());
   }
 }
 
-// ── 6. the page sends its source's declarations, named, when they change ────
+// ── 5. the page sends its source's declarations, named, when they change ────
 {
   const cutFn = (name) => {
     const s = app.indexOf('function ' + name + '(');
@@ -345,6 +250,7 @@ formatterCases(source());
              chartType: 'candles', quotes: {}, chartMounted: true, digitsBySym: { EUR_USD: 5, USD_JPY: 3 },
              digitsSource: 'broker:my-broker', digitsVer: 1 },
     chartNoteState: { kind: '' }, chartNote() {},
+    pineScriptsForChart: () => [], selectedPineId: null,
     window: { LSEChart: { update: (x) => pushed.push(x), mount: (el, x) => pushed.push(x) } },
     $: () => ({}),
   };

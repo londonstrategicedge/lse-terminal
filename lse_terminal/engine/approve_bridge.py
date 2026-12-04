@@ -158,21 +158,32 @@ CAPABILITY_TOOLS = [
          "order": {"type": "string", "description": "asc (default) or desc"},
          "limit": {"type": "integer", "maximum": 1000}}}},
     {"name": "import_lse_data",
-     "description": "Import available LSE market candles, economic series or bond "
-                    "yields into the local library using your key. Reads complete "
-                    "pages within key limits and preserves the source values. "
-                    "Tick history, options and reference exports are unavailable. "
-                    "Waits up to ~90s; longer imports return status + job_id. "
-                    "Call again with job_id to check completion. Uses the key's data quota.",
+     "description": "Import history into My Data from an existing connection or public Polymarket outcomes. "
+                    "Use action=discover for connected source/dataset/product capabilities or "
+                    "action=search for the exact provider symbol. Ask before substituting a "
+                    "source or a product. Submit only after the user requests the import and "
+                    "provides the instrument and inclusive dates. Call again with job_id to "
+                    "check progress. The import uses the connection's quota; no key is needed in chat. "
+                    "Any quoted Databento charge requires the user's confirmation in the Terminal import review.",
      "inputSchema": {"type": "object", "properties": {
-         "dataset": {"type": "string",
-                     "description": "class: fx, stocks, crypto, etf, index, commodity, ..."},
-         "symbol": {"type": "string", "description": "e.g. XAU/USD"},
-         "timeframe": {"type": "string", "description": "1s, 30s, 1m, 5m, 15m, 30m, 1h (default), 4h, 1d, 1w; ignored for series"},
-         "from": {"type": "string", "description": "YYYY-MM-DD"},
-         "to": {"type": "string", "description": "YYYY-MM-DD"},
-         "folder": {"type": "string", "description": "library folder, default LSE"},
-         "job_id": {"type": "string", "description": "check a still-running import"}}}},
+         "action": {"enum": ["discover", "search", "import"], "description": "Defaults to import"},
+         "source": {"enum": ["lse", "cme", "nasdaq", "databento", "massive", "polymarket"]},
+         "dataset": {"type": "string", "description": "Exact dataset ID returned by discover"},
+         "query": {"type": "string", "description": "Symbol or name for search"},
+         "cursor": {"type": "string", "description": "Opaque next cursor for a vendor directory"},
+         "offset": {"type": "integer", "description": "Next offset for an exchange directory"},
+         "symbol": {"type": "string", "description": "Exact symbol returned by search"},
+         "pair_id": {"type": "string", "description": "Exact LSE pair_id from search, if present"},
+         "status": {"enum": ["all", "open", "closed", "resolved"], "description": "Polymarket search filter"},
+         "product": {"type": "string", "description": "Exact product ID from discover, e.g. tick, series, prices or orders (Level 3)"},
+         "schema": {"type": "string", "description": "Exact Databento schema when specified"},
+         "timeframe": {"type": "string", "description": "Use an interval from discover. Tick is event-level data."},
+         "from": {"type": "string", "description": "Inclusive YYYY-MM-DD start, or exact UTC timestamp for supported providers"},
+         "to": {"type": "string", "description": "Inclusive YYYY-MM-DD end, or exclusive UTC timestamp for supported providers"},
+         "folder": {"type": "string", "description": "My Data library folder; e.g. Downloads/ESZ6"},
+         "region": {"type": "string", "description": "Optional economic calendar region code"},
+         "event": {"type": "string", "description": "Optional economic calendar event name"},
+         "job_id": {"type": "string", "description": "Check an existing import job"}}}},
     # ── Machine learning (BACKTEST > MACHINE LEARNING, code-first) ──
     {"name": "list_ml_models",
      "description": "The terminal's 20 trainable ML models with their full "

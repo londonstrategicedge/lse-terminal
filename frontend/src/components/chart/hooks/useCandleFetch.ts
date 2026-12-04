@@ -323,7 +323,6 @@ export async function fetchFreshHtfTail(
   const raw = await api.getCandlesRange(tableName1m, {
     limit: rowLimit,
     order: 'desc',
-    select: 'timestamp,open,high,low,close,volume',
   });
   const asc: CandleData[] = (raw || [])
     .reverse()

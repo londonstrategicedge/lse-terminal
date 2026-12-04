@@ -1,0 +1,77 @@
+#terminal-theme {
+  flex: none;
+}
+
+#theme-toggle {
+  display: inline-flex;
+  min-height: 26px;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 7px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+#theme-toggle:hover,
+#theme-toggle[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--hover);
+  border-color: var(--edge);
+}
+
+.theme-chevron {
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+@media (max-width: 1160px) {
+  #topline { gap: 6px; }
+  #topline .rail-btn { padding-inline: 7px; }
+  #topline #conn-bar { min-width: 0; max-width: 168px; }
+  #topline #github-btn { padding-inline: 6px; }
+  #topline #github-btn span { display: none; }
+  #topline #status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+#theme-options {
+  position: fixed;
+  z-index: 1200;
+  width: min(156px, calc(100vw - 16px));
+  padding: 2px 0;
+  border: 1px solid var(--edge);
+  border-radius: 2px;
+  background: var(--panel);
+}
+
+#theme-options [role="menuitemradio"] {
+  display: block;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+#theme-options [aria-checked="true"] {
+  border-left-color: var(--accent-bar);
+  background: var(--active);
+}
+
+#theme-options [role="menuitemradio"]:hover,
+#theme-options [role="menuitemradio"]:focus-visible {
+  background: var(--hover);
+}
+
+#theme-options [role="menuitemradio"]:focus-visible {
+  outline: 1px solid var(--line-strong);
+}

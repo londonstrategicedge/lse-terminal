@@ -579,7 +579,7 @@ export default function QuantModels() {
       </aside>
 
       {/* Active model: formula strip + the visualization itself. */}
-      <div className="flex-1 min-w-0 overflow-y-auto">
+      <div className="quant-model-content flex-1 min-w-0 overflow-y-auto">
         {/* One sticky block: title strip AND the fit bar pin together.
             When only the title was sticky, scrolling slid the fit bar (and
             its tall dataset listbox) underneath it and the top of the

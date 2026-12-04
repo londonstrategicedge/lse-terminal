@@ -30,6 +30,7 @@ import {
 } from '@/dataviz/model';
 import { buildOption, Chrome } from '@/dataviz/options';
 import { Engine3D, spec3dFrom } from '@/dataviz/engine3d';
+import { useThemeIdentity } from '@/hooks/useTheme';
 
 // Terminal chrome tokens off the shell's css variables, read per render pass
 // via a helper (not module init) because entering the page can follow a theme
@@ -143,6 +144,7 @@ export default function DataVizPage() {
   const [previewType, setPreviewType] = useState<ChartType | null>(null);
   const [enc, setEnc] = useState<Encoding>({ ys: [] });
   const [paletteIdx, setPaletteIdx] = useState(0);
+  const theme = useThemeIdentity();
   const [library, setLibrary] = useState<LibEntry[]>([]);
   const [activeSymbol, setActiveSymbol] = useState('');
   const [pasteOpen, setPasteOpen] = useState(false);
@@ -245,7 +247,7 @@ export default function DataVizPage() {
   // once; which is visible follows the displayed form. ─────────────────────
   useEffect(() => {
     if (!chartRef.current || !canvasRef.current) return;
-    const inst = echarts.init(chartRef.current);
+    const inst = echarts.init(chartRef.current, 'v5');
     instRef.current = inst;
     const eng = new Engine3D(canvasRef.current, { ...chromeNow(0) });
     eng3dRef.current = eng;
@@ -267,27 +269,34 @@ export default function DataVizPage() {
     () => (table ? missingRoles(displayType, displayEnc) : []),
     [table, displayType, displayEnc]);
 
+  const chrome = useMemo(() => chromeNow(paletteIdx), [theme, paletteIdx]);
+  const is3d = is3D(displayType);
+  const lastTheme = useRef(theme);
+
   useEffect(() => {
-    const c = chromeNow(paletteIdx);
+    eng3dRef.current?.setChrome(chrome);
+  }, [chrome]);
+
+  useEffect(() => {
+    if (!table || !is3d || missing.length) return;
+    const kind = displayType === 'bar3d' ? 'bars' : displayType === 'surface' ? 'surface' : 'scatter';
+    const spec = spec3dFrom(table, displayEnc, kind);
+    if (spec) eng3dRef.current?.setData(spec);
+  }, [table, is3d, displayType, displayEnc, missing]);
+
+  useEffect(() => {
+    const themeChanged = lastTheme.current !== theme;
+    lastTheme.current = theme;
     if (!table) return;
-    // A form whose required roles are unassigned (no eligible column, or the
-    // user removed one) renders a prompt, never a chart of undefined columns.
-    if (missing.length) { instRef.current?.clear(); return; }
-    if (is3D(displayType)) {
-      const kind = displayType === 'bar3d' ? 'bars' : displayType === 'surface' ? 'surface' : 'scatter';
-      const spec = spec3dFrom(table, displayEnc, kind);
-      eng3dRef.current?.setChrome(c);
-      if (spec) eng3dRef.current?.setData(spec);
-      instRef.current?.clear();
-    } else {
-      try {
-        instRef.current?.setOption(buildOption(displayType, table, displayEnc, c), { notMerge: true });
-      } catch (e: any) {
-        setErr('Chart failed: ' + e.message);
-      }
-      setHover(null);
+    // Unassigned required roles render a prompt rather than an invalid plot.
+    if (is3d || missing.length) { instRef.current?.clear(); return; }
+    try {
+      instRef.current?.setOption(buildOption(displayType, table, displayEnc, chrome), { notMerge: !themeChanged });
+    } catch (e: any) {
+      setErr('Chart failed: ' + e.message);
     }
-  }, [table, displayType, displayEnc, paletteIdx, missing]);
+    setHover(null);
+  }, [table, is3d, displayType, displayEnc, chrome, missing, theme]);
 
   const pick = useCallback((t: ChartType) => {
     setPreviewType(null);
@@ -327,7 +336,7 @@ export default function DataVizPage() {
     const r = chartRef.current!.getBoundingClientRect();
     el.style.cssText = 'position:fixed;left:-10000px;width:' + Math.max(r.width, 640) + 'px;height:' + Math.max(r.height, 420) + 'px';
     document.body.appendChild(el);
-    const clone = echarts.init(el, undefined, { renderer: 'svg' });
+    const clone = echarts.init(el, 'v5', { renderer: 'svg' });
     clone.setOption(buildOption(chartType, table, enc, chromeNow(paletteIdx)), { notMerge: true });
     download(clone.getDataURL({ backgroundColor: chromeNow(paletteIdx).panel }), 'chart.svg');
     clone.dispose(); el.remove();

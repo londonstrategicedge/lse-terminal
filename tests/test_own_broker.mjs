@@ -91,7 +91,7 @@ const HOSTILE = 'Markup <i>probe</i> & "quoted" name';
 // the folder head, the dock tables: the templates themselves must go through
 // the escape (a row builder cannot be cut out of its function, so the source
 // text is what is checked)
-for (const piece of ['`${escHtml(g.cat)}<span class="wcount">', '`<td>${escHtml(p.symbol)}</td>`',
+for (const piece of [`escHtml(label) + '<span class="wcount">'`, '`<td>${escHtml(p.symbol)}</td>`',
   '<td>${escHtml(f.symbol)}</td>', '`<td>${escHtml(o.symbol)}</td>`', '`<td>${escHtml(o.otype)}</td>`']) {
   assert.ok(src.includes(piece), 'expected an escaped template: ' + piece);
 }
@@ -578,9 +578,11 @@ assert.ok(!fn('csBrokerCard').includes('connScreen.sig = "";'), 'the line that f
   const row = fn('csBrokerRow');
   assert.match(row, /head\.onclick = \(ev\) => \{[\s\S]{0,400}csDraftDrop\(\);[\s\S]{0,80}renderConnScreen\(true\);/);
 
-  const stubs = () => ({ JSON, String, state: { provider: 'lse', lastDataProvider: 'lse' }, tpb: { broker: 'lse-hosted' },
+  const stubs = (sidebarChanges = []) => ({ JSON, String, state: { provider: 'lse', lastDataProvider: 'lse' }, tpb: { broker: 'lse-hosted' },
     connScreen: { keyDrafts: { mine: { api_key: 'A', api_secret: 'B' }, other: { t: 'T' } }, notes: {}, errors: {}, keysOpen: { mine: true }, broker: 'mine' },
-    brokerDisplayName: () => 'Mine', async brokerDisconnect() {}, async refreshProviders() {}, enterLiveSource() {},
+    brokerDisplayName: () => 'Mine', async brokerDisconnect() {},
+    sidebarChanges, brokerSidebarDisconnected(...args) { sidebarChanges.push(args); },
+    async refreshProviders() {}, enterLiveSource() {},
     async refreshConnScreen() {}, renderConnScreen() {}, async readResult(r) { return r.body || {}; },
     // nothing out or held on the broker: its own question is the only one (tests/test_ticket_reload.mjs)
     async tpxHeldAsk() { return true; } });
@@ -588,6 +590,7 @@ assert.ok(!fn('csBrokerCard').includes('connScreen.sig = "";'), 'the line that f
   c = load(['csDraftDrop', 'csUnlinkBroker'], { ...stubs(), askConfirm: async () => true, fetch: async () => ({ ok: true, status: 200 }) });
   await c.csUnlinkBroker('mine', { broker: 'mine', connected: false });
   assert.deepEqual(JSON.parse(JSON.stringify(c.connScreen.keyDrafts)), { other: { t: 'T' } });
+  assert.deepEqual(c.sidebarChanges, [['mine', true]]);
   // unlink cancelled at the question: nothing typed is lost
   c = load(['csDraftDrop', 'csUnlinkBroker'], { ...stubs(), askConfirm: async () => false, fetch: async () => { throw Error('must not be asked'); } });
   await c.csUnlinkBroker('mine', { broker: 'mine', connected: false });
@@ -597,10 +600,12 @@ assert.ok(!fn('csBrokerCard').includes('connScreen.sig = "";'), 'the line that f
   await c.csUnlinkBroker('mine', { broker: 'mine', connected: false });
   assert.equal(c.connScreen.keyDrafts.mine.api_key, 'A');
   assert.equal(c.connScreen.errors.mine.message, 'busy');
+  assert.deepEqual(c.sidebarChanges, []);
   // forget keys confirmed: stored keys are deleted and the unsubmitted text with them
   c = load(['csDraftDrop', 'csForgetKeys'], { ...stubs(), askConfirm: async () => true, fetch: async () => ({ ok: true, status: 200 }) });
   await c.csForgetKeys('mine', 'Mine');
   assert.deepEqual(JSON.parse(JSON.stringify(c.connScreen.keyDrafts)), { other: { t: 'T' } });
+  assert.deepEqual(c.sidebarChanges, [['mine']]);
   c = load(['csDraftDrop', 'csForgetKeys'], { ...stubs(), askConfirm: async () => false, fetch: async () => { throw Error('must not be asked'); } });
   await c.csForgetKeys('mine', 'Mine');
   assert.equal(c.connScreen.keyDrafts.mine.api_key, 'A');

@@ -1,22 +1,62 @@
-import ast,io,math,types,unittest,urllib.error
-from pathlib import Path
-from fastapi import HTTPException
-SOURCE=Path(__file__).resolve().parents[1]/'lse_terminal/engine/server.py'
-class Body(io.BytesIO):
- def __init__(self,data):super().__init__(data);self.read_bytes=0
- def read(self,*a):b=super().read(*a);self.read_bytes+=len(b);return b
-class Tests(unittest.TestCase):
- def invoke(self,error):
-  def fail(symbols):raise error
-  env={'HTTPException':HTTPException,'math':math,'reg':types.SimpleNamespace(get=lambda p:types.SimpleNamespace(prices=fail))}
-  node=next(n for n in ast.walk(ast.parse(SOURCE.read_text()))if isinstance(n,ast.FunctionDef)and n.name=='prices');node.decorator_list=[];exec(compile(ast.Module(body=[node],type_ignores=[]),str(SOURCE),'exec'),env)
-  with self.assertRaises(HTTPException)as exc:env['prices']('lse','BTC/USD')
-  return exc.exception
- def test_quota_preserves_status_and_full_error_eof(self):
-  body=Body(b'x'*9000);e=self.invoke(urllib.error.HTTPError('x',429,'limit',{'Retry-After':'4.2'},body));self.assertEqual(e.status_code,429);self.assertEqual(e.headers,{'Retry-After':'5'});self.assertEqual(body.read_bytes,9000);self.assertTrue(body.closed);self.assertNotIn('xxxx',e.detail)
- def test_missing_invalid_extreme_retry_is_bounded(self):
-  for value,expected in [(None,'60'),('bad','60'),('inf','60'),('99999','120'),('-5','3')]:
-   headers={}if value is None else{'Retry-After':value};e=self.invoke(urllib.error.HTTPError('x',429,'limit',headers,Body(b'limit')));self.assertEqual(e.headers['Retry-After'],expected)
- def test_other_upstream_errors_stay_failures(self):
-  self.assertEqual(self.invoke(urllib.error.HTTPError('x',503,'unavailable',{},Body(b'no'))).status_code,502)
-if __name__=='__main__':unittest.main()
+"""Watchlist clients receive bounded retry hints when the price provider is busy."""
+import io
+from urllib.error import HTTPError
+
+import pytest
+from fastapi.testclient import TestClient
+
+from lse_terminal.engine.server import create_app
+from lse_terminal.providers.lse import LseProvider
+
+
+class ResponseBody(io.BytesIO):
+    def __init__(self, content):
+        super().__init__(content)
+        self.bytes_read = 0
+
+    def read(self, *args):
+        chunk = super().read(*args)
+        self.bytes_read += len(chunk)
+        return chunk
+
+
+@pytest.fixture
+def price_request(monkeypatch, tmp_path):
+    monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("LSE_API_KEY", raising=False)
+
+    def request(status, headers, body):
+        def refuse(provider, symbols):
+            assert symbols == ["BTC/USD"]
+            raise HTTPError("https://example.invalid", status, "upstream refusal", headers, body)
+
+        monkeypatch.setattr(LseProvider, "prices", refuse)
+        with TestClient(create_app(), base_url="http://127.0.0.1:7787") as client:
+            return client.get("/api/prices", params={"provider": "lse", "symbols": "BTC/USD"})
+
+    return request
+
+
+def test_quota_preserves_status_and_consumes_refusal(price_request):
+    body = ResponseBody(b"x" * 9000)
+    response = price_request(429, {"Retry-After": "4.2"}, body)
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "5"
+    assert response.json()["detail"] == "Price request limit reached"
+    assert body.bytes_read == 9000 and body.closed
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, "60"), ("bad", "60"), ("inf", "60"), ("99999", "120"), ("-5", "3")
+])
+def test_missing_invalid_extreme_retry_is_bounded(price_request, value, expected):
+    response = price_request(429, {} if value is None else {"Retry-After": value}, ResponseBody(b"limit"))
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == expected
+
+
+def test_other_upstream_errors_stay_failures(price_request):
+    body = ResponseBody(b"unavailable")
+    response = price_request(503, {}, body)
+    assert response.status_code == 502
+    assert body.closed

@@ -17,13 +17,14 @@ import { getAssetType, isMarketOpenForPair, isUSEarlyClose, isCommodityEarlyClos
 import ReactDOM from 'react-dom';
 import { calculateEMA, calculateSMA, calculateSMMA, calculateBollingerBands, calculateRSI, calculateMACD, calculateATR, calculateStochastic, calculateWilliamsR, calculateCCI, calculateADX, calculateROC, calculateVWAP, calculateIchimoku, calculateParabolicSAR, calculateKeltnerChannels, calculateDailyPivots, calculateSupertrend, calculateDonchian, calculateAroon, calculateEnvelopes, calculateDEMA, calculateTEMA, calculateHMA, calculateMomentum, calculateAwesomeOscillator, calculateMFI, calculateTSI, calculateTRIX, calculateUltimateOscillator, calculateDPO, calculateKST, calculateStochRSI, calculateBBPercent, calculateBBWidth, calculateHistoricalVolatility, calculateChaikinVolatility, calculateStdDev, calculateOBV, calculateCMF, calculateADL, calculateForceIndex, calculateEOM, calculateVolumeSMA, calculateFibRetracement, calculateDailyCamarilla, calculateDailyWoodie, calculateCorrelation, calculateLinearRegression, calculateCoppock, calculateALMA, calculateKAMA, calculateZLEMA, calculateT3, calculateLSMA, calculateMcGinley, calculateVortex, calculateChoppiness, calculateElderRay, calculateMassIndex, calculateChandeKrollStop, calculateLinRegSlope, calculateWMA, calculatePriceChannel, calculateAlligator, calculatePPO, calculatePVO, calculateCMO, calculateFisherTransform, calculateSTC, calculateRVI, calculateKlingerOscillator, calculateConnorsRSI, calculateAPO, calculateQStick, calculateBOP, calculatePsychologicalLine, calculatePFE, calculateUlcerIndex, calculateNATR, calculateTrueRange, calculateSqueeze, calculateChandelierExit, calculateRelativeVolIndex, calculateVHF, calculateAccBands, calculateVWMA, calculateVolumeOsc, calculateNVI, calculatePVI, calculatePVT, calculateVROC, calculateNetVolume, calculateTwiggsMF, calculateLinRegRSquared, calculateMedianPrice, calculateTypicalPrice, calculateWeightedClose, calculateDeMarkPivots, calculateZigZag, calculateFractals, calculateGator, calculateSMI } from '@/lib/indicators';
 import { evaluateFormula, type CustomIndicator } from '@/lib/formulaEngine';
+import { isPine, pineForChart } from '@/lib/pine/usePineIndicators';
 import { MAType, IndicatorConfig } from './IndicatorSettings';
 import IndicatorPanelSettings, { IndicatorType } from './IndicatorPanelSettings';
 // Registry-driven legend metadata. Replaces the hand-typed overlayOrder /
 // allSubplots arrays that used to live inline below; adding indicator #106
 // now means one entry in INDICATOR_DISPLAY, not parallel edits across two
 // charts. Drift between the legacy lists is what caused the original bug
-// where Brue plots showed values on canvas but reported "Remove 0 indicators".
+// where plots showed values on canvas but the menu reported "Remove 0 indicators".
 import {
   getOverlayIndicatorIds,
   getSubplotIndicatorIds,
@@ -44,10 +45,15 @@ import type { Drawing } from './ChartDrawingOverlay';
 // Core chart types, constants, and default colors extracted to core/types.ts
 // to avoid duplication and enable sharing across chart components
 import { type Candle, type ChartType, type ProChartProps, getDefaultColors, CANDLE_GAP_RATIO } from './core/types';
+import { findPineStudy, type PineHitLayer } from "./renderers/pineRenderer";
 import { renderGenericSubplots, renderPhase2Overlays, renderSubplotSelectionDots, type SubplotRenderContext } from "./renderers/subplotRenderer";
 import { renderOptionsPdfHeatmap, renderOrderBookHeatmap, renderL2DepthOverlay, type HeatmapRenderContext } from "./renderers/heatmapRenderer";
+import { renderDepthMap, isDarkColour } from "./renderers/depthMapRenderer";
+import { DepthMapSource, noteDepthMapDrawn, timeframeSeconds, type DepthMapStatus } from "./depthMapSource";
 import { renderPositionLines, renderSelectedPositionSLTP, type PositionRenderContext } from "./renderers/positionRenderer";
 import { renderCrosshair, type CrosshairContext } from "./renderers/crosshairRenderer";
+import { legendControlsLeft } from "./renderers/legendFit";
+import { renderOhlcBars } from "./renderers/ohlcBarRenderer";
 import { renderSessions, type SessionRenderContext } from "./renderers/sessionRenderer";
 import { useChartNavigation } from "./interaction/useChartNavigation";
 import { getSpreadForSymbol } from "@/lib/spread";
@@ -104,9 +110,10 @@ const ProChart: React.FC<ProChartProps> = ({
   colors: customColors,
   indicators,
   onIndicatorsChange,
-  onRemoveBruePlot,
   onRemoveEngineIndicator,
   onEditEngineIndicator,
+  onSelectPine,
+  selectedPineId,
   onConverterReady,
   onVisibleRangeChange,
   onViewportTimeChange,
@@ -119,6 +126,8 @@ const ProChart: React.FC<ProChartProps> = ({
   scrollOffsetRef,
   optionsPdfEnabled = false,
   heatmapEnabled = false,
+  depthMapSymbol = null,
+  onDepthMapStatus,
   externalDimensions,
   economicEvents,
   positionLines,
@@ -330,6 +339,10 @@ const ProChart: React.FC<ProChartProps> = ({
 
   // Heatmap State
   const [heatmapData, setHeatmapData] = useState<any[]>([]);
+  // The exchange depth map of the window on screen (depthMapSource.ts); held outside state, it redraws by itself.
+  const depthSourceRef = useRef<DepthMapSource | null>(null);
+  const depthStatusRef = useRef<((status: DepthMapStatus) => void) | undefined>(undefined);
+  depthStatusRef.current = onDepthMapStatus;
   const hoveredCandleIndexRef = useRef<number | null>(null);
   const crosshairRAFRef = useRef<number | null>(null);
   // Economic event marker hover + click-to-pin tracking
@@ -341,12 +354,12 @@ const ProChart: React.FC<ProChartProps> = ({
   const [pulsePhase, setPulsePhase] = useState(0);
   const [livePriceOpacity, setLivePriceOpacity] = useState(1);
   const wheelRAFRef = useRef<number | null>(null);
-  const scrollDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const scrollDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const macZoomAccumulatorRef = useRef(0); // Accumulate Mac trackpad zoom deltas
-  const macZoomResetRef = useRef<NodeJS.Timeout | null>(null);
+  const macZoomResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Long-press crosshair state for mobile (TradingView-style)
-  const longPressTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isCrosshairMode, setIsCrosshairMode] = useState(false);
   const touchStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const lastTapTimeRef = useRef<number>(0); // For double-tap detection
@@ -391,7 +404,7 @@ const ProChart: React.FC<ProChartProps> = ({
   // Refs for smooth Y-axis panning/scaling (avoid React re-renders during interaction)
   const priceScaleRef = useRef(1.0);
   const priceOffsetRef = useRef(0);
-  const yAxisDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const yAxisDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // CRITICAL: Store the EXACT price range used during chart rendering
   // The converter MUST use this same range to prevent drawings from drifting during scroll
@@ -467,8 +480,6 @@ const ProChart: React.FC<ProChartProps> = ({
     position: { x: number; y: number };
   } | null>(null);
 
-  // Per-instance Brue settings state removed alongside the cog button.
-
   // Track indicator panel boundaries for click detection
   const indicatorBoundsRef = useRef<Record<IndicatorType, { top: number; bottom: number }>>({} as any);
 
@@ -478,12 +489,21 @@ const ProChart: React.FC<ProChartProps> = ({
 
   // Track if hovering over indicator settings buttons (to preserve crosshair)
   const isHoveringSettingsRef = useRef(false);
-  const mouseLeaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const mouseLeaveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // TradingView-style hover toolbar: which indicator label row is hovered
   const [hoveredIndicatorKey, setHoveredIndicatorKey] = useState<string | null>(null);
 
   // TradingView-style click-to-select: which indicator label is clicked/highlighted
+  const pineLayers = useRef<PineHitLayer[]>([]);
+  const pinePress = useRef<{ id: string; x: number; y: number } | null>(null);
+  const pickPineAt = (x: number, y: number) => findPineStudy(pineLayers.current, x, y, canvasRef.current?.getContext('2d') ?? null);
+  const selectPine = (id: string) => {
+    setClickedIndicatorKey(null);
+    setIndicatorContextMenu(null);
+    overlayCanvasRef.current?.focus({ preventScroll: true });
+    onSelectPine?.(id);
+  };
   const [clickedIndicatorKey, setClickedIndicatorKey] = useState<string | null>(null);
 
   // Right-click context menu for indicator labels AND their subplot panels.
@@ -495,13 +515,12 @@ const ProChart: React.FC<ProChartProps> = ({
     title: string;
     // Set only for subplots whose config is NOT indicators[key]: the menu's
     // built-in `enabled: false` path cannot touch those and would render dead
-    // buttons. Present => the menu drops Settings (none of the three has a
+    // buttons. Present => the menu drops Settings (neither has a
     // per-indicator panel) and routes Remove to that kind's real handler.
     // `engine` is the important one on the terminal: engine indicators are
     // rebuilt from the engine payload every render, so removing one by
     // filtering customIndicators is undone before the next paint.
-    custom?: { kind: 'brue'; sid: string }
-           | { kind: 'formula'; ciId: string }
+    custom?: { kind: 'formula'; ciId: string }
            | { kind: 'engine'; label: string };
   } | null>(null);
 
@@ -657,6 +676,23 @@ const ProChart: React.FC<ProChartProps> = ({
     const interval = setInterval(fetchPrediction, 60000);
     return () => clearInterval(interval);
   }, [symbol, optionsPdfEnabled]);
+
+  // The depth map's source lives as long as the layer is on for this instrument.
+  useEffect(() => {
+    if (!depthMapSymbol) return;
+    const source = new DepthMapSource(
+      () => { if (drawChartRef.current) drawChartRef.current(true); },
+      (status) => depthStatusRef.current?.(status),
+    );
+    depthSourceRef.current = source;
+    if (drawChartRef.current) drawChartRef.current(true);
+    return () => {
+      source.dispose();
+      noteDepthMapDrawn(null, null);
+      if (depthSourceRef.current === source) depthSourceRef.current = null;
+      if (drawChartRef.current) drawChartRef.current(true);
+    };
+  }, [depthMapSymbol]);
 
   // Fetch Order Book Heatmap data
   useEffect(() => {
@@ -976,7 +1012,10 @@ const ProChart: React.FC<ProChartProps> = ({
     const totalIndicatorHeight = numSubplots > 0
       ? Math.max(60 * numSubplots, availableHeight * indicatorHeightRatio)
       : 0;
-    const mainChartHeight = availableHeight - totalIndicatorHeight;
+    // The price pane of the frame being drawn (drawChart sets it before it maps a price) is the height to map on.
+    // The count above knows the chart's own subplot keys only: a pane of an engine or Pine indicator is not in it,
+    // so with one open every line mapped here (the chart's own EMA, the bands) sank below the candles.
+    const mainChartHeight = mainChartHeightRef.current || (availableHeight - totalIndicatorHeight);
 
     return mainChartHeight - ((price - priceRange.min) / priceRange.range) * mainChartHeight;
   }, [dimensions.height, indicators, candles, indicatorHeightRatio]);
@@ -1000,7 +1039,9 @@ const ProChart: React.FC<ProChartProps> = ({
     const totalIndicatorHeight = numSubplots > 0
       ? Math.max(60 * numSubplots, availableHeight * indicatorHeightRatio)
       : 0;
-    const mainChartHeight = availableHeight - totalIndicatorHeight;
+    // As priceToY: the pane on screen, which also holds the panes of engine and Pine indicators (the crosshair's
+    // price label read high under one).
+    const mainChartHeight = mainChartHeightRef.current || (availableHeight - totalIndicatorHeight);
 
     return priceRange.max - (y / mainChartHeight) * priceRange.range;
   }, [dimensions.height, indicators, candles, indicatorHeightRatio]);
@@ -1396,16 +1437,16 @@ const ProChart: React.FC<ProChartProps> = ({
       gator: indicators.gator?.enabled ? calculateGator(closes) : null,
       // ── Custom formula indicators ──
       customIndicators: (indicators.customIndicators || []).filter(ci => ci.enabled).map(ci => {
-        // Brue-emitted plots arrive with expression="brue:<id>" and ci.data
-        // already populated by the Brue runtime. Their expression is opaque to
-        // the formula engine, so re-evaluating returns errors and overwrites
-        // the precomputed series with NaN, the line goes invisible and the
-        // legend shows "--". Pass them through unchanged.
-        // "local:" is the terminal's equivalent: indicators computed in Python
-        // by the local engine (including the user's own scripts) arrive with
-        // their series already populated, for exactly the same reason - the
-        // expression is not a formula this engine can evaluate.
-        if (typeof ci.expression === 'string' && (ci.expression.startsWith('brue:') || ci.expression.startsWith('local:')) && Array.isArray((ci as any).data) && (ci as any).data.length > 0) {
+        // A Pine Script indicator is worked out in a worker of its own (src/lib/pine); only its finished data comes
+        // through here, behind a function, and the formula engine never sees the script.
+        if (isPine(ci)) return pineForChart(ci as any, timestamps);
+        // "local:" entries are indicators computed in Python by the local
+        // engine (including the user's own Python files): they arrive with
+        // their series already populated, and their expression is not a
+        // formula this engine can evaluate. Re-evaluating would overwrite the
+        // series with NaN (an invisible line, "--" in the legend), so they
+        // pass through unchanged.
+        if (typeof ci.expression === 'string' && ci.expression.startsWith('local:') && Array.isArray((ci as any).data) && (ci as any).data.length > 0) {
           return ci;
         }
         const ctx = { closes, highs, lows, opens, volumes, timestamps };
@@ -1423,6 +1464,7 @@ const ProChart: React.FC<ProChartProps> = ({
   }, [candles, indicators]);
 
   const drawChart = useCallback((fastMode: boolean = false) => {
+    pineLayers.current = [];
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -1783,6 +1825,21 @@ const ProChart: React.FC<ProChartProps> = ({
       renderOrderBookHeatmap(heatmapCtx, heatmapData);
     }
 
+    // The exchange's order book through time (the depth map), behind the candles
+    if (depthMapSymbol && depthSourceRef.current && visible.candles.length > 0) {
+      const tfSeconds = timeframeSeconds(timeframe, visible.candles);
+      const layer = depthSourceRef.current.want({
+        symbol: depthMapSymbol,
+        from: Math.floor(visible.candles[0].time / 1000),
+        to: Math.floor(visible.candles[visible.candles.length - 1].time / 1000) + tfSeconds,
+        minPrice: priceRange.min,
+        maxPrice: priceRange.min + priceRange.range,
+        chartHeight: mainChartHeight,
+        dark: isDarkColour(colors.background),
+      });
+      noteDepthMapDrawn(layer, layer ? renderDepthMap(heatmapCtx, layer, tfSeconds) : null);
+    }
+
     // Live L2 depth overlay (horizontal bid/ask bars)
     if (l2DepthData && (l2DepthData.bids.length > 0 || l2DepthData.asks.length > 0)) {
       renderL2DepthOverlay(heatmapCtx, l2DepthData);
@@ -1836,6 +1893,12 @@ const ProChart: React.FC<ProChartProps> = ({
         ctx.strokeStyle = isBullish ? colors.bullishBorder : colors.bearishBorder;
         ctx.lineWidth = 1;
         ctx.strokeRect(x - candleBodyWidth / 2, bodyTop, candleBodyWidth, bodyHeight);
+      });
+    } else if (chartType === 'bars') {
+      // OHLC bars (renderers/ohlcBarRenderer.ts)
+      renderOhlcBars({
+        ctx, candles: visible.candles, startIndex: visible.startIndex, indexToX,
+        priceToY: mainPriceToY, candleWidth: currentCandleWidth, colors,
       });
     } else if (chartType === 'line') {
       // Draw line chart
@@ -3548,21 +3611,9 @@ const ProChart: React.FC<ProChartProps> = ({
           const data = (indicatorData as any)[key];
           if (Array.isArray(data)) drawSelDots(data, '#3b82f6');
         } else if (key.startsWith('ci-') && indicators?.customIndicators) {
-          // Formula plots only; Brue plots use `script-` prefix below.
           const ci = indicators.customIndicators.find((c) => `ci-${c.id}` === key);
           const data = (ci as any)?.data as number[] | undefined;
           if (ci && data && Array.isArray(data)) drawSelDots(data, ci.color);
-        } else if (key.startsWith('script-') && indicators?.customIndicators) {
-          // Selecting a Brue script row dots ALL plots from that script,
-          // matching how built-in MA dots every MA line at once. The
-          // selection key carries the scriptId; we filter customIndicators
-          // for matching entries and dot each one in its own colour.
-          const sid = key.slice('script-'.length);
-          for (const ci of indicators.customIndicators) {
-            if ((ci as any).scriptId !== sid) continue;
-            const data = (ci as any).data as number[] | undefined;
-            if (data && Array.isArray(data)) drawSelDots(data, ci.color);
-          }
         }
       }
     }
@@ -4460,6 +4511,7 @@ const ProChart: React.FC<ProChartProps> = ({
     // can remain a pure function with no React state or ref access.
     const subplotCtx: SubplotRenderContext = {
       ctx, chartWidth, subplotHeight, visible, indexToX, currentCandleWidth,
+      pineLayers: onSelectPine ? pineLayers.current : undefined, selectedPineId,
       subplotLabelFont: SUBPLOT_LABEL_FONT,
       hoveredCandleIndex: hoveredCandleIndexRef.current,
       colors: { textDim: colors.textDim, grid: colors.grid },
@@ -4739,7 +4791,7 @@ const ProChart: React.FC<ProChartProps> = ({
     // the last price label. Tablet/desktop keep the original -18 shift.
     //
     // When rightOffset===0 the caller has collapsed the 48px toolbar gap
-    // because no RightToolbar is overlaying the price axis (e.g. Brue or the
+    // because no RightToolbar is overlaying the price axis (e.g. the
     // trade ticket is open and the toolbar moved to the panel side). The -18
     // shift was tuned for the gap being present; with the axis already
     // narrowed to ~40px, that shift drags v.23 onto the candles' right edge
@@ -5021,7 +5073,7 @@ const ProChart: React.FC<ProChartProps> = ({
 
     // Drawing preview shading and badges have been moved to DOM overlays
     // in ChartDrawingOverlay to avoid canvas redraw latency.
-  }, [dimensions, candles, livePrice, viewState, colors, indicatorData, indicatorHeightRatio, getVisibleCandles, getPriceRange, formatPrice, formatTime, formatDate, formatWeekday, pulsePhase, dpr, countdown, indicators, chartType, priceToY, economicEvents, l2DepthData, clickedIndicatorKey, drawings, selectedDrawingId]);
+  }, [dimensions, candles, livePrice, viewState, colors, indicatorData, indicatorHeightRatio, getVisibleCandles, getPriceRange, formatPrice, formatTime, formatDate, formatWeekday, pulsePhase, dpr, countdown, indicators, chartType, priceToY, economicEvents, l2DepthData, clickedIndicatorKey, selectedPineId, drawings, selectedDrawingId, depthMapSymbol, timeframe]);
 
   // Store drawChart in a ref for stable access during scroll.
   // Updated synchronously during render to ensure wheel RAFs firing right
@@ -5187,6 +5239,8 @@ const ProChart: React.FC<ProChartProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    if (pinePress.current && Math.hypot(x - pinePress.current.x, y - pinePress.current.y) > 4) pinePress.current = null;
+
     // On touch devices, only show crosshair if we're in crosshair mode (long-press activated).
     //
     // This guard must NOT swallow a real mouse DRAG. It sits above the drag
@@ -5225,7 +5279,7 @@ const ProChart: React.FC<ProChartProps> = ({
           return Math.abs(y - (mch - ((price - pr.min) / pr.range) * mch)) < HIT;
         };
         
-        let foundLine: string | null = null;
+        let foundLine: string | null = pickPineAt(x, y) ? 'pine' : null;
         
         // Check MA lines
         if (!foundLine && indicators.movingAverages?.enabled && indicatorData.movingAverages) {
@@ -5364,7 +5418,7 @@ const ProChart: React.FC<ProChartProps> = ({
           }
         }
 
-        // Check overlay customIndicators (Brue plots, formula plots). These
+        // Check overlay customIndicators (engine, script and formula plots). These
         // share ProChart's customIndicators[] surface and carry a per-bar
         // .data series. Extending the existing nearPrice hit-test is the
         // smallest-possible bolt-on: each plot becomes a candidate line
@@ -5372,8 +5426,8 @@ const ProChart: React.FC<ProChartProps> = ({
         // (`ci-${id}`) so the existing click latching, legend highlight,
         // and right-click menu paths just work.
         if (!foundLine && indicators.customIndicators) {
-          // Wider hit radius than the built-in nearPrice (HIT=8): Brue and
-          // formula plots are typically drawn 1px thin, so an 8px miss
+          // Wider hit radius than the built-in nearPrice (HIT=8): these
+          // plots are typically drawn 1px thin, so an 8px miss
           // window feels too tight in practice. 14px gives a forgiving
           // target without overlapping into adjacent lines at typical zoom.
           const HIT_CI = 14;
@@ -5383,14 +5437,9 @@ const ProChart: React.FC<ProChartProps> = ({
           };
           for (const ci of indicators.customIndicators) {
             const data = (ci as any).data as number[] | undefined;
-            if (!ci.enabled || ci.display !== 'overlay' || !data) continue;
+            if (!ci.enabled || (ci as any).kind === 'pine' || ci.display !== 'overlay' || !data) continue;
             if (hoverIdx >= 0 && hoverIdx < data.length && nearPriceCi(data[hoverIdx])) {
-              // Brue plots resolve to a script-level key so clicking ANY
-              // plot of a multi-plot strategy selects the whole strategy.
-              // Formula plots stay on the per-entry `ci-` key.
-              const sid = (ci as any).scriptId as string | undefined;
-              const isBrue = typeof ci.expression === 'string' && ci.expression.startsWith('brue:') && sid;
-              foundLine = isBrue ? `script-${sid}` : `ci-${ci.id}`;
+              foundLine = `ci-${ci.id}`;
               break;
             }
           }
@@ -5455,6 +5504,9 @@ const ProChart: React.FC<ProChartProps> = ({
             overlayCanvasRef.current.style.cursor = foundLine ? 'pointer' : baseCursor;
           }
         }
+      } else if (pickPineAt(x, y)) {
+        hoveredIndicatorLineRef.current = 'pine';
+        canvas.style.cursor = 'pointer';
       } else if (hoveredIndicatorLineRef.current) {
         hoveredIndicatorLineRef.current = null;
         if (overlayCanvasRef.current && !isHoveringGearRef.current) {
@@ -5682,6 +5734,7 @@ const ProChart: React.FC<ProChartProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    pinePress.current = null;
     // ─── Economic event marker click-to-pin ───────────────────────────
     // Click on a marker -> pin its tooltip. Click again -> unpin.
     // Click elsewhere -> unpin any pinned tooltip.
@@ -5708,6 +5761,18 @@ const ProChart: React.FC<ProChartProps> = ({
       if (drawCrosshairRef.current) drawCrosshairRef.current();
     }
 
+    const pineId = pickPineAt(x, y);
+    if (e.button === 0) {
+      if (pineId) {
+        pinePress.current = { id: pineId, x, y };
+        // Keep dragging available even inside a filled box or a whole chart pane.
+        if (!positionLines?.length) {
+          setIsDragging(true);
+          setDragStart({ x, y, startIndex: viewState.startIndex, priceOffset });
+          return;
+        }
+      } else if (selectedPineId) onSelectPine?.(null);
+    }
     // (Removed click handler for settings gear - replaced with static v.23 label)
     // Check if click is on an overlay indicator label text area
     // These labels are drawn on canvas starting at y=28, each 16px apart
@@ -5757,21 +5822,8 @@ const ProChart: React.FC<ProChartProps> = ({
         const labelLineH = dimensions.width < 500 ? 14 : 19;
         const labelEndX = ind.endXSource();
         if (ind.key === 'movingAverages' && indicatorData?.movingAverages?.length > 0) {
-          // MAs auto-registered by an enabled Brue script render NEITHER
-          // a canvas legend line nor a clickable toolbar row; they sit
-          // visually under the script's own legend entry instead. So the
-          // hit-test must skip those indices too: walk the lines array,
-          // count visual rows separately, and only advance labelY by the
-          // number actually rendered. Without this, clicks in the empty
-          // space below the visible MAs would resolve to a hidden index
-          // and labelY would over-advance, knocking every indicator
-          // legend below MAs (BB, RSI, etc.) out of hit-test alignment.
-          const maLines: any[] = (indicators as any).movingAverages?.lines ?? [];
-          const brueScripts = (indicators as any)?.customBrueScripts || {};
           let visualIdx = 0;
           for (let i = 0; i < indicatorData.movingAverages.length; i++) {
-            const ownerScript = maLines[i]?.sourceScriptId;
-            if (ownerScript && brueScripts[ownerScript]?.enabled) continue;
             const rowTop = labelY + visualIdx * labelLineH - 10;
             const rowBot = rowTop + labelLineH;
             if (labelEndX > 0 && x >= 0 && x <= labelEndX && y >= rowTop && y <= rowBot) {
@@ -5956,14 +6008,12 @@ const ProChart: React.FC<ProChartProps> = ({
       return;
     }
 
-    // Click on a customIndicator (Brue or formula) line. The mousemove
-    // pass set hoveredIndicatorLineRef to either `script-${scriptId}` for
-    // Brue plots (so multi-plot scripts select as one unit) or
-    // `ci-${entryId}` for formula plots. Either way we latch that as the
-    // selection; the legend toolbar block renders Eye/Trash for the
+    // Click on a customIndicator line. The mousemove pass set
+    // hoveredIndicatorLineRef to `ci-${entryId}`; we latch that as the
+    // selection, and the legend toolbar block renders Eye/Trash for the
     // matching row.
     const hoveredCi = hoveredIndicatorLineRef.current;
-    if (hoveredCi && (hoveredCi.startsWith('ci-') || hoveredCi.startsWith('script-'))) {
+    if (hoveredCi && hoveredCi.startsWith('ci-')) {
       setClickedIndicatorKey(prev => prev === hoveredCi ? null : hoveredCi);
       setHoveredIndicatorKey(hoveredCi);
       return;
@@ -6196,6 +6246,8 @@ const ProChart: React.FC<ProChartProps> = ({
 
     // ─── SL/TP interaction: detect clicks on position lines ─────────────
     // Skip if a touch event just handled SL/TP (prevents synthetic mouse from toggling)
+    const pendingPinePress = pinePress.current;
+    pinePress.current = null;
     if (positionLines && positionLines.length > 0 && (Date.now() - lastTouchInteractionRef.current > 500)) {
       const pr = renderedPriceRangeRef.current;
       const mch = mainChartHeightRef.current;
@@ -6327,9 +6379,10 @@ const ProChart: React.FC<ProChartProps> = ({
       }
     }
 
+    pinePress.current = pendingPinePress;
     setIsDragging(true);
     setDragStart({ x, y, startIndex: viewState.startIndex, priceOffset });
-  }, [viewState.startIndex, priceOffset, selectedIndicator, clickedIndicatorKey, indicatorContextMenu, positionLines, onPositionModify, onPositionClose, onOpenSettings]);
+  }, [viewState.startIndex, priceOffset, selectedIndicator, clickedIndicatorKey, indicatorContextMenu, positionLines, onPositionModify, onPositionClose, onOpenSettings, selectedPineId, onSelectPine]);
 
   const handleMouseUp = useCallback(() => {
     // ─── SL/TP drag end: stop drag but DON'T save yet ────────────────────
@@ -7395,7 +7448,7 @@ const ProChart: React.FC<ProChartProps> = ({
         const height = Math.round(entry.contentRect.height);
         if (width > 0 && height > 0) {
           // flushSync forces React to commit the new dimensions before the
-          // next paint. Without this, closing the Brue panel (or any sibling
+          // next paint. Without this, closing a side panel (or any sibling
           // toggle that suddenly grows the chart container) leaves the
           // canvas drawing buffer at the old size for one frame, so the
           // bitmap is stretched by CSS to fill the new container, visible
@@ -7437,14 +7490,38 @@ const ProChart: React.FC<ProChartProps> = ({
   // right. Restoring auto-follow hands the new series
   // to the anchoring effect below, which lands on the latest bars exactly as
   // a first load does.
+  //
+  // Two more things are a series' own and were carried to the next one too:
+  //  - a price scale the user dragged is in the prices of that INSTRUMENT. Kept
+  //    across a change of instrument it drew the next one on the old axis
+  //    (EUR/USD on a Nasdaq future's 26,700 to 28,100: an empty chart until
+  //    "Auto"). Another instrument starts on its own prices, as Auto does;
+  //    another timeframe of the same instrument keeps the scale.
+  //  - the candle width the short-series fit below chose for a series (50 px
+  //    for the first handful of ticks of a tick chart). Left in place, every
+  //    chart after it showed about eleven candles until Reset view. While the
+  //    width is still the fit's own (nobody has zoomed since), the width the
+  //    fit replaced comes back with the next series.
   const seriesKeyRef = useRef(`${symbol}|${timeframe}`);
+  const instrumentKeyRef = useRef(`${priceSource ?? ''}|${symbol}`);
+  const fitWidthRef = useRef<{ from: number; to: number } | null>(null);
   useLayoutEffect(() => {
+    const instrument = `${priceSource ?? ''}|${symbol}`;
+    if (instrumentKeyRef.current !== instrument) {
+      instrumentKeyRef.current = instrument;
+      handleResetYAxis();
+    }
     const key = `${symbol}|${timeframe}`;
     if (seriesKeyRef.current === key) return;
     seriesKeyRef.current = key;
     if (disableAutoFollow) return;   // replay drives its own scroll position
-    setViewState(prev => (prev.autoFollowLatest ? prev : { ...prev, autoFollowLatest: true }));
-  }, [symbol, timeframe, disableAutoFollow]);
+    const fit = fitWidthRef.current;
+    fitWidthRef.current = null;
+    const widthBack = fit && viewState.candleWidth === fit.to ? fit.from : null;
+    if (widthBack !== null) scrollStateRef.current = { ...scrollStateRef.current, candleWidth: widthBack };
+    setViewState(prev => (prev.autoFollowLatest && widthBack === null ? prev
+      : { ...prev, autoFollowLatest: true, ...(widthBack !== null ? { candleWidth: widthBack } : {}) }));
+  }, [symbol, timeframe, priceSource, disableAutoFollow]);
 
   // useLayoutEffect (not useEffect) so startIndex is calculated BEFORE the browser
   // paints. With useEffect, the first frame renders at startIndex=0 (oldest candles),
@@ -7521,6 +7598,8 @@ const ProChart: React.FC<ProChartProps> = ({
       const fitWidth = Math.min(MAX_CANDLE_WIDTH,
         (chartWidth * 0.92) / (candles.length * (1 + CANDLE_GAP_RATIO)));
       if (fitWidth > viewState.candleWidth * 1.05) {
+        // what the fit replaces, for the next series (the series effect above)
+        fitWidthRef.current = { from: fitWidthRef.current?.from ?? viewState.candleWidth, to: fitWidth };
         scrollStateRef.current = { startIndex: 0, candleWidth: fitWidth };
         setViewState(prev => ({ ...prev, startIndex: 0, candleWidth: fitWidth }));
         prevCandlesLengthRef.current = candles.length;
@@ -7609,7 +7688,7 @@ const ProChart: React.FC<ProChartProps> = ({
 
   // Throttle live price redraws to avoid performance issues with drawing overlays
   const lastLivePriceRedrawRef = useRef<number>(0);
-  const livePriceRedrawTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const livePriceRedrawTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (livePrice === null || livePrice === undefined) return;
@@ -8071,15 +8150,15 @@ const ProChart: React.FC<ProChartProps> = ({
   }, [isResizingIndicator, dimensions.height]);
 
   // ── Legend toolbar for EXTERNALLY COMPUTED indicators ───────────────────
-  // Engine (Python, `local:`), Brue script and formula entries live in
+  // Engine (Python, `local:`), Pine Script and formula entries live in
   // customIndicators, not in indicators[key], so they cannot use the built-in
   // rows' Eye/Settings/Trash/More block. They used to get Eye+Trash only, both
   // wired to the same remove(), which left an engine indicator like `sma` with
   // NO settings door on the chart at all: its parameters could only be reached
   // by right-clicking its SUBPLOT panel, and an OVERLAY like sma has no panel
   // to right-click (symptom: no settings bar next to the SMA while the
-  // EMA has one). This is the one toolbar all four custom row
-  // blocks render, so every kind gets the same buttons in the same order as a
+  // EMA has one). This is the one toolbar every custom row
+  // block renders, so every kind gets the same buttons in the same order as a
   // built-in row.
   //
   // Per kind:
@@ -8091,21 +8170,17 @@ const ProChart: React.FC<ProChartProps> = ({
   //   formula Eye is a real hide (enabled:false on its customIndicators entry,
   //           exactly what the built-in rows do); Settings only when the host
   //           passes a custom-indicator editor.
-  //   brue    Remove only (onRemoveBruePlot is the single handler the host
-  //           gives us); the per-instance Brue settings dialog was removed,
-  //           so there is no editor to open.
   // More options opens the same context menu as a right-click, which is where
   // the destructive/rare actions live.
   const customLegendToolbar = (opts: {
-    kind: 'engine' | 'formula' | 'brue';
+    kind: 'engine' | 'formula';
     label: string;              // what the buttons name in their tooltips
     menuKey: string;            // key the context menu reports
     engineLabel?: string;       // engine only: the shell's handle for it
     ciId?: string;              // formula only: customIndicators entry id
-    sid?: string;               // brue only: script id
     remove: () => void;
   }) => {
-    const { kind, label, menuKey, engineLabel, ciId, sid, remove } = opts;
+    const { kind, label, menuKey, engineLabel, ciId, remove } = opts;
     const btn = 'w-[22px] h-[18px] flex items-center justify-center rounded hover:bg-white/10 text-muted-foreground transition-colors';
     const hide = () => {
       if (kind !== 'formula' || !ciId || !onIndicatorsChange) return;
@@ -8121,11 +8196,10 @@ const ProChart: React.FC<ProChartProps> = ({
       e.stopPropagation();
       setIndicatorContextMenu({
         visible: true, x: e.clientX, y: e.clientY, key: menuKey, title: label,
-        custom: kind === 'engine' ? { kind, label: engineLabel || label }
-          : kind === 'formula' ? { kind, ciId }
-          : { kind, sid },
+        custom: kind === 'engine' ? { kind, label: engineLabel || label } : { kind, ciId },
       } as any);
     };
+    const pine = indicators?.customIndicators?.some(ci => ci.id === engineLabel && (ci as any).kind === 'pine');
     const canEdit = (kind === 'engine' && !!onEditEngineIndicator && !!engineLabel)
       || (kind === 'formula' && !!onOpenCustomEditor);
     return (
@@ -8143,7 +8217,7 @@ const ProChart: React.FC<ProChartProps> = ({
               else onOpenCustomEditor?.();
             }}
             className={`${btn} hover:text-foreground`}
-            title={`${label} Settings`}
+            title={pine ? `Edit Pine Script for ${label}` : `${label} Settings`}
           >
             <Settings className="w-[15px] h-[15px]" />
           </button>
@@ -8200,7 +8274,21 @@ const ProChart: React.FC<ProChartProps> = ({
         }}
         onMouseMove={handleMouseMove}
         onMouseDown={handleMouseDown}
-        onMouseUp={handleMouseUp}
+        tabIndex={-1}
+        aria-label="Price chart"
+        onMouseUp={(event) => {
+          const press = pinePress.current;
+          pinePress.current = null;
+          handleMouseUp();
+          if (!press || event.button !== 0) return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (Math.hypot(event.clientX - rect.left - press.x, event.clientY - rect.top - press.y) <= 4) selectPine(press.id);
+        }}
+        onDoubleClick={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          const id = pickPineAt(event.clientX - rect.left, event.clientY - rect.top);
+          if (id) onEditEngineIndicator?.(id);
+        }}
         onMouseLeave={handleMouseLeave}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
@@ -8214,6 +8302,16 @@ const ProChart: React.FC<ProChartProps> = ({
           const x = e.clientX - rect.left;
           const y = e.clientY - rect.top;
 
+          const pineId = pickPineAt(x, y);
+          const pine = pineId && indicators.customIndicators?.find(ci => ci.id === pineId);
+          if (pine) {
+            e.preventDefault();
+            e.stopPropagation();
+            selectPine(pine.id);
+            setIndicatorContextMenu({ visible: true, x: e.clientX, y: e.clientY, key: pine.id,
+              title: pine.name, custom: { kind: 'engine', label: pine.id } });
+            return;
+          }
           // ── Right-click INSIDE a subplot panel opens that indicator's menu ──
           // Only the ~16px label row used to be wired, so a click anywhere else
           // in the panel fell through to the shell's generic chart menu and an
@@ -8228,15 +8326,6 @@ const ProChart: React.FC<ProChartProps> = ({
           const paneBounds = indicatorBoundsRef.current as any;
           const inPane = (b: { top: number; bottom: number } | undefined) =>
             !!b && y >= b.top && y <= b.bottom;
-          const brueScriptsNow = ((indicators as any)?.customBrueScripts || {}) as Record<string, any>;
-          const openScriptMenu = (sid: string, fallbackName: string) => {
-            setClickedIndicatorKey(`script-${sid}`);
-            setIndicatorContextMenu({
-              visible: true, x: e.clientX, y: e.clientY,
-              key: `script_${sid}`, title: brueScriptsNow[sid]?.name || fallbackName,
-              custom: { kind: 'brue', sid },
-            });
-          };
 
           // Built-ins, registry-driven so a newly registered subplot indicator is
           // covered with no edit here. `volume` is registered as an overlay and
@@ -8248,15 +8337,6 @@ const ProChart: React.FC<ProChartProps> = ({
             if (!inPane(paneBounds[id])) continue;
             e.preventDefault();
             e.stopPropagation();
-            // A built-in auto-registered BY an enabled Brue script has no legend
-            // row of its own (it nests under the script's entry), so removing it
-            // alone would just be re-added on the script's next render. Target
-            // the owning script instead, matching what the legend implies.
-            const owner = cfgNow.sourceScriptId;
-            if (owner && brueScriptsNow[owner]?.enabled) {
-              openScriptMenu(owner, getLegendTitle(id));
-              return;
-            }
             setClickedIndicatorKey(`sp-${id}`);
             setIndicatorContextMenu({
               visible: true, x: e.clientX, y: e.clientY,
@@ -8265,8 +8345,8 @@ const ProChart: React.FC<ProChartProps> = ({
             return;
           }
 
-          // Externally computed subplots: engine (Python, `local:`), Brue
-          // (`brue:`) and formula entries all live in customIndicators. The
+          // Externally computed subplots: engine (Python, `local:`) and
+          // formula entries live in customIndicators. The
           // renderer keys a group's bounds by its FIRST member
           // (subplotRenderer:276), the same anchor the legend uses, so later
           // members of a multi-series indicator simply have no entry here.
@@ -8276,8 +8356,13 @@ const ProChart: React.FC<ProChartProps> = ({
             e.preventDefault();
             e.stopPropagation();
             const expr = typeof ci.expression === 'string' ? ci.expression : '';
-            if (expr.startsWith('brue:') && ci.scriptId) {
-              openScriptMenu(ci.scriptId, ci.name || 'Brue script');
+            if (ci.kind === 'pine') {
+              selectPine(ci.id);
+              setIndicatorContextMenu({
+                visible: true, x: e.clientX, y: e.clientY,
+                key: `custom_${ci.id}`, title: ci.name || 'Pine Script',
+                custom: { kind: 'engine', label: ci.id },
+              });
             } else if (expr.startsWith('local:')) {
               // The pane is titled with the engine's label (its `group`), which
               // is also the handle the shell removes it by. Fall back to the
@@ -8381,7 +8466,8 @@ const ProChart: React.FC<ProChartProps> = ({
         className="absolute z-40 flex items-center gap-1"
         style={{
           top: 3,
-          left: showOHLC ? ((ohlcTextWidth || 295) + 6) : 6,
+          // after the row, and never outside the chart (renderers/legendFit.ts)
+          left: showOHLC ? legendControlsLeft(ohlcTextWidth || 295, dimensions.width) : 6,
           pointerEvents: 'auto',
         }}
         onMouseEnter={() => { sessionControlHoveredRef.current = true; }}
@@ -8733,18 +8819,8 @@ const ProChart: React.FC<ProChartProps> = ({
         // No OHLC row in the toolbar. The existing chevron toggle handles
         // show/hide. Adding a hide button here would leave no way to unhide.
 
-        const brueScriptsForOverlay = (indicators?.customBrueScripts as any) || {};
         for (const ind of overlayOrder) {
           if (!ind.enabledCheck()) continue;
-          // Auto-registered overlay indicators (vwap, bollinger) owned by
-          // an enabled Brue script: nest under the script row, no
-          // standalone toolbar entry. Mirrors the MA filter below + the
-          // subplot filter further down. movingAverages is excluded from
-          // this skip because its rows are per-line (handled below).
-          if (ind.key !== 'movingAverages') {
-            const owner = (indicators as any)?.[ind.key]?.sourceScriptId;
-            if (owner && brueScriptsForOverlay[owner]?.enabled) continue;
-          }
           const endX = overlayLabelEndXRef.current[ind.key] || ind.endXSource() || 150;
 
           // movingAverages renders one toolbar row per MA line. Each row
@@ -8755,16 +8831,7 @@ const ProChart: React.FC<ProChartProps> = ({
           // toolbar covers.
           if (ind.key === 'movingAverages' && indicatorData?.movingAverages?.length > 0) {
             const lines: any[] = (indicators as any).movingAverages?.lines ?? [];
-            const brueScripts = (indicators as any)?.customBrueScripts || {};
             for (let i = 0; i < indicatorData.movingAverages.length; i++) {
-              // Auto-registered MAs from a Brue strategy that's currently
-              // on the legend get nested under the script row (no separate
-              // toolbar entry, no separate canvas legend text). The MA
-              // still draws on the chart, only its standalone clickable
-              // row is suppressed. When the owning script is disabled,
-              // the row reappears so the user can manage the MA directly.
-              const ownerScript = lines[i]?.sourceScriptId;
-              if (ownerScript && brueScripts[ownerScript]?.enabled) continue;
               const subKey = `movingAverages__${i}`;
               const subY = currentY;
               currentY += toolbarLineH;
@@ -8978,48 +9045,32 @@ const ProChart: React.FC<ProChartProps> = ({
           );
         }
 
-        // ── Clickable rows for customIndicators (formula + Brue) ──────
-        // Formula plots get one toolbar row per entry. Brue plots are
-        // GROUPED BY SCRIPT: a strategy with multiple plot() calls shows
-        // one toolbar row keyed by scriptId, not one per plot. The label
-        // shows the script's name (from customBrueScripts[id].name) so
-        // the legend tells you which strategy is on the chart, not which
-        // individual line. Hide/Remove on a script's row affects the
-        // whole script (toggles or removes the customBrueScripts entry).
+        // ── Clickable rows for customIndicators (engine, script, formula) ──
+        // One toolbar row per entry.
         const customOverlayCis = (indicators?.customIndicators || [])
           .filter((ci: any) => ci.enabled && ci.display === 'overlay');
 
-        // Bucket: Brue -> first plot per scriptId (the rest are siblings
-        // sharing the same legend row). Formula -> individual entries.
-        const brueByScript = new Map<string, any>();
-        const formulaCis: any[] = [];
         for (const ci of customOverlayCis) {
-          const isBrue = typeof ci.expression === 'string' && ci.expression.startsWith('brue:') && (ci as any).scriptId;
-          if (isBrue) {
-            const sid = (ci as any).scriptId;
-            if (!brueByScript.has(sid)) brueByScript.set(sid, ci);
-          } else {
-            formulaCis.push(ci);
-          }
-        }
-
-        // Formula rows (one per entry), unchanged behaviour.
-        for (const ci of formulaCis) {
           const labelKey = `custom_overlay_${ci.id}`;
           const endX = overlayLabelEndXRef.current[labelKey] || overlayLabelEndX[labelKey] || 150;
           const y = currentY;
           currentY += toolbarLineH;
           const rowKey = `ci-${ci.id}`;
-          const isSelected = clickedIndicatorKey === rowKey;
+          const isSelected = (ci as any).kind === 'pine' ? selectedPineId === ci.id : clickedIndicatorKey === rowKey;
           // Engine (Python, `local:`) entries CANNOT be removed by filtering
           // customIndicators: mount.tsx's withEngineIndicators rebuilds that
           // array from the engine payload on every render, so the line is
-          // resurrected on the next paint and the button reads as dead
-          // (seen with brue_donchian_channel leaving legend trash).
+          // resurrected on the next paint and the button reads as dead.
           // Removal is the shell's action; route it there, the same handle
           // the right-click menu and the shell chip's × use.
-          const engineExpr = typeof ci.expression === 'string' && ci.expression.startsWith('local:');
-          const engineLabel = engineExpr ? ((ci as any).group || ci.expression.split(':')[1] || ci.name) : null;
+          // A Pine Script indicator is the shell's too (mount.tsx hands it in with every update), under the name the
+          // shell knows it by, which is the entry's id.
+          const pineEntry = (ci as any).kind === 'pine';
+          const engineExpr = pineEntry || (typeof ci.expression === 'string' && ci.expression.startsWith('local:'));
+          const engineLabel = pineEntry ? ci.id : engineExpr ? ((ci as any).group || ci.expression.split(':')[1] || ci.name) : null;
+          // What the row's buttons and menu call it: the engine's label for an engine indicator, the script's own
+          // name for a Pine Script one (its handle, the id, is a file's name).
+          const rowLabel = engineExpr && !pineEntry ? (engineLabel || ci.name) : ci.name;
           const remove = () => {
             if (engineExpr) {
               onRemoveEngineIndicator?.(engineLabel);
@@ -9058,176 +9109,27 @@ const ProChart: React.FC<ProChartProps> = ({
                 style={{ width: endX, height: 16 }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (pineEntry) { selectPine(ci.id); return; }
                   setClickedIndicatorKey(prev => prev === rowKey ? null : rowKey);
                   setHoveredIndicatorKey(rowKey);
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setClickedIndicatorKey(rowKey);
+                  if (pineEntry) selectPine(ci.id); else setClickedIndicatorKey(rowKey);
                   setIndicatorContextMenu({
                     visible: true, x: e.clientX, y: e.clientY,
-                    key: labelKey, title: engineExpr ? (engineLabel || ci.name) : ci.name,
+                    key: labelKey, title: rowLabel,
                     custom: engineExpr ? { kind: 'engine', label: engineLabel } : { kind: 'formula', ciId: ci.id },
                   } as any);
                 }}
               />
               {isSelected && customLegendToolbar({
                 kind: engineExpr ? 'engine' : 'formula',
-                label: engineExpr ? (engineLabel || ci.name) : ci.name,
+                label: rowLabel,
                 menuKey: labelKey,
                 engineLabel: engineLabel || undefined,
                 ciId: ci.id,
-                remove,
-              })}
-            </div>
-          );
-        }
-
-        // Brue script rows (one per scriptId): script-level toolbar.
-        for (const [sid, firstPlot] of brueByScript.entries()) {
-          // Match crosshairRenderer's `script_${sid}` label key.
-          const labelKey = `script_${sid}`;
-          const endX = overlayLabelEndXRef.current[labelKey] || overlayLabelEndX[labelKey] || 150;
-          const y = currentY;
-          currentY += toolbarLineH;
-
-          const rowKey = `script-${sid}`;
-          const isSelected = clickedIndicatorKey === rowKey;
-          const scriptName = (indicators?.customBrueScripts as any)?.[sid]?.name || firstPlot.name || 'Brue script';
-
-          // Hide/Remove on the script row affects the whole script: toggle
-          // customBrueScripts[sid].enabled (Hide) or remove it entirely
-          // via onRemoveBruePlot (Trash). The headless renderer reads
-          // customBrueScripts and re-renders, same path as toggling via
-          // the Indicators sidebar.
-          const remove = () => {
-            onRemoveBruePlot?.(sid);
-            setHoveredIndicatorKey(null);
-            setClickedIndicatorKey(null);
-          };
-
-          rows.push(
-            <div
-              key={`overlay-row-${rowKey}`}
-              className="absolute z-20 flex items-center"
-              style={{ left: 0, top: y - cfg.toolbarRowYOffset, height: toolbarLineH }}
-              onMouseEnter={() => {
-                setHoveredIndicatorKey(rowKey);
-                isHoveringSettingsRef.current = true;
-                if (mouseLeaveTimeoutRef.current) clearTimeout(mouseLeaveTimeoutRef.current);
-              }}
-              onMouseLeave={() => {
-                mouseLeaveTimeoutRef.current = setTimeout(() => {
-                  setHoveredIndicatorKey(prev => prev === rowKey ? null : prev);
-                  isHoveringSettingsRef.current = false;
-                }, 150);
-              }}
-            >
-              {isSelected && (
-                <div className="absolute inset-0 pointer-events-none" style={{ width: endX + 105, borderRadius: 3, background: 'rgba(59, 130, 246, 0.08)' }} />
-              )}
-              <div
-                className="cursor-pointer select-none"
-                style={{ width: endX, height: 16 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setClickedIndicatorKey(prev => prev === rowKey ? null : rowKey);
-                  setHoveredIndicatorKey(rowKey);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setClickedIndicatorKey(rowKey);
-                  setIndicatorContextMenu({
-                    visible: true, x: e.clientX, y: e.clientY,
-                    key: labelKey, title: scriptName,
-                    custom: { kind: 'brue', sid },
-                  } as any);
-                }}
-              />
-              {isSelected && customLegendToolbar({
-                kind: 'brue',
-                label: scriptName,
-                menuKey: labelKey,
-                sid,
-                remove,
-              })}
-            </div>
-          );
-        }
-
-        // Shape-only Brue scripts: the brueByScript map above only sees
-        // scripts that emitted plot()s (those land in customIndicators).
-        // A strategy that emits only shape()/label()/bgcolor()/hline()/etc
-        // never appears there, so the user has no way to select+delete
-        // its output from the legend; the only escape was the global
-        // "clear all drawings" trash icon. Iterate customBrueScripts and
-        // emit a row for any enabled entry that hasn't already been
-        // grouped above; remove() routes through the same onRemoveBruePlot
-        // handler, which flips customBrueScripts[sid].enabled = false and
-        // wipes the entire script's output from the chart.
-        const allBrueScripts = (indicators?.customBrueScripts as any) || {};
-        for (const sid of Object.keys(allBrueScripts)) {
-          const entry = allBrueScripts[sid];
-          if (!entry?.enabled) continue;
-          if (brueByScript.has(sid)) continue;
-          const labelKey = `script_${sid}`;
-          const endX = overlayLabelEndXRef.current[labelKey] || overlayLabelEndX[labelKey] || 150;
-          const y = currentY;
-          currentY += toolbarLineH;
-          const rowKey = `script-${sid}`;
-          const isSelected = clickedIndicatorKey === rowKey;
-          const scriptName = entry.name || 'Brue script';
-          const remove = () => {
-            onRemoveBruePlot?.(sid);
-            setHoveredIndicatorKey(null);
-            setClickedIndicatorKey(null);
-          };
-          rows.push(
-            <div
-              key={`overlay-row-${rowKey}`}
-              className="absolute z-20 flex items-center"
-              style={{ left: 0, top: y - cfg.toolbarRowYOffset, height: toolbarLineH }}
-              onMouseEnter={() => {
-                setHoveredIndicatorKey(rowKey);
-                isHoveringSettingsRef.current = true;
-                if (mouseLeaveTimeoutRef.current) clearTimeout(mouseLeaveTimeoutRef.current);
-              }}
-              onMouseLeave={() => {
-                mouseLeaveTimeoutRef.current = setTimeout(() => {
-                  setHoveredIndicatorKey(prev => prev === rowKey ? null : prev);
-                  isHoveringSettingsRef.current = false;
-                }, 150);
-              }}
-            >
-              {isSelected && (
-                <div className="absolute inset-0 pointer-events-none" style={{ width: endX + 105, borderRadius: 3, background: 'rgba(59, 130, 246, 0.08)' }} />
-              )}
-              <div
-                className="cursor-pointer select-none"
-                style={{ width: endX, height: 16 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setClickedIndicatorKey(prev => prev === rowKey ? null : rowKey);
-                  setHoveredIndicatorKey(rowKey);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setClickedIndicatorKey(rowKey);
-                  setIndicatorContextMenu({
-                    visible: true, x: e.clientX, y: e.clientY,
-                    key: labelKey, title: scriptName,
-                    custom: { kind: 'brue', sid },
-                  } as any);
-                }}
-              />
-              {isSelected && customLegendToolbar({
-                kind: 'brue',
-                label: scriptName,
-                menuKey: labelKey,
-                sid,
                 remove,
               })}
             </div>
@@ -9247,19 +9149,10 @@ const ProChart: React.FC<ProChartProps> = ({
         // rendering, so registry order matches visual order.
         const allSubplots: { key: string; title: string }[] = getSubplotIndicatorIds()
           .map((id) => ({ key: id, title: getLegendTitle(id) }));
-        const brueScripts = (indicators?.customBrueScripts as any) || {};
         return allSubplots.map(({ key, title }) => {
           const bounds = (indicatorBoundsRef.current as any)[key];
           const data = (indicatorData as any)?.[key];
           if (!data || !bounds) return null;
-          // Auto-registered single-instance indicators (rsi/macd/atr/etc)
-          // owned by an enabled Brue script: skip the standalone toolbar
-          // row so they nest under the script's legend entry. The subplot
-          // panel still renders; only its clickable toolbar is suppressed.
-          // When the script is disabled or removed, sourceScriptId is
-          // cleared and the row reappears.
-          const owner = (indicators as any)?.[key]?.sourceScriptId;
-          if (owner && brueScripts[owner]?.enabled) return null;
           // Prefer the ref (updated every draw) over the state (sync is broken for generic subplots).
           // Fall back to 150 so the click target always renders even before first hover.
           const endX = subplotLabelEndXRef.current[key] || subplotLabelEndX[key] || 150;
@@ -9373,51 +9266,38 @@ const ProChart: React.FC<ProChartProps> = ({
         });
       })()}
 
-      {/* ═══ Subplot rows for Brue scripts ═══ Parallel block to the built-in
-          subplot toolbar above; Brue scripts that emit plot(panel="below")
-          land in customIndicators with display='subplot' and were previously
-          unselectable. Group by scriptId so a strategy with multiple subplot
-          plots renders ONE toolbar row showing the strategy name. The bounds
-          come from indicatorBoundsRef[`custom_${plotId}`] (set in
-          subplotRenderer:660); we use the first plot per script as the
-          anchor for the row's vertical position. */}
+      {/* ═══ Subplot rows for engine and Pine Script indicators ═══ Parallel
+          block to the built-in subplot toolbar above. The bounds come from
+          indicatorBoundsRef[`custom_${plotId}`] (set by subplotRenderer); the
+          first plot of a group is the anchor for the row's vertical position. */}
       {indicators && onIndicatorsChange && (() => {
         const subplotCis = (indicators?.customIndicators || [])
           .filter((ci: any) => ci.enabled && ci.display === 'subplot');
-        const brueByScript = new Map<string, any>();
         // Engine (Python, `local:`) subplot indicators, one pane per shared
         // `group` (subplotRenderer anchors the pane's bounds and label on the
-        // group's FIRST member). They used to fall through this block's
-        // Brue-only filter and render with NO legend row at all: no click
-        // target, no Eye/Trash, no context menu, so a pane like the engine's
-        // adx was unremovable from the chart.
+        // group's FIRST member). Without a row here a pane like the engine's
+        // adx has no click target, no Trash and no context menu.
         // Removal routes to the shell, the same handle the overlay rows and
         // the chip's × use; filtering customIndicators would be a silent
         // no-op because mount.tsx rebuilds it from the engine payload.
         const engineByGroup = new Map<string, any>();
+        // A Pine Script indicator with a pane of its own is one entry and one
+        // pane (pineRenderer records its bounds under the same key), and is
+        // the shell's to remove too, by its id.
+        const pinePanes: any[] = [];
         for (const ci of subplotCis) {
-          const isBrue = typeof ci.expression === 'string' && ci.expression.startsWith('brue:') && (ci as any).scriptId;
-          if (isBrue) {
-            const sid = (ci as any).scriptId;
-            if (!brueByScript.has(sid)) brueByScript.set(sid, ci);
+          if ((ci as any).kind === 'pine') {
+            pinePanes.push(ci);
           } else if (typeof ci.expression === 'string' && ci.expression.startsWith('local:') && (ci as any).group) {
             const g = (ci as any).group as string;
             if (!engineByGroup.has(g)) engineByGroup.set(g, ci);
           }
         }
         const rows: any[] = [];
-        // `kind` + `handle` ride along so the row can render the SAME toolbar
-        // as every other custom row: an engine pane's Settings needs the
-        // shell's handle for that indicator, a Brue pane's needs its script id.
-        const entries: { rowKey: string; firstPlot: any; label: string; kind: 'engine' | 'brue'; handle: string; remove: () => void }[] = [];
-        for (const [sid, firstPlot] of brueByScript.entries()) {
-          entries.push({
-            rowKey: `script-${sid}`, firstPlot,
-            label: (indicators?.customBrueScripts as any)?.[sid]?.name || firstPlot.name || 'Brue script',
-            kind: 'brue', handle: sid,
-            remove: () => onRemoveBruePlot?.(sid),
-          });
-        }
+        // `handle` rides along so the row can render the SAME toolbar as every
+        // other custom row: an engine pane's Settings needs the shell's handle
+        // for that indicator.
+        const entries: { rowKey: string; firstPlot: any; label: string; kind: 'engine'; handle: string; remove: () => void }[] = [];
         for (const [g, firstPlot] of engineByGroup.entries()) {
           entries.push({
             rowKey: `engine-sp-${g}`, firstPlot, label: g,
@@ -9425,10 +9305,18 @@ const ProChart: React.FC<ProChartProps> = ({
             remove: () => onRemoveEngineIndicator?.(g),
           });
         }
+        for (const ci of pinePanes) {
+          entries.push({
+            rowKey: `pine-sp-${ci.id}`, firstPlot: ci, label: ci.name || ci.id,
+            kind: 'engine', handle: ci.id,
+            remove: () => onRemoveEngineIndicator?.(ci.id),
+          });
+        }
         for (const { rowKey, firstPlot, label: scriptName, kind: rowKind, handle: rowHandle, remove: removeAction } of entries) {
           const bounds = (indicatorBoundsRef.current as any)[`custom_${firstPlot.id}`];
           if (!bounds) continue;
-          const isSelected = clickedIndicatorKey === rowKey;
+          const pineEntry = firstPlot.kind === 'pine';
+          const isSelected = pineEntry ? selectedPineId === firstPlot.id : clickedIndicatorKey === rowKey;
           // 200px clickable area covering the canvas-drawn label.
           const endX = 200;
           const remove = () => {
@@ -9461,17 +9349,18 @@ const ProChart: React.FC<ProChartProps> = ({
                 style={{ width: endX, height: 16 }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (pineEntry) { selectPine(firstPlot.id); return; }
                   setClickedIndicatorKey(prev => prev === rowKey ? null : rowKey);
                   setHoveredIndicatorKey(rowKey);
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setClickedIndicatorKey(rowKey);
+                  if (pineEntry) selectPine(firstPlot.id); else setClickedIndicatorKey(rowKey);
                   setIndicatorContextMenu({
                     visible: true, x: e.clientX, y: e.clientY,
                     key: `custom_${firstPlot.id}`, title: scriptName,
-                    custom: rowKind === 'engine' ? { kind: 'engine', label: rowHandle } : { kind: 'brue', sid: rowHandle },
+                    custom: { kind: 'engine', label: rowHandle },
                   } as any);
                 }}
               />
@@ -9479,8 +9368,7 @@ const ProChart: React.FC<ProChartProps> = ({
                 kind: rowKind,
                 label: scriptName,
                 menuKey: `custom_${firstPlot.id}`,
-                engineLabel: rowKind === 'engine' ? rowHandle : undefined,
-                sid: rowKind === 'brue' ? rowHandle : undefined,
+                engineLabel: rowHandle,
                 remove,
               })}
             </div>
@@ -9623,12 +9511,6 @@ const ProChart: React.FC<ProChartProps> = ({
         />
       )}
 
-      {/* Per-instance Brue settings dialog removed by user request. The
-          plumbing (customBrueScripts.inputs/style schema, runtime override,
-          BrueInstanceSettings component) is left in place so it can be
-          re-enabled later without re-architecting; nothing currently
-          mounts the dialog so it has zero runtime cost. */}
-
       {/* ═══ TradingView-style right-click context menu for indicator labels ═══ */}
       {indicatorContextMenu && indicatorContextMenu.visible && indicators && onIndicatorsChange && (() => {
         const chartRect = overlayCanvasRef.current?.getBoundingClientRect();
@@ -9636,15 +9518,13 @@ const ProChart: React.FC<ProChartProps> = ({
         const menuX = indicatorContextMenu.x - chartRect.left;
         const menuY = indicatorContextMenu.y - chartRect.top;
         const menuKey = indicatorContextMenu.key;
-        // Engine / Brue / formula subplots: their config is not
+        // Engine / formula subplots: their config is not
         // indicators[menuKey], so the built-in enabled:false path is a no-op for
         // them. Remove routes to whoever actually owns the entry, and Settings
-        // is dropped because none of them has a per-indicator settings panel.
+        // is dropped because neither has a per-indicator settings panel.
         const menuCustom = indicatorContextMenu.custom;
         const removeCustom = () => {
-          if (menuCustom?.kind === 'brue') {
-            onRemoveBruePlot?.(menuCustom.sid);
-          } else if (menuCustom?.kind === 'engine') {
+          if (menuCustom?.kind === 'engine') {
             onRemoveEngineIndicator?.(menuCustom.label);
           } else if (menuCustom?.kind === 'formula') {
             onIndicatorsChange({
@@ -9713,7 +9593,7 @@ const ProChart: React.FC<ProChartProps> = ({
                 </div>
                 {/* Settings: the chart's own panel for a built-in, the
                     shell's parameter editor for an engine indicator.
-                    Brue and formula entries have neither, so they get none. */}
+                    Formula entries have neither, so they get none. */}
                 {!menuCustom && (
                   <button
                     style={btnStyle}
@@ -9734,9 +9614,9 @@ const ProChart: React.FC<ProChartProps> = ({
                       onEditEngineIndicator(menuCustom.label);
                       setIndicatorContextMenu(null);
                     }}
-                  >Settings...</button>
+                  >{indicators?.customIndicators?.some(ci => ci.id === menuCustom.label && (ci as any).kind === 'pine') ? 'Edit Pine Script' : 'Settings...'}</button>
                 )}
-                {/* Hide: built-ins only. For Brue/formula the legend's own Eye
+                {/* Hide: built-ins only. For a formula the legend's own Eye
                     already does exactly what Trash does, so offering it here
                     would be a second button with identical behaviour. */}
                 {!menuCustom && (

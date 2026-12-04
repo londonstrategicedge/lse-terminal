@@ -172,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
             # Behave like `python file.py args`: argv[0] is the script, cwd
             # stays where the caller spawned us.
             sys.argv = [script] + raw[i + 2:]
+            # pd.read_csv("AAPL_1M") reads the imported dataset of that name
+            # (the script runs in the workspace, the data lives elsewhere).
+            from lse_terminal.dataset_names import install as _dataset_names
+            _dataset_names()
             try:
                 runpy.run_path(script, run_name="__main__")
             except SystemExit as e:
@@ -239,11 +243,14 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             pass  # windows: pywinpty handles echo, editing is basic
         from lse_terminal import __version__
+        from lse_terminal.dataset_names import install as _dataset_names
+        _dataset_names()
         banner = (
             f"Python {sys.version.split()[0]} - LSE Terminal {__version__}\n"
             "Your strategy workspace is the current directory.\n"
-            "  import pandas as pd  # strategies are plain Python; nothing\n"
-            "  df = pd.read_csv(...)  # to import from us")
+            "Files in the DATA list open by name:\n"
+            "  import pandas as pd\n"
+            '  df = pd.read_csv("EURUSD")')
         code.interact(banner=banner, local={"__name__": "__main__"}, exitmsg="")
         return 0
 

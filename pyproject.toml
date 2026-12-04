@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lse-terminal"
-version = "0.1.10"
+version = "0.1.13"
 description = "A free market terminal that runs on your own computer: live charts, an options board, a screener, an economic calendar, a strategy IDE with one click backtests, machine learning on your own data, a research wire, and an AI assistant."
 readme = "README.md"
 license = "MIT"
@@ -19,20 +19,19 @@ classifiers = [
 ]
 dependencies = [
     "lse-data==0.14.0",
-    # The Brue language engine (trade entries, .brue chart indicators).
-    # Distribution name is brue-language (the bare "brue" name on PyPI belongs to
-    # someone else); the import stays `import brue`. Brue Connect, the broker
-    # kit the terminal bundles (`import brueconnect`), ships inside the same
-    # package; 0.0.2 is the first with the broker and starter adapters.
-    "brue-language>=0.0.2",
     "fastapi>=0.110",
     # Pure-python PDF text extraction for the assistant's
     # read_research_paper tool (papers feed -> full text).
-    "pypdf>=4",
+    "pypdf>=6.21.4",
     "uvicorn>=0.27",
     "websockets>=11.0",
     "pandas>=1.5",
     "numpy>=1.24",
+    "cryptography>=50.0.0",
+    "httpx>=0.27,<1",
+    "databento==0.86.0",
+    "ijson>=3.3,<4",
+    "async-rithmic==1.6.6",
     "python-multipart>=0.0.9",
     "pyarrow>=15",
     # Windows ConPTY for the AI panel's terminal view (POSIX uses stdlib pty)
@@ -41,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27"]
+dev = ["pytest>=8"]
 # MACHINE LEARNING tab libraries. Split in two because torch is multi-GB and
 # CUDA-variant specific; the tab's one-click installer offers exactly what a
 # chosen model needs, these extras are the manual equivalent.
@@ -60,8 +59,15 @@ ml-deep = ["torch>=2.1"]
 [project.scripts]
 lset = "lse_terminal.cli:main"
 
+[tool.hatch.build]
+# Ship the offline research library in source installs and wheels.
+artifacts = ["lse_terminal/ui/static/assets/research/**"]
+
 [tool.hatch.build.targets.wheel]
-packages = ["lse_terminal"]
+# Two import packages ship in the one wheel: the terminal, and Brue Connect,
+# the broker kit it reaches every broker through (`import brueconnect`, the
+# folder at the root of this repository; standard library only).
+packages = ["lse_terminal", "brueconnect"]
 
 [project.urls]
 Homepage = "https://londonstrategicedge.com"

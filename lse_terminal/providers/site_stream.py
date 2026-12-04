@@ -46,7 +46,8 @@ def _tick(message, requested):
 
 
 class _Hub:
-    def __init__(self, key):
+    def __init__(self, key, london=False):
+        self.london = london
         from lse_terminal.providers.spread import QuoteSynthesizer
         self.key = key
         self.loop = asyncio.get_running_loop()
@@ -131,15 +132,16 @@ class _Hub:
     async def session(self):
         ping = received = None
         try:
-            async with websockets.connect(SITE_WS_URL, open_timeout=CONTROL_TIMEOUT,
+            async with websockets.connect("wss://london-ws.londonstrategicedge.com" if self.london else SITE_WS_URL, open_timeout=CONTROL_TIMEOUT,
                                           close_timeout=5, ping_interval=20,
-                                          ping_timeout=30, max_size=2**20) as ws:
+                                          ping_timeout=30, max_size=8 * 2**20 if self.london else 2**20) as ws:
                 welcome = json.loads(await asyncio.wait_for(ws.recv(), CONTROL_TIMEOUT))
                 if welcome.get("type") != "welcome":
                     raise ValueError("price stream did not send its welcome")
                 await ws.send(json.dumps({"action": "auth", "api_key": self.key}))
                 auth = json.loads(await asyncio.wait_for(ws.recv(), CONTROL_TIMEOUT))
-                if auth.get("type") != "auth" or auth.get("status") != "ok":
+                accepted = auth.get("type") == "authenticated" if self.london else (auth.get("type") == "auth" and auth.get("status") == "ok")
+                if not accepted:
                     self.error(auth.get("message") or "Price stream authentication refused")
                     self.closed = True
                     return
@@ -257,7 +259,7 @@ class _Hub:
                 self.put(queue, _DONE)
 
 
-async def stream(self, symbols):
+async def stream(self, symbols, *, london=False):
     """A chart's subscription lease; releasing it leaves a short reusable idle socket."""
     requested = list(dict.fromkeys(s for s in symbols if isinstance(s, str) and s.strip()))
     if not requested:
@@ -265,13 +267,15 @@ async def stream(self, symbols):
     if not self._key:
         yield {"error": "LSE provider needs an API key."}
         return
-    hub = getattr(self, "_site_stream_hub", None)
+    attr = "_london_stream_hub" if london else "_site_stream_hub"
+    hub = getattr(self, attr, None)
     if hub is not None and (hub.closed or hub.loop is not asyncio.get_running_loop()):
         if hub.loop is asyncio.get_running_loop():
             await hub.shutdown()
         hub = None
     if hub is None:
-        hub = self._site_stream_hub = _Hub(self._key)
+        hub = _Hub(self._key, london=True) if london else _Hub(self._key)
+        setattr(self, attr, hub)
     token, queue = hub.acquire(requested)
     try:
         while True:
@@ -287,23 +291,44 @@ async def stream(self, symbols):
 
 async def close(self):
     """Release the provider's upstream during engine shutdown."""
-    hub = getattr(self, "_site_stream_hub", None)
-    if hub is not None and hub.loop is asyncio.get_running_loop():
-        await hub.shutdown()
+    for attr in ("_site_stream_hub", "_london_stream_hub"):
+        hub = getattr(self, attr, None)
+        if hub is not None and hub.loop is asyncio.get_running_loop():
+            await hub.shutdown()
 
 
 def close_sync(self):
     """Config handlers run in a worker thread: stop old credentials before replacing them."""
-    hub = getattr(self, "_site_stream_hub", None)
-    if hub is None or hub.task.done():
-        return
-    try:
-        current = asyncio.get_running_loop()
-    except RuntimeError:
-        current = None
-    if current is hub.loop:
-        raise RuntimeError("close_sync requires a worker thread; await close() on the event loop")
-    if not hub.loop.is_running():
-        raise RuntimeError("cannot close the price connection: its event loop is not running")
-    future = asyncio.run_coroutine_threadsafe(hub.shutdown(), hub.loop)
-    future.result(timeout=CONTROL_TIMEOUT + 5)
+    for attr in ("_site_stream_hub", "_london_stream_hub"):
+        hub = getattr(self, attr, None)
+        if hub is None or hub.task.done():
+            continue
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is hub.loop:
+            raise RuntimeError("close_sync requires a worker thread; await close() on the event loop")
+        if not hub.loop.is_running():
+            raise RuntimeError("cannot close the price connection: its event loop is not running")
+        future = asyncio.run_coroutine_threadsafe(hub.shutdown(), hub.loop)
+        future.result(timeout=CONTROL_TIMEOUT + 5)
+
+async def european_prices(provider, symbols):
+    """Read timestamped London snapshots on the same socket as the chart."""
+    from contextlib import aclosing
+    prices = {}
+    for at in range(0, len(symbols), 8):
+        batch = set(symbols[at:at + 8])
+        async def collect():
+            async with aclosing(stream(provider, sorted(batch), london=True)) as feed:
+                async for row in feed:
+                    if row.get("symbol") in batch:
+                        prices[row["symbol"]] = row
+                    if batch.issubset(prices) or row.get("error"):
+                        break
+        try:
+            await asyncio.wait_for(collect(), timeout=2.5)
+        except asyncio.TimeoutError:
+            pass
+    return list(prices.values())

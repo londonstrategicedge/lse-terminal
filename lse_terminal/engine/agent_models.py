@@ -30,6 +30,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -41,6 +42,7 @@ TIMEOUT = 12.0
 # are passed on: letters, digits and the punctuation the providers use
 # ("gpt-6.1-terra", "opus[1m]", "claude-fable-5-2").
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,99}$")
+_LEVEL_OK = re.compile(r"^[a-z]{2,12}$")
 
 _INIT = json.dumps({"type": "control_request", "request_id": "lse-models",
                     "request": {"subtype": "initialize"}}) + "\n"
@@ -132,11 +134,24 @@ def parse_codex(doc) -> list[dict]:
         priority = model.get("priority")
         if isinstance(priority, bool) or not isinstance(priority, (int, float)):
             priority = float("inf")
-        found.append((priority, len(found), {
+        row = {
             "id": slug,
             "name": _text(model.get("display_name"), 80) or slug,
             "desc": _text(model.get("description"), 200),
-        }))
+        }
+        # How hard the model can be asked to think, in Codex's own words for
+        # each level, and the level it takes when none is named.
+        levels = []
+        for level in model.get("supported_reasoning_levels") or []:
+            effort = level.get("effort") if isinstance(level, dict) else None
+            if isinstance(effort, str) and _LEVEL_OK.match(effort) and effort not in levels:
+                levels.append(effort)
+        if levels:
+            row["levels"] = levels[:8]
+            usual = model.get("default_reasoning_level")
+            if isinstance(usual, str) and usual in levels:
+                row["level"] = usual
+        found.append((priority, len(found), row))
     found.sort(key=lambda item: (item[0], item[1]))
     rows, seen = [], set()
     for _priority, _order, row in found:
@@ -149,6 +164,36 @@ def parse_codex(doc) -> list[dict]:
 def _codex_home(env) -> Path:
     home = (env or os.environ).get("CODEX_HOME")
     return Path(home).expanduser() if home else Path.home() / ".codex"
+
+
+def codex_level_args(effort) -> list[str]:
+    """What tells Codex how hard to think for one turn: a config override,
+    valid on `exec` and on `exec resume`. A level is lowercase letters only,
+    so nothing else can ride in on it; anything else names no level."""
+    if isinstance(effort, str) and _LEVEL_OK.match(effort):
+        return ["-c", f'model_reasoning_effort="{effort}"']
+    return []
+
+
+# Codex says nothing of its reasoning in `exec --json` unless summaries are
+# asked for; asked, it sends a `reasoning` item between the things it does
+# (seen 2026-12-03 on 0.172: "**Checking primary sources**").
+CODEX_REASONING_ARGS = ["-c", 'model_reasoning_summary="detailed"']
+
+
+def codex_sandbox_args(level, full_access=False) -> list[str]:
+    """What the rail's level means for Codex's OWN shell commands and file
+    edits. `codex exec` cannot stop and ask, so each level is a sandbox:
+    Ask reads only (Codex's default under exec; the terminal's own
+    code-running tools ask through the chat's card), Auto-edit may write
+    inside the folder it works in, and Full auto has the machine as the user
+    has it, after confirmation in the UI. `full_access` is the Windows setting that leaves OpenAI's
+    sandbox runner out at every level, where that runner hangs."""
+    if level == "full" or full_access:
+        return ["-c", 'sandbox_mode="danger-full-access"']
+    if level == "edits":
+        return ["-c", 'sandbox_mode="workspace-write"']
+    return []
 
 
 def codex_models(argv, *, env=None, cwd=None, timeout=TIMEOUT, run=_run) -> dict:
@@ -270,6 +315,60 @@ def claude_models(argv, *, env=None, cwd=None, account_args=(),
     return _fail("claude", error or "claude listed no models")
 
 
+# ── Claude Code's own sign-in command ────────────────────────────────────
+# `claude auth login --claudeai` (Claude Code 2.1.100 and later) asks for the
+# browser and prints the link together, about 0.3 s after it starts, with no
+# full-screen app, no trust screen and no login-method picker; with a
+# credential present it leaves that file alone until a new sign-in completes.
+# `claude /login` starts the whole app in the home folder first and prints
+# its link 3 s after asking for the browser, and Claude Code 2.1.336 opens it
+# on a trust screen whose preselected answer is "No, exit" (measured
+# 2026-12-04: 2.1.241 and 2.1.336, Linux and Windows). Older releases have no
+# `auth` command (2.1.0) or one without `--claudeai` (2.1.50): they keep
+# `/login`. Asked with `--help`, which every release answers without starting
+# a session (one without `auth` prints its main help instead). The same
+# releases have `claude auth logout`.
+
+_AUTH_LOGIN = {}             # program files -> has `auth login --claudeai`
+_AUTH_LOGIN_LOCK = threading.Lock()
+
+
+def _program_key(argv):
+    """The files that make up this program as it is now, so an updated CLI
+    is asked again: every argument that names an existing file, with its
+    size and time (a symlink is followed to the version it points at)."""
+    parts = []
+    for arg in argv:
+        try:
+            path = Path(arg)
+            if path.is_file():
+                real = path.resolve()
+                st = real.stat()
+                parts.append((str(real), st.st_size, st.st_mtime_ns))
+        except (OSError, ValueError):
+            continue
+    return tuple(parts)
+
+
+def claude_auth_login(argv, *, env=None, cwd=None, run=_run) -> bool:
+    """Does this Claude Code have `claude auth login --claudeai`? Asked once
+    per program file; a CLI that cannot be asked counts as no, and is asked
+    again next time."""
+    key = _program_key(argv)
+    with _AUTH_LOGIN_LOCK:
+        if key and key in _AUTH_LOGIN:
+            return _AUTH_LOGIN[key]
+        try:
+            _, out, err = run(list(argv) + ["auth", "login", "--help"], "", env, cwd, 20)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+        text = out + err
+        found = "auth login" in text and "--claudeai" in text
+        if key:
+            _AUTH_LOGIN[key] = found
+        return found
+
+
 # ── Is the CLI itself current? ───────────────────────────────────────────
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -295,6 +394,53 @@ def installed_version(argv, *, env=None, cwd=None, run=_run) -> str:
     except (subprocess.TimeoutExpired, OSError):
         return ""
     return _version(out) or _version(err)
+
+
+# ── Claude's thinking, shown as it comes ─────────────────────────────────
+# In print mode Claude Code empties every thinking block (it sets the API's
+# thinking display to "omitted" for a non-interactive session unless told
+# otherwise) and, without --include-partial-messages, sends nothing until a
+# whole message is written: at a high effort the chat showed "Thinking..."
+# for minutes. `--thinking-display summarized` asks for the API's thinking
+# summaries and `--include-partial-messages` streams them, chunk by chunk,
+# before the answer (2026-12-04, a real turn: 8 thinking chunks, then the
+# text). The option is in 2.1.100, 2.1.218 and 2.1.336 and not in 2.1.0,
+# 2.1.50 or 2.1.75; it is not in `--help`, and `--version` prints the version
+# past an unknown option, so the version is what decides.
+
+THINKING_STREAM_FROM = "2.1.100"
+CLAUDE_THINKING_ARGS = ["--include-partial-messages", "--thinking-display", "summarized"]
+_THINKING = {}               # program files -> streams its thinking
+
+
+def remember_claude_version(argv, version) -> None:
+    """What a version read elsewhere (the model menu's `--version`) says of
+    CLAUDE_THINKING_ARGS, kept for this program file: no second start."""
+    key = _program_key(argv)
+    if key and _VERSION.search(version or ""):
+        _THINKING[key] = not _newer(THINKING_STREAM_FROM, version)
+
+
+def claude_thinking_known(argv):
+    """True or False when this program file's version is known, else None.
+    A turn asks only this, so it never starts the CLI an extra time (a
+    stand-in or a slow first start would run inside the turn)."""
+    key = _program_key(argv)
+    return _THINKING.get(key) if key else None
+
+
+def claude_streams_thinking(argv, *, env=None, cwd=None, run=_run) -> bool:
+    """Does this Claude Code take CLAUDE_THINKING_ARGS? Asked once per
+    program file, in the background (the status route); a version that
+    cannot be read counts as no and is asked again next time."""
+    known = claude_thinking_known(argv)
+    if known is not None:
+        return known
+    version = installed_version(argv, env=env, cwd=cwd, run=run)
+    if not version:
+        return False
+    remember_claude_version(argv, version)
+    return not _newer(THINKING_STREAM_FROM, version)
 
 
 def _fetch_latest(package: str) -> str:
@@ -368,7 +514,17 @@ def update_cli(agent: str, argv, *, env=None, cwd=None, run=_run,
     if code == 0:
         out["ok"] = True
     else:
-        out["error"] = _text(lines[-1] if lines else f"the update exited {code}", 300)
+        # The updater's last line names the command that failed, not why;
+        # the why is a few lines up, in npm's words.
+        low = text.lower()
+        why = ""
+        if "eacces" in low or "eperm" in low:
+            why = "no permission to write where it is installed"
+        elif any(word in low for word in ("enotfound", "etimedout", "econnrefused",
+                                          "econnreset", "eai_again", "network")):
+            why = "the download could not be reached"
+        last = lines[-1] if lines else f"the update exited {code}"
+        out["error"] = _text(f"{why} ({last})" if why else last, 300)
     return out
 
 

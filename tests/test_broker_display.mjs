@@ -172,7 +172,7 @@ const PRICE_FNS = ['const fmt =', 'const fmtSpread =', 'const decOf =', 'pipSize
   const $ = (id) => (el[id] = el[id] || { textContent: '' });
   let spec = { symbol: 'BTC/USD', name: 'Bitcoin', digits: 9 };
   const c = load(['fmtPx', 'tpbUpdateQuote'], {
-    $, tpbSpec: () => spec, tpxSetLogo() {}, tpxRenderMargin() {},
+    $, tpbSpec: () => spec, tpxSetLogo() {}, tpxRenderMargin() {}, tpxSyncInstrumentContext() {},
     tpb: { quotes: { 'BTC/USD': { bid: 73100.5, ask: 73116.6 }, EURUSD: { bid: 1.085, ask: 1.08512 },
                      AAPL: { bid: 187.4, ask: 187.42 }, QUIET: {} } },
     Number, Math, isFinite });
@@ -204,13 +204,63 @@ const PRICE_FNS = ['const fmt =', 'const fmtSpread =', 'const decOf =', 'pipSize
     ['–', '–', '–']);
 }
 
+// A mismatch identifies the visible chart and the actual order instrument.
+{
+  const note = { hidden: true, textContent: '' };
+  let visible = true, collapsed = false, pane = null;
+  let spec = { symbol: 'AAPL' };
+  const c = load(['tpxSyncInstrumentContext', 'tpbBare', 'tpbVenueOption', 'tpbFollows'], {
+    TPB_SUFFIX_TWINS: { UK: 'L', L: 'UK', CA: 'TO', TO: 'CA' }, TPB_FOLLOW_KEY: 'lse.ticket.follow',
+    state: { symbol: 'USD/CHF' },
+    tpb: { catalogBroker: 'paper', broker: 'paper' },
+    tpxVisible: () => visible, tpbViaConnector: () => true,
+    tpbSpec: () => spec, activeGridSymbol: () => pane,
+    LSE_SAVED_SYMBOLS: { 'ES.F': 'SP500.F' },
+    $: id => id === 'ai-rail' ? { classList: { contains: () => collapsed } } : note,
+  });
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.textContent, 'Chart: USD/CHF · Order: AAPL');
+  assert.equal(note.hidden, false);
+  spec = { symbol: 'EUR_USD' };
+  pane = 'EUR/USD';
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  assert.equal(note.textContent, '');
+  pane = 'ES.F';
+  spec = { symbol: 'SP500.F' };
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  pane = 'CME:ESZ6';
+  spec = { symbol: 'ESZ6' };
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  spec = { symbol: 'NASDAQ:ESZ6' };
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.textContent, 'Chart: CME:ESZ6 · Order: NASDAQ:ESZ6');
+  spec = null;
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  spec = { symbol: 'AAPL' };
+  visible = false;
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  visible = true;
+  collapsed = true;
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+  collapsed = false;
+  c.tpb.catalogBroker = 'previous-broker';
+  c.tpxSyncInstrumentContext();
+  assert.equal(note.hidden, true);
+}
+
 // what an order SENDS is the number, never the printed text
 {
   const sent = [], said = [];
   const el = { 'tpx-qty': { value: '0.001' }, 'tpx-sl': { value: '' }, 'tpx-tp': { value: '73999.123456789' } };
   let answer = { status: 'filled', fill: { price: 73154.662 } };
   const c = load(['const fmt =', 'fmtPx', 'quoteScale', 'tpbDigits', 'dockQuote', 'acdPx', 'acdPxLine',
-    'tpbPlainReason', 'tpbOrder', 'tpxPlacePending',
+    'tpbPlainReason', 'tpbOrder', 'isPersonalChart', 'tpxNoBrokerInstrument', 'tpxPlacePending',
     'tpxPlacing', 'tpxNewClientId', 'tpxSameOrder', 'tpxHeldFor', 'tpxHeldDone', 'tpxRenderAgain',
     'tpxSameRequest', 'tpxHeldOverlap', 'tpxHeldGate', 'tpxSay', 'tpxHeldElse', 'tpxHeldItems', 'tpxSending',
     'tpxNow'], {
@@ -316,7 +366,7 @@ function chartFixture(over = {}) {
   const realFetch = c.fetch;
   c.fetch = async (u) => { c.urls.push(u); return realFetch(u); };
   vm.createContext(c);
-  for (const n of ['loadChart', 'sourcePriceTime', 'acceptPriceTime', 'onTick']) vm.runInContext(fn(n), c);
+  for (const n of ['isPersonalChart', 'loadChart', 'sourcePriceTime', 'acceptPriceTime', 'onTick']) vm.runInContext(fn(n), c);
   return c;
 }
 const bars = (n) => Array.from({ length: n }, (_, i) => [1000 + i * 3600, 1, 2, 1, 2, 5]);
@@ -429,7 +479,7 @@ const SLOW = 'candles failed: internal: Alpaca was too slow to page 5000 bars; a
   assert.equal(c.urls.length, 1);
   assert.deepEqual(c.watches.map((w) => w.slice(2)), [[5000, 0]]);
   // the tick tape starts empty on a quiet symbol by design
-  c = chartFixture({ state: { provider: 'lse', timeframe: 'tick' },
+  c = chartFixture({ state: { provider: 'lse', lseConfigured: true, timeframe: 'tick' },
     fetch: async () => ({ ok: true, json: async () => ({ candles: [] }) }) });
   await c.loadChart();
   assert.deepEqual(c.notes, [['loading', ''], ['', '']]);
@@ -573,14 +623,14 @@ const SLOW = 'candles failed: internal: Alpaca was too slow to page 5000 bars; a
   note.classList.toggle('hidden', true);
   let layout = '1x1', subs = [], loads = 0;
   const c = load(['tpbPlainReason', 'chartSourceName', 'chartFailReason', 'chartNoteText',
-                  'chartNotePaint', 'chartNote', 'chartNoteLoading', 'chartDigitsPayload', 'pushToChart'], {
+                  'chartNotePaint', 'chartNote', 'chartNoteLoading', 'chartDigitsPayload', 'pineScriptsForChart', 'pushToChart'], {
     state: { provider: 'broker:alpaca', symbol: 'BTC/USD', timeframe: '1h', candleData: [],
              providers: [{ name: 'broker:alpaca', title: 'Alpaca (paper trading)' }], quotes: {} },
     $: (id) => (id === 'chart-note' ? note : id === 'chart-wrap' ? wrap : mk('div')),
     document: { createElement: mk },
     window: { LSEChart: { layoutStore: { get: () => ({ layout }), subscribe: (f) => subs.push(f) },
                           mount() {}, update() {} } },
-    loadChart: () => { loads++; }, String });
+    loadChart: () => { loads++; }, selectedPineId: null, String });
   vm.runInContext('const chartNoteState = { kind: "", detail: "", symbol: "", timeframe: "", source: "", watching: false };', c);
   // the page's own declaration is that same shape
   assert.ok(src.includes('const chartNoteState = { kind: "", detail: "", symbol: "", timeframe: "",'));
@@ -644,9 +694,10 @@ const SLOW = 'candles failed: internal: Alpaca was too slow to page 5000 bars; a
 {
   let release; const held = new Promise((r) => (release = r));
   const order = [];
-  const c = load(['runSwitchProvider', 'tfOffered', 'tfNearest', 'tfMinutes'], {
+  const c = load(['isPersonalChart', 'runSwitchProvider', 'tfOffered', 'tfNearest', 'tfMinutes'], {
     state: { provider: 'lse', symbol: 'EUR/USD', instruments: [], prices: { old: 1 }, logos: { old: 1 } },
     syncPricePollBudget() {}, loadPriceCache() {}, renderTimeframes() {}, loadLogos() {},
+    clearInterval() {}, paintPersonalChartFeed() {},
     // MARKETS's page decided again (another section of the page; not up here)
     marketsMainShowing: () => false, marketsDecide() {}, marketsWantsKey: () => false,
     renderWatchlist() { order.push('sidebar'); },

@@ -40,7 +40,36 @@ const IS_DEMO = CHANNEL === "demo";
 const APP_TITLE = IS_DEMO ? "LSE Demo Terminal" : "LSE Terminal";
 // Same path the engine's config_dir() resolves on every OS; the demo app
 // hands its own folder to the engine through LSE_TERMINAL_CONFIG_DIR.
-const CONFIG_DIR = path.join(os.homedir(), ".config", IS_DEMO ? "lse-terminal-demo" : "lse-terminal");
+const CONFIG_DIR = process.env.LSE_TERMINAL_CONFIG_DIR || path.join(os.homedir(), ".config", IS_DEMO ? "lse-terminal-demo" : "lse-terminal");
+
+const chartScheme = IS_DEMO ? "lse-demo-terminal" : "lse-terminal";
+const chartLinkPattern = IS_DEMO ? /^lse-demo-terminal:\/\/chart\/([0-9a-f]{64})$/ : /^lse-terminal:\/\/chart\/([0-9a-f]{64})$/;
+let chartReceiver = null;
+let pendingChart = null;
+
+function receiveChartLink(args) {
+  const url = args.find(arg => typeof arg === "string" && chartLinkPattern.test(arg));
+  if (!url) return;
+  pendingChart = chartLinkPattern.exec(url)[1];
+  if (win && !win.isDestroyed()) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+  deliverChartLink();
+}
+
+function deliverChartLink() {
+  if (!pendingChart || !chartReceiver || chartReceiver.isDestroyed()) return;
+  chartReceiver.send("lse-chart-link", pendingChart);
+  pendingChart = null;
+}
+
+ipcMain.on("lse-chart-ready", event => {
+  if (!win || event.sender !== win.webContents) return;
+  chartReceiver = event.sender;
+  deliverChartLink();
+});
 
 let sidecar = null;
 let win = null;                 // the main window
@@ -173,7 +202,7 @@ function devConfig() {
 // Packaged: resources/sidecar/lset-server/<exe> (PyInstaller onedir).
 // Dev tree: prefer a local frozen build in desktop/sidecar, else the venv.
 function sidecarCommand() {
-  const dev = devConfig();
+  const dev = app.isPackaged ? null : devConfig();
   if (dev && dev.command) {
     return { cmd: dev.command, args: dev.args || [], cwd: dev.cwd, dev: true };
   }
@@ -313,7 +342,7 @@ function updateSnapshot() {
 }
 
 function setupAutoUpdate() {
-  if (!app.isPackaged) return; // dev runs update from source instead
+  if (!app.isPackaged || require("./package.json").lseStandalonePreview || process.env.LSE_TERMINAL_DISABLE_UPDATES === "1") return;
   // macOS updates run through Squirrel.Mac, which only accepts a signed app
   // and needs latest-mac.yml on the feed; both hold since the Developer ID
   // signed + notarized builds, so mac now checks like Windows does. The
@@ -528,6 +557,20 @@ async function captureToWorkspace(target) {
 }
 ipcMain.handle("lse-capture", (event) => captureToWorkspace(BrowserWindow.fromWebContents(event.sender)));
 
+ipcMain.on("lse-field-edit-menu", (event, payload) => {
+  const { canCopy, writable, x, y } = payload || {};
+  const w = BrowserWindow.fromWebContents(event.sender);
+  if (!w || event.senderFrame !== event.sender.mainFrame || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const zoom = event.sender.getZoomFactor();
+  Menu.buildFromTemplate([
+    { role: "cut", enabled: canCopy && writable },
+    { role: "copy", enabled: canCopy },
+    { role: "paste", enabled: writable },
+    { type: "separator" },
+    { role: "selectAll" },
+  ]).popup({ window: w, x: Math.round(x * zoom), y: Math.round(y * zoom) });
+});
+
 // One window of the terminal. `id` is "main" or an extra's name.
 function makeWindow(id, bounds) {
   const b = bounds || {};
@@ -541,11 +584,12 @@ function makeWindow(id, bounds) {
     // Window/taskbar icon for unpackaged (dev) runs and Linux; packaged
     // Windows builds take the icon from the exe (electron-builder build/
     // resources), where this option is redundant but harmless.
-    icon: path.join(__dirname, "build", "icon.png"),
+    icon: app.isPackaged ? path.join(process.resourcesPath, "terminal-icon.png") : path.join(__dirname, "build", "icon.png"),
     backgroundColor: "#18181b",
     autoHideMenuBar: true,
     show: false,
     webPreferences: { contextIsolation: true, nodeIntegration: false,
+                      additionalArguments: ["--lse-chart-scheme=" + chartScheme],
                       preload: path.join(__dirname, "preload.js") },
   });
   w.lseId = id;
@@ -561,6 +605,27 @@ function makeWindow(id, bounds) {
     e.preventDefault();
     w.setTitle(title.replace(/LSE Terminal/g, APP_TITLE));
   });
+  const engineOrigin = () => `http://127.0.0.1:${currentPort}`;
+  const openLink = (address) => {
+    if (chartLinkPattern.test(address)) {
+      receiveChartLink([address]);
+      return;
+    }
+    let link;
+    try { link = new URL(address); } catch { return; }
+    if (["https:", "http:", "mailto:"].includes(link.protocol)) {
+      Promise.resolve(shell.openExternal(link.href)).catch(() => {});
+    }
+  };
+  const keepEnginePage = (event, address) => {
+    try { if (new URL(address).origin === engineOrigin()) return; } catch { /* invalid URL */ }
+    event.preventDefault();
+    openLink(address);
+  };
+  w.webContents.on("will-navigate", keepEnginePage);
+  w.webContents.on("will-redirect", (event, address, _inPlace, mainFrame) => {
+    if (mainFrame) keepEnginePage(event, address);
+  });
   // The terminal's own page asked for (window.open of the engine's root):
   // another window of the terminal. Everything else (docs, key signup, a
   // paper) opens in the user's real browser, as before.
@@ -572,7 +637,7 @@ function makeWindow(id, bounds) {
           Number(u.port) === currentPort && u.pathname === "/") own = u;
     } catch { /* not an address: the browser gets to say so */ }
     if (own) openExtra(own.searchParams.get("view") || "", w);
-    else shell.openExternal(url);
+    else openLink(url);
     return { action: "deny" };
   });
   // A renderer that dies (Chromium CHECK, OOM, GPU reset) used to leave the
@@ -587,6 +652,9 @@ function makeWindow(id, bounds) {
     if (details.reason === "clean-exit" || w.isDestroyed()) return;
     const delay = Math.min(30000, 1000 * 2 ** rendererRestarts++);
     setTimeout(() => { if (!w.isDestroyed()) w.webContents.reload(); }, delay);
+  });
+  w.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace && chartReceiver === w.webContents) chartReceiver = null;
   });
   w.webContents.on("did-finish-load", () => { rendererRestarts = 0; });
   return w;
@@ -674,10 +742,16 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  receiveChartLink(process.argv);
+  app.on("open-url", (event, url) => { event.preventDefault(); receiveChartLink([url]); });
+  app.on("second-instance", (_event, argv) => {
+    receiveChartLink(argv);
     if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
-  app.whenReady().then(start);
+  app.whenReady().then(() => {
+    if (app.isPackaged && !process.env.LSE_TERMINAL_CONFIG_DIR) app.setAsDefaultProtocolClient(chartScheme);
+    return start();
+  });
 }
 
 app.on("before-quit", () => {

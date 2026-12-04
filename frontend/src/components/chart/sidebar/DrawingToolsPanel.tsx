@@ -8,7 +8,6 @@
 // ============================================================================
 
 import { useState, useCallback } from "react";
-import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -23,7 +22,6 @@ import { UnifiedLayoutButton, type LayoutType } from "@/components/chart/MultiTi
 import { DrawingTool, Drawing } from "@/components/chart/ChartDrawingOverlay";
 import { LongPositionIcon, ShortPositionIcon } from "@/components/chart/DrawingToolIcons";
 import { getDrawingFavorites, toggleDrawingFavorite } from "@/components/chart/FavoritesDrawingToolbar";
-import LoginModal from "@/components/auth/LoginModal";
 
 interface DrawingToolsPanelProps {
   activeTool?: DrawingTool;
@@ -143,8 +141,6 @@ export default function DrawingToolsPanel({
   onShowAlertDialog,
   alertCount = 0,
 }: DrawingToolsPanelProps) {
-  const { user } = useAuth();
-  const [showLoginForFavorites, setShowLoginForFavorites] = useState(false);
   const [drawingFavorites, setDrawingFavorites] = useState<string[]>(getDrawingFavorites);
   // Track which sub-tool is selected for each group's primary button display
   const [selectedTrendTool, setSelectedTrendTool] = useState<'trend' | 'trendRay' | 'parallelChannel' | 'straightArrow'>('trend');
@@ -159,11 +155,9 @@ export default function DrawingToolsPanel({
   const [shapeToolMenuOpen, setShapeToolMenuOpen] = useState(false);
   const [brushToolMenuOpen, setBrushToolMenuOpen] = useState(false);
 
-  // Auth-gated favorite toggle: show login modal if not signed in
   const handleToggleFavorite = useCallback((toolId: string) => {
-    if (!user) { setShowLoginForFavorites(true); return; }
     setDrawingFavorites(toggleDrawingFavorite(toolId));
-  }, [user]);
+  }, [setDrawingFavorites]);
 
   if (!onToolSelect) return null;
 
@@ -555,7 +549,6 @@ export default function DrawingToolsPanel({
         )}
       </div>
       {/* Login modal for favorites auth gate */}
-      <LoginModal open={showLoginForFavorites} onOpenChange={setShowLoginForFavorites} message="Sign in to save your favorite drawing tools and sync them across devices." />
     </>
   );
 }

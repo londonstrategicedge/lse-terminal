@@ -9,7 +9,7 @@ const dashSrc = fs.readFileSync(new URL('../lse_terminal/ui/static/dash/dash.js'
 const widgetSrc = fs.readFileSync(new URL('../lse_terminal/ui/static/dash/widget.js', import.meta.url), 'utf8');
 const html = fs.readFileSync(new URL('../lse_terminal/ui/static/index.html', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('../lse_terminal/ui/static/dash/dash.css', import.meta.url), 'utf8');
-const resources = JSON.parse(fs.readFileSync(new URL('../desktop/release/0.1.10/resources.json', import.meta.url), 'utf8'));
+const resources = JSON.parse(fs.readFileSync(new URL('../desktop/release/0.1.13/resources.json', import.meta.url), 'utf8'));
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
 function page(answers = {}) {

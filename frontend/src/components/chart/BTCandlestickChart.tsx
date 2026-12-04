@@ -210,7 +210,7 @@ const ProCandlestickChart = ({
   const channelRef = useRef<any>(null);
   const onStatsRef = useRef(onStats);
   const backtestDataLoadedRef = useRef(false);
-  const fetchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const fetchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isInitialLoadRef = useRef(true);
 
   // Chart colors come from ChartSettingsContext, re-renders automatically
@@ -1221,7 +1221,6 @@ const ProCandlestickChart = ({
           const rawP1 = await api.getCandlesRange(fullTableName, {
             limit: 1000,
             order: 'desc',
-            select: 'timestamp,open,high,low,close,volume'
           });
           let rawAccum = mapRaw(rawP1);
 
@@ -1626,7 +1625,6 @@ const ProCandlestickChart = ({
             // For 1m (and sub-5m) fetch raw candles
             const data = await api.getCandlesRange(fullTableName, {
               limit: 50, order: 'desc',
-              select: 'timestamp,open,high,low,close,volume'
             });
             if (data && data.length > 0) {
               const fresh: CandleData[] = data.reverse().map((c: any) => ({
@@ -2060,31 +2058,31 @@ const ProCandlestickChart = ({
     }
     // Otherwise, read from ChartSettingsContext (was localStorage, now context-backed)
     if (savedChartSettings) {
-      const cs = savedChartSettings.candles || {};
-      const ch = savedChartSettings.chart || {};
-      const savedBg = ch.backgroundColor || (isDark ? '#000000' : '#ffffff');
+      const cs = savedChartSettings.candles;
+      const ch = savedChartSettings.chart;
+      const savedBg = ch?.backgroundColor || (isDark ? '#000000' : '#ffffff');
       // Derive text color from actual background, same logic as customColors path above
       const savedBgIsLight = isLightBackground(savedBg);
       return {
         background: savedBg,
-        backgroundOpacity: ch.backgroundOpacity ?? 100,
-        grid: ch.gridColor || (isDark ? '#2a2e39' : '#e0e3eb'),
-        gridOpacity: ch.gridOpacity ?? 30,
+        backgroundOpacity: ch?.backgroundOpacity ?? 100,
+        grid: ch?.gridColor || (isDark ? '#2a2e39' : '#e0e3eb'),
+        gridOpacity: ch?.gridOpacity ?? 30,
         text: savedBgIsLight ? '#000000' : '#ffffff',
         textDim: savedBgIsLight ? '#999999' : '#666666',
-        bullish: cs.bodyBullish || '#22c55e',
-        bearish: cs.bodyBearish || '#ef4444',
-        bullishBorder: cs.bordersBullish || '#16a34a',
-        bearishBorder: cs.bordersBearish || '#dc2626',
-        bullishWick: cs.wickBullish || '#22c55e',
-        bearishWick: cs.wickBearish || '#ef4444',
+        bullish: cs?.bodyBullish || '#22c55e',
+        bearish: cs?.bodyBearish || '#ef4444',
+        bullishBorder: cs?.bordersBullish || '#16a34a',
+        bearishBorder: cs?.bordersBearish || '#dc2626',
+        bullishWick: cs?.wickBullish || '#22c55e',
+        bearishWick: cs?.wickBearish || '#ef4444',
         crosshair: savedBgIsLight ? '#00000040' : '#ffffff40',
         priceLine: '#3b82f6',
-        priceTickerBullish: ch.priceTickerBullish || PRICE_TAG_NEUTRAL,
-        priceTickerBearish: ch.priceTickerBearish || PRICE_TAG_NEUTRAL,
+        priceTickerBullish: ch?.priceTickerBullish || PRICE_TAG_NEUTRAL,
+        priceTickerBearish: ch?.priceTickerBearish || PRICE_TAG_NEUTRAL,
         // Force axis label contrast based on background luminance, same as customColors path
         axisLabel: savedBgIsLight ? '#000000' : '#b2b5be',
-        axisLine: savedBgIsLight ? '#e0e3eb' : (ch.axisLineColor || '#2a2e39'),
+        axisLine: savedBgIsLight ? '#e0e3eb' : (ch?.axisLineColor || '#2a2e39'),
       };
     }
     return undefined;

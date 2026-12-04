@@ -1,7 +1,7 @@
 {
   "name": "lse-terminal-desktop",
   "productName": "LSE Terminal",
-  "version": "0.1.10",
+  "version": "0.1.13",
   "description": "LSE Terminal desktop app: local backtesting on the Brue engine",
   "main": "main.js",
   "author": "London Strategic Edge",
@@ -9,6 +9,18 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "tar": "8.1.0",
+      "minimatch": "11.0.10"
+    },
+    "node-gyp": {
+      "tar": "8.1.0"
+    },
+    "@electron/universal": {
+      "minimatch": "11.0.10"
+    }
   },
   "dependencies": {
     "electron-updater": "^6.8.9"
@@ -25,6 +37,14 @@
       "main.js",
       "preload.js"
     ],
+    "protocols": [
+      {
+        "name": "LSE Terminal chart",
+        "schemes": [
+          "lse-terminal"
+        ]
+      }
+    ],
     "publish": [
       {
         "provider": "generic",
@@ -35,6 +55,10 @@
       {
         "from": "sidecar",
         "to": "sidecar"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "terminal-icon.png"
       }
     ],
     "linux": {
@@ -78,5 +102,6 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }
-  }
+  },
+  "lseChannel": "public"
 }

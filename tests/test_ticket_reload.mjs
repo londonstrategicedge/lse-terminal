@@ -222,6 +222,26 @@ function screen(c, fns) {
   for (const n of fns) vm.runInContext(cut(n), c);
   return c;
 }
+await test('Disconnect removes the broker from the Markets sidebar on confirmation without switching chart or ticket', async () => {
+  const c = loaded(store());
+  c.state.provider = 'databento';
+  c.tpb.broker = 'paper';
+  c.brokerPicker.rows = ROWS();
+  const visible = [];
+  c.renderWatchlist = () => visible.push(c.brokerPicker.rows.filter(row => row.connected).map(row => row.broker));
+  let status = 409;
+  c.route = () => ({ status, body: { broker: 'my-oanda', connected: false } });
+  screen(c, ['brokerSidebarDisconnected', 'brokerDisconnect']);
+  await c.brokerDisconnect('my-oanda');
+  assert.deepEqual(visible, []);
+  assert.equal(c.brokerPicker.rows.find(row => row.broker === 'my-oanda').connected, true);
+  status = 200;
+  await c.brokerDisconnect('my-oanda');
+  assert.deepEqual(visible, [['paper', 'my-alp']]);
+  assert.equal(c.tpb.broker, 'paper');
+  assert.equal(c.state.provider, 'databento');
+});
+
 await test('the dropdown row\'s x, Unlink and Forget keys ask first, and Not now does nothing', async () => {
   const c = loaded(store());
   engine(c);
@@ -234,7 +254,7 @@ await test('the dropdown row\'s x, Unlink and Forget keys ask first, and Not now
     refreshConnScreen: async () => {}, renderConnScreen() {}, refreshProviders: async () => {}, enterLiveSource() {},
     tpbSwitch: async (b) => { did.push(['switch', b]); return { ok: true }; },
   });
-  screen(c, ['brokerDisconnect', 'brokerRow', 'csUnlinkBroker', 'csForgetKeys']);
+  screen(c, ['brokerSidebarDisconnected', 'brokerDisconnect', 'brokerRow', 'csUnlinkBroker', 'csForgetKeys']);
   const row = c.brokerRow({ broker: 'my-oanda', identity: { display_name: 'OANDA' }, connected: true });
   const x = row.children.find((ch) => ch.tagName === 'BUTTON');
   c.answer = false;

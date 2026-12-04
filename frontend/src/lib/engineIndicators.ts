@@ -11,9 +11,8 @@
 // ProChart's `customIndicators` accepts entries whose series are ALREADY
 // computed elsewhere, identified by a prefix on `expression` so the formula
 // evaluator leaves them alone (see the passthrough in ProChart's indicatorData
-// memo). Upstream that exists for Brue-emitted plots; a Python indicator is the
-// same shape of thing - an externally computed series - so it uses the same
-// door with a "local:" prefix.
+// memo). A Python indicator is that shape of thing - an externally computed
+// series - so it comes in by that door with a "local:" prefix.
 //
 // The payoff is that Python indicators are not second-class: they draw as
 // overlays on the price chart or as their own subplots, get legend entries,

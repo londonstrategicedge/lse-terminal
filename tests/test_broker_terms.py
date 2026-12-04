@@ -914,10 +914,10 @@ def test_always_allow_never_covers_an_order_on_a_live_by_hand_connection(engine,
     assert h["r"][1]["behavior"] == "deny"
 
 
-# ── the hosted assistant ──────────────────────────────────────────────────
+# ── personal model connections ──────────────────────────────────────────────────
 
 class _FakeAssistant(BaseHTTPRequestHandler):
-    """The hosted assistant's protocol, on loopback: the first round asks the
+    """A Chat Completions endpoint on loopback: the first round asks the
     terminal for two local tools, the second answers. Records every body."""
     seen: list = []
 
@@ -929,12 +929,13 @@ class _FakeAssistant(BaseHTTPRequestHandler):
         type(self).seen.append(body)
         msgs = body.get("messages") or []
         if not any(m.get("role") == "tool" for m in msgs):
-            frame = {"lse_round": {"tool_calls": [
-                {"id": "c1", "name": "get_positions", "arguments": "{}"},
-                {"id": "c2", "name": "get_candles", "arguments": json.dumps(
-                    {"provider": "broker:local", "symbol": "EURUSD", "timeframe": "1m"})}]}}
+            calls = [
+                {"id": "c1", "index": 0, "function": {"name": "get_positions", "arguments": "{}"}},
+                {"id": "c2", "index": 1, "function": {"name": "get_candles", "arguments": json.dumps(
+                    {"provider": "broker:local", "symbol": "EURUSD", "timeframe": "1m"})}}]
+            frame = {"choices": [{"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}
         else:
-            frame = {"choices": [{"delta": {"content": "Here is what I can see."}}]}
+            frame = {"choices": [{"delta": {"content": "Here is what I can see."}, "finish_reason": "stop"}]}
         out = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -943,22 +944,22 @@ class _FakeAssistant(BaseHTTPRequestHandler):
         self.wfile.write(out)
 
 
-def test_the_hosted_assistant_is_sent_no_broker_prices(engine, monkeypatch):
-    from lse_terminal.engine import server as srv
+def test_personal_model_is_sent_no_broker_prices(engine):
     fake = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAssistant)
     _FakeAssistant.seen = []
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     try:
-        monkeypatch.setattr(srv, "ASSISTANT_URL",
-                            f"http://127.0.0.1:{fake.server_address[1]}/assistant")
-        monkeypatch.setenv("LSE_API_KEY", "lse_test_not_a_real_key")
+        status, profile = call(engine.base, "/api/models/connections", "POST", {
+            "label": "Fixture", "base": f"http://127.0.0.1:{fake.server_address[1]}/v1", "model": "fixture"},
+            headers=engine.win_post)
+        assert status == 200
         add_profile("local", terms=LICENCE)
         assert call(engine.base, "/api/broker/connect", "POST", {"broker": "local"})[0] == 200
         _order(engine, "local")
         req = urllib.request.Request(
-            engine.base + "/api/assistant", method="POST",
-            headers={"Content-Type": "application/json"},
-            data=json.dumps({"messages": [{"role": "user", "content": "How is my trade?"}]}).encode())
+            engine.base + "/api/models/chat", method="POST",
+            headers={"Content-Type": "application/json", **engine.win_post},
+            data=json.dumps({"provider": profile["id"], "messages": [{"role": "user", "content": "How is my trade?"}]}).encode())
         with urllib.request.urlopen(req, timeout=120) as r:
             stream = r.read().decode()
         assert "Here is what I can see." in stream
@@ -1271,43 +1272,22 @@ def test_on_paper_a_by_hand_connection_trades_as_before(client):
 
 def test_no_assistant_tool_places_an_order(client):
     from lse_terminal.engine.approve_bridge import CAPABILITY_TOOLS
-    hosted = [t["name"] for t in client.get("/api/assistant/tools").json()["tools"]]
-    names = [t["name"] for t in CAPABILITY_TOOLS] + hosted
+    from lse_terminal.engine.model_connections import BACKTEST, read_specs
+    names = [t["name"] for t in CAPABILITY_TOOLS] + [t["function"]["name"] for t in [*read_specs(), BACKTEST]]
     trading = re.compile(r"order|close|flatten|modify|cancel|buy|sell|trade|^arm", re.I)
     assert names and not [n for n in names if trading.search(n)], names
 
 
-def test_the_strategy_runner_only_runs_the_kits_paper_adapter(client, monkeypatch):
-    seen = []
-
-    class Proc:
-        returncode = None
-
-        def poll(self):
-            return None
-
-    def popen(cmd, *a, **k):
-        seen.append(list(cmd))
-        return Proc()
-
-    monkeypatch.setattr(subprocess, "Popen", popen)
+def test_there_is_no_strategy_runner_to_trade_beside_a_connection(client):
+    # The "Live paper" runner (/api/algo/*) ran a Brue script through the kit's
+    # live_driver. The terminal no longer runs Brue, so the routes are gone:
+    # nothing of the engine starts a runner beside a connection held by hand.
     add_profile("live", terms=BY_HAND, mode="live")
-    r = client.post("/api/algo/start", json={"script": "x", "symbol": "EURUSD",
-                                             "broker": "live", "adapter": "python3 x.py"})
-    assert r.status_code == 200, r.text
-    cmd = seen[-1]
-    adapter = cmd[cmd.index("--adapter") + 1]
-    assert re.search(r"adapters[/\\]paper[/\\]paper_adapter\.py' --tick-ms 200$|"
-                     r"adapters[/\\]paper[/\\]paper_adapter\.py --tick-ms 200$", adapter)
-    # Nothing of the live profile is passed on. The folders the command names
-    # (the kit's, the interpreter's, this test's config) are left out of the
-    # check: a kit kept under a folder named "...live..." is not that profile.
-    from lse_terminal.engine.broker_hub import connect_base
-    words = " ".join(cmd)
-    for folder in sorted({str(connect_base(None)), sys.executable,
-                          os.environ["LSE_TERMINAL_CONFIG_DIR"]}, key=len, reverse=True):
-        words = words.replace(folder, "")
-    assert "--broker" not in cmd and "live" not in words.replace("live_driver", "")
+    for method, path in (("post", "/api/algo/start"), ("post", "/api/algo/stop"),
+                         ("post", "/api/algo/killswitch"), ("get", "/api/algo/runs"),
+                         ("get", "/api/algo/journal")):
+        r = getattr(client, method)(path, **({"json": {"script": "x"}} if method == "post" else {}))
+        assert r.status_code in (404, 405), (path, r.status_code)
 
 
 # ── a connection with no terms behaves exactly as before ──────────────────

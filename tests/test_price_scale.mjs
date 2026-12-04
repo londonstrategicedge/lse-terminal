@@ -175,7 +175,7 @@ await test('a placed or filled line shows the instrument\'s declared places, who
   const els = { 'tpx-qty': { value: '1' }, 'tpx-sl': { value: '' }, 'tpx-tp': { value: '' } };
   let answer = null, spec = { symbol: 'XAU_USD', digits: 3 };
   const c = load(['const fmt =', 'fmtPx', 'quoteScale?', 'tpbDigits', 'dockQuote', 'acdPx', 'acdPxLine?',
-    'tpbPlainReason', 'tpbOrder', 'tpxPlacePending', 'tpxPlacing', 'tpxNewClientId', 'tpxSameOrder',
+    'tpbPlainReason', 'tpbOrder', 'isPersonalChart', 'tpxNoBrokerInstrument', 'tpxPlacePending', 'tpxPlacing', 'tpxNewClientId', 'tpxSameOrder',
     'tpxSameRequest', 'tpxHeldFor', 'tpxHeldDone', 'tpxRenderAgain', 'tpxHeldOverlap', 'tpxHeldSymbol',
     'tpxHeldGate', 'tpxSay', 'tpxHeldElse?', 'tpxHeldItems?', 'tpxConnected?', 'tpxSending?', 'tpxNow?'], {
     $: (id) => els[id],

@@ -4,12 +4,8 @@
    quiet flat toolbar buttons. Anything rounded, airy or card-like reads as
    generic AI dashboard chrome and is deliberately avoided.
 
-   THEMING: every color in this file goes through a variable. <html> carries
-   class "dark" by default; removing it (the header Light/Dark toggle, saved
-   in localStorage "lset-theme" and replayed by the boot script in index.html)
-   switches the whole shell AND the React islands (their Tailwind dark:
-   tokens key off the same class; the calendar reads these same vars). Never
-   hardcode a hex below the two palette blocks. */
+   THEMING: <html> carries a light or dark base and a terminal palette.
+   Custom terminal palettes extend the shared colour roles in terminal-palettes.css. */
 :root {
   /* DARK (default): neutral charcoal, no deep blacks anywhere (supersedes
      the old pixel-sampled #0d0d0d canvas). Every surface lifted
@@ -25,12 +21,7 @@
   --hairline: rgba(255, 255, 255, .045);
   /* --dim readability floor; neutral grey. */
   --text: #e8e8e8; --dim: #b0b0b0; --up: #21b3a4; --down: #f0426c;
-  /* The brand mark's own two candles (public/lse-favicon.svg): a navy down
-     candle and a green up candle. The navy is #1a1a2e, which is invisible on
-     this near-black panel, so the dark theme keeps the brand green and draws
-     the other candle in the panel's ink. The logo's SHAPE is what identifies
-     it; a candle nobody can see identifies nothing. */
-  --logo-up: #2E7D32; --logo-down: #e8e8e8;
+  --lse-wordmark: url("./assets/brand/lse-white.webp");
   /* Connections (the LSE row, the brokers, "+ Add your own broker"): black
      and white only, never a bright green. An action is a black button with
      white writing, its light edge keeping it off the charcoal; what is in
@@ -71,8 +62,7 @@ html:not(.dark) {
   --hairline: rgba(255, 255, 255, 0);
   /* --dim darkened (was #6d727a) for the same readability call in light. */
   --text: #23262b; --dim: #43474e; --up: #0d8a7d; --down: #d22b57;
-  /* On light, both brand colours are exactly the logo's. */
-  --logo-up: #2E7D32; --logo-down: #1a1a2e;
+  --lse-wordmark: url("./assets/brand/lse-black.webp");
   --cs-act: #000000; --cs-act-h: #2b2b2b; --cs-act-ink: #ffffff;
   --cs-act-edge: #000000; --cs-act-edge-h: #2b2b2b;
   --cs-on: #000000; --cs-on-ink: #ffffff;
@@ -208,14 +198,6 @@ nav#timeframes button:disabled { opacity: .35; cursor: default; }
 #status.hidden + #rail-data:not(.hidden) { margin-left: auto; }
 #status.hidden + #rail-data.hidden + #update-btn:not(.hidden) { margin-left: auto; }
 #status.hidden + #rail-data.hidden + #update-btn.hidden + #github-btn { margin-left: auto; }
-/* Light/Dark switch: same quiet chrome as the section tabs. The label is a
-   sun/moon emoji, which needs a couple px more than the 11.5px text
-   label did to stay legible. */
-#theme-toggle {
-  background: none; border: none; color: var(--dim); font-size: 14px;
-  letter-spacing: .06em; padding: 3px 6px;
-}
-#theme-toggle:hover { color: var(--text); }
 /* GitHub link: mark + GITHUB word in the exact .rail-btn dress (the icon
    alone reads as nothing in a text-labeled cluster and gets missed).
    Metrics copied from .rail-btn rather than taking the class, so the rail
@@ -270,6 +252,11 @@ nav#timeframes button:disabled { opacity: .35; cursor: default; }
   padding: 0 5px; font-size: 13px; line-height: 1;
 }
 .chip button:hover { color: var(--down); }
+#ind-active .chip.selected { border-color: var(--accent, #77a6de); }
+#ind-active .pine-name, #ind-active .pine-edit { color: var(--text); font: inherit; padding: 3px 5px; }
+#ind-active .pine-edit { border-inline-start: 1px solid var(--edge); }
+#ind-active .pine-name:hover, #ind-active .pine-edit:hover { background: var(--panel); }
+#ind-active button:focus-visible { outline: 2px solid var(--accent, #77a6de); outline-offset: 1px; }
 #keybar {
   padding: 5px 10px; background: var(--item); border-bottom: 1px solid var(--edge);
   color: var(--dim); display: flex; gap: 8px; align-items: center;
@@ -450,6 +437,7 @@ aside#side.collapsed #side-fold { display: none; }
   position: absolute; inset: 0; width: 100%; height: 100%;
   object-fit: contain; background: inherit;
 }
+.wlogo img[src$="/cme-globe.svg"] { box-sizing: border-box; padding: 2px; background: #fff; }
 /* Prices are data: monospace, tabular, right-aligned like a quote board. */
 .wprice { font: 13px/1.35 var(--mono); font-variant-numeric: tabular-nums; color: var(--dim); }
 .wprice.up { color: var(--up); } .wprice.down { color: var(--down); }
@@ -581,16 +569,10 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
 .cs-lse { border: 1px solid var(--edge); border-radius: 3px;
   padding: 11px 13px; margin-bottom: 8px; }
 .cs-lse-row { display: flex; align-items: center; gap: 10px; }
-/* The data connection is always on, so it carries a mark rather than a
-   status light: two candlesticks, in the same ink as the text beside them. */
-.cs-lse .cs-mark { flex: none; display: flex; width: 21px; height: 22px; }
-.cs-lse .cs-mark svg { width: 21px; height: 22px; }
-.cs-lse .cs-mark .lg-down { stroke: var(--logo-down); fill: var(--logo-down); }
-.cs-lse .cs-mark .lg-up { stroke: var(--logo-up); fill: var(--logo-up); }
-/* The add row's mark: the same 21px slot the brand mark occupies, so the two
-   cards in this section line up on one left edge. */
-.cs-lse .cs-mark-add { align-items: center; justify-content: center;
-  font: 400 17px/1 var(--mono); color: var(--dim); }
+.lse-wordmark {
+  display: block;
+  background: var(--lse-wordmark) left center / contain no-repeat;
+}
 
 /* One login, several accounts: the choice lives in the broker's own card. */
 /* The account list. Each row is a real box: which account your orders land
@@ -641,7 +623,6 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
 .cs-acct-go { font: 700 9.5px var(--mono); letter-spacing: .06em;
   text-transform: uppercase; color: var(--dim); }
 .cs-lse-mid { flex: 1; min-width: 0; }
-.cs-lse-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
 .cs-lse-state { font-size: 11px; color: var(--dim); margin-top: 1px; }
 .cs-lse-act { display: flex; gap: 6px; flex: none; }
 .cs-keyline { display: flex; gap: 6px; margin-top: 10px; }
@@ -911,15 +892,61 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
 }
 #lsb-modal.hidden { display: none; }
 #lsb-card {
-  width: min(860px, 94vw); height: min(560px, 88vh); display: flex;
+  width: min(860px, 94vw); height: min(680px, 88vh); display: flex;
   flex-direction: column; background: var(--panel);
-  border: 1px solid var(--edge); border-radius: 3px; padding: 12px 14px;
+  border: 1px solid var(--edge); border-radius: 6px; padding: 14px 16px;
 }
+#lsb-card:has(#lsb-body.hidden) { width: min(460px, 94vw); height: auto; max-height: 88vh; overflow-y: auto; }
 #lsb-head { display: flex; justify-content: space-between; align-items: center;
-  font-size: 13px; font-weight: 700; margin-bottom: 6px; }
-#lsb-head button { border: none; background: transparent; color: var(--dim); font-size: 15px; }
+  font-size: 15px; font-weight: 650; margin-bottom: 13px; }
+#lsb-head button { border: none; background: transparent; color: var(--dim); font-size: 18px; padding: 0 5px; }
 #lsb-head button:hover { color: var(--text); }
-#lsb-key-hint { color: var(--dim); font-size: 12.5px; padding: 18px 4px; }
+#lsb-sources, #lsb-lse-sources { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+#lsb-sources { border-bottom: 1px solid var(--edge); }
+#lsb-sources button { display: inline-flex; align-items: center; gap: 6px;
+  min-height: 38px; background: transparent; border: none; border-bottom: 2px solid transparent;
+  border-radius: 0; padding: 5px 10px 8px; color: var(--dim); }
+.import-provider-marks { display: inline-flex; align-items: center; flex: none; gap: 5px; }
+.import-provider-mark { display: inline-block; flex: none; width: 16px; height: 16px;
+  background-position: center; background-repeat: no-repeat; background-size: contain; }
+.import-provider-mark[data-import-mark="lse"] { width: 36px; height: 20px;
+  background-image: var(--lse-wordmark); }
+.import-provider-mark[data-import-mark="massive"] { background-image: url("./assets/providers/massive.png"); }
+.import-provider-mark[data-import-mark="databento"] { background-image: url("./assets/providers/databento.png"); }
+.import-provider-mark[data-import-mark="polymarket"] { background-image: url("./assets/providers/polymarket.svg"); }
+.dark .import-provider-mark[data-import-mark="polymarket"],
+.dark .import-instrument-icon img[src$="/polymarket.svg"] { filter: invert(1); }
+#lsb-sources .import-provider-mark { width: 19px; height: 19px; }
+#lsb-sources .import-provider-mark[data-import-mark="lse"] { width: 45px; height: 24px; }
+#lsb-sources button[aria-pressed="true"] { color: var(--text); border-bottom-color: currentColor; }
+#lsb-sources button:hover, #lsb-lse-sources button:hover { color: var(--text); background: var(--raise); }
+#lsb-lse-sources { margin-top: 10px; }
+#lsb-lse-sources button { background: transparent; border: 1px solid transparent;
+  color: var(--dim); padding: 4px 9px; font-size: 12px; }
+#lsb-lse-sources button[aria-pressed="true"] { color: var(--text); background: var(--raise); border-color: var(--edge); }
+#lsb-source-summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 29px; padding: 4px 0; margin-bottom: 6px; color: var(--dim); font-size: 11.5px;
+  border-bottom: 1px solid var(--edge);
+}
+#lsb-source-summary button { font-size: 11.5px; padding: 2px 6px; }
+#lsb-catalogue-notice { color: var(--dim); max-width: 58%; }
+#lsb-catalogue-notice:empty { display: none; }
+#lsb-access { padding: 18px 0 3px; color: var(--text); }
+#lsb-access-heading { font-weight: 600; font-size: 14px; }
+#lsb-key-hint, #lsb-credential-status { color: var(--dim); font-size: 13px; margin: 5px 0 12px; line-height: 1.45; }
+#lsb-credential-status:empty { margin: 0; }
+#lsb-access:has(#lsb-credential:not(.hidden)) #lsb-access-actions button { display: none; }
+#lsb-access-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; }
+#lsb-access-actions a { color: #1556a5; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
+.dark #lsb-access-actions a { color: #91bfff; }
+#lsb-access-actions button, #lsb-credential button { padding: 5px 9px; font-size: 12px; }
+#lsb-access-actions .lsb-connect-action, #lsb-connect-key { color: var(--bg); background: var(--text); border-color: transparent; }
+#lsb-credential { margin-top: 11px; border-top: 1px solid var(--edge); padding-top: 8px; }
+#lsb-key-label, #lsb-remember-label { color: var(--dim); font-size: 12px; }
+.lsb-credential-row { display: flex; align-items: stretch; gap: 5px; margin: 4px 0; }
+#lsb-key-input { flex: 1; min-width: 0; }
+#lsb-remember-label { display: flex; align-items: center; gap: 5px; }
 #lsb-body { flex: 1; display: flex; gap: 10px; min-height: 0; }
 #lsb-body.hidden { display: none; }
 #lsb-sets { width: 168px; flex: none; overflow-y: auto; border-right: 1px solid var(--edge); padding-right: 6px; }
@@ -928,12 +955,20 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
   display: flex; justify-content: space-between; align-items: baseline; gap: 6px;
   padding: 4px 8px; font-size: 12.5px; color: var(--text); cursor: pointer; border-radius: 2px;
 }
+.lsb-set, .lsb-row { width: 100%; background: transparent; border: 0; text-align: left; }
 .lsb-set:hover { background: var(--hover); }
 .lsb-set.sel { background: var(--edge); }
 .lsb-set span:last-child { color: var(--dim); font-size: 10.5px; }
 #lsb-mid { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 #lsb-search { font-size: 13px; }
+#lsb-prediction-filter { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; }
+#lsb-prediction-filter.hidden, #lsb-plan.hidden { display: none; }
+#lsb-plan { font-size: 11px; color: var(--dim); }
+#lsb-plan a { color: #1556a5; white-space: nowrap; text-decoration: underline; text-underline-offset: 2px; }
+.dark #lsb-plan a { color: #8dbaff; }
 #lsb-list { flex: 1; overflow-y: auto; min-height: 0; }
+#lsb-event-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+#lsb-event-filters label { display: flex; flex-direction: column; flex: 1 1 120px; font-size: 12px; }
 .lsb-row {
   display: flex; align-items: center; gap: 8px; padding: 4px 8px;
   font-size: 12.5px; cursor: pointer; border-radius: 2px; white-space: nowrap;
@@ -950,6 +985,14 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
 #lsb-side label, #lsb-side .lsb-field { display: flex; flex-direction: column; gap: 3px;
   color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
 #lsb-side input, #lsb-side select { font-size: 13px; }
+#lsb-side #lsb-product-wrap.hidden, #lsb-side #lsb-schema-wrap.hidden { display: none; }
+#lsb-discovery { flex: 1; color: var(--dim); }
+#lsb-sets summary { cursor: pointer; color: var(--text); }
+#lsb-side #lsb-intraday-wrap { flex-direction: row; align-items: center; }
+#lsb-dates { display: flex; gap: 6px; }
+#lsb-dates.intraday { flex-direction: column; }
+#lsb-dates label { flex: 1; min-width: 0; }
+#lsb-dates input { min-width: 0; width: 100%; }
 /* Preset chips (timeframe + range): same quiet chrome as the chart's
    timeframe bar. The transform/spacing reset stops the field label's
    uppercase from mangling "1h"/"tick". */
@@ -959,7 +1002,7 @@ html:not(.dark) #inq-actions button:hover { background: #cfd3d9; border-color: #
   border-color: transparent; border-radius: 2px; font-variant-numeric: tabular-nums; }
 .lsb-chip:hover { color: var(--text); }
 .lsb-chip.sel { color: var(--text); background: var(--edge); }
-#lsb-info { font-size: 12px; line-height: 1.5; }
+#lsb-info { font-size: 12px; line-height: 1.5; white-space: pre-line; }
 #lsb-go { padding: 7px 4px; background: var(--raise); border: 1px solid var(--raise-h);
   border-radius: 2px; color: var(--text); font-size: 12.5px; }
 #lsb-go:hover:not(:disabled) { background: var(--raise-h); }
@@ -974,9 +1017,6 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
    classes stay because the LSE connect form reuses them. */
 #lse-connect { flex: 1; display: flex; align-items: center; justify-content: center; min-width: 0; }
 #lse-connect.hidden { display: none; }
-#lse-connect .ai-keyline { max-width: 420px; margin: 0 auto; }
-#lse-connect .bt-choice-sub a { color: var(--text); }
-#lse-key-err { color: var(--err); font-size: 12px; margin-top: 10px; white-space: pre-wrap; font-family: var(--mono); }
 .bt-choice-inner { max-width: 680px; padding: 20px; text-align: center; }
 .bt-choice-title { font-size: 15px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .bt-choice-sub { color: var(--dim); margin: 5px 0 16px; }
@@ -1268,6 +1308,7 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   padding: 8px; font: 12px/1.5 var(--mono); white-space: pre-wrap;
 }
 .ed-item {
+  width: 100%; border: 0; background: transparent; text-align: left; font: inherit;
   padding: 4px 7px; border-radius: 2px; cursor: pointer; color: var(--dim);
   display: flex; justify-content: space-between; gap: 6px;
 }
@@ -1299,12 +1340,17 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
    backtest, my data, calendar) shrinks to make room and the rail always
    spans the full content height. Width is user-set via the drag handle. */
 #ai-rail {
-  position: relative; flex: 0 0 auto; width: 420px; min-width: 320px;
+  /* About a quarter of the window: the assistant is one of the Terminal's main features (the owner,
+     2026-12-04: "about 20, 25% of the screen"). A width the user drags is kept (app.js, lset-air-width). */
+  position: relative; flex: 0 0 auto; width: clamp(380px, 24vw, 70vw); min-width: 320px;
   max-width: 70vw; display: flex; flex-direction: column;
   border-left: 1px solid var(--edge); background: var(--bg); min-height: 0;
-  /* Collapse/expand animates the width; overflow stays hidden so content
-     never bleeds out of the fold mid-animation. */
+  /* Collapse/expand animates the width (.folding, set by setCollapsed for the fold only: the width is a share of
+     the window, and an always-on transition made the rail trail every window resize); overflow stays hidden so
+     content never bleeds out of the fold mid-animation. */
   overflow: hidden;
+}
+#ai-rail.folding {
   transition: width .22s cubic-bezier(.4, 0, .2, 1),
               min-width .22s cubic-bezier(.4, 0, .2, 1);
 }
@@ -1474,6 +1520,10 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .air-tc-out { background: var(--bg); color: var(--dim); border: 1px solid var(--edge); }
 .air-tc-del { background: var(--err-bg); color: var(--err); }
 .air-tc-add { background: var(--ohlcv-bg); color: var(--ohlcv-tx); }
+.air-tc-sources { margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+.air-tc-sources li + li { margin-top: 6px; }
+.air-tc-sources a { color: var(--text); text-decoration: underline; }
+.air-tc-snippet { color: var(--dim); margin-top: 2px; }
 .air-tc-none { color: var(--dim); font-size: 11.5px; }
 
 /* Permission card: the agent is waiting on Allow/Deny, VS Code style. */
@@ -1591,6 +1641,9 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   padding: 4px; background: var(--panel);
   border: 1px solid var(--edge); border-radius: 6px;
   box-shadow: 0 10px 28px var(--shadow);
+  max-height: min(440px, 62vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .air-pick-row {
   display: flex; align-items: center; gap: 9px; width: 100%;
@@ -1598,14 +1651,14 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   cursor: pointer; text-align: left;
 }
 .air-pick-row:hover { background: var(--hover); }
+.air-pick-row:focus-visible { outline: 1px solid var(--text); outline-offset: -2px; }
 .air-pick-row.active { background: var(--active); }
 .air-pick-name { color: var(--text); font-size: 12.5px; font-weight: 600; }
 .air-pick-status { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: 11px; }
 .air-pick-check { margin-left: auto; color: var(--text); font-size: 11px; }
 
-/* Brand logos: inline SVGs riding currentColor unless the mark has its own
-   color. The LSE mark is the brand candlestick pair (no lettering). */
 .air-logo { display: inline-flex; width: 16px; height: 16px; flex: none; color: var(--text); }
+.air-logo.lse-wordmark { width: 32px; }
 .air-logo svg { width: 100%; height: 100%; display: block; }
 .air-logo.air-logo-mono {
   align-items: center; justify-content: center; border-radius: 3px;
@@ -2081,7 +2134,7 @@ html:not(.dark) .air-menu-item.on.sel { background: #c6cad1; }
 #opt-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 #opt-main > #opt-head { padding: 10px 14px 0; }
 /* inline-size containment so the analytics column is gated on the width
-   this row ACTUALLY has, not the viewport: the AI/trade rail (420px,
+   this row ACTUALLY has, not the viewport: the AI/trade rail (24% of the window,
    user-resizable, collapsible) and the symbol rail both eat the viewport
    before the board sees any of it, which is exactly how the 1500-1740px
    clip shipped when these rules were viewport media queries. */
@@ -2322,6 +2375,10 @@ html:not(.dark) .air-menu-item.on.sel { background: #c6cad1; }
   background: var(--panel); border: 1px solid var(--edge); color: var(--text);
 }
 .empty-actions button:hover { border-color: var(--line-strong); background: var(--hover); }
+.tree-actions .import-data-action, .empty-actions .import-data-action {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 4px 8px; padding-inline: 8px;
+}
 
 #md-drop:hover { border-color: var(--dim); color: var(--text); }
 
@@ -2800,36 +2857,47 @@ button.ml-dep-count.missing::after { content: " \00b7 install"; color: var(--dim
    the same way (the fixed 480px grid left the rest of the viewport
    dead). */
 #py-preview { display: flex; flex-direction: column; flex: 1; min-height: 320px; border: 1px solid var(--edge); border-radius: 2px; }
-#py-preview.hidden { display: none; }
-#py-preview-more {
-  border: none; border-top: 1px solid var(--edge); background: var(--bg2);
+#py-preview.hidden, #wsx-preview.hidden { display: none; }
+#py-preview-pages, #wsx-preview-pages { display: flex; justify-content: flex-end; border-top: 1px solid var(--edge); }
+#py-preview-pages.hidden, #wsx-preview-pages.hidden { display: none; }
+#py-preview-pages button, #wsx-preview-pages button {
+  border: none; background: var(--bg2);
   color: var(--dim); font: inherit; font-size: 11px; text-transform: uppercase;
-  letter-spacing: .05em; padding: 6px 0; cursor: pointer;
+  letter-spacing: .05em; padding: 6px 12px; cursor: pointer;
 }
-#py-preview-more:hover { color: var(--text); background: var(--hover); }
-#py-preview-head {
+#py-preview-pages button:hover:not(:disabled), #wsx-preview-pages button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+#py-preview-pages button:disabled, #wsx-preview-pages button:disabled { opacity: .45; cursor: default; }
+#py-preview-download, #wsx-preview-download { color: var(--text); white-space: nowrap; }
+#py-preview-head, #wsx-preview-head {
   display: flex; align-items: center; gap: 6px; padding: 5px 9px;
   border-bottom: 1px solid var(--edge); font-size: 11px; color: var(--dim);
   font-family: var(--mono);
 }
-#py-preview-close { border: none; background: none; color: var(--dim); cursor: pointer; padding: 0 3px; font-size: 12px; }
-#py-preview-close:hover { color: var(--text); }
-#py-preview-table { overflow: auto; flex: 1; min-height: 0; }
+#py-preview-close, #wsx-preview-close { border: none; background: none; color: var(--dim); cursor: pointer; padding: 0 3px; font-size: 12px; }
+#py-preview-close:hover, #wsx-preview-close:hover { color: var(--text); }
+#py-preview-table, #wsx-preview-table { overflow: auto; flex: 1; min-height: 0; }
 /* Full-width grid, quiet weight, faint zebra: a data view, not a terminal
    dump. */
-#py-preview-table table {
+#py-preview-table table, #wsx-preview-table table {
   width: 100%; border-collapse: collapse; font-family: var(--mono);
   font-size: 11.5px; font-weight: 400; white-space: nowrap;
 }
-#py-preview-table th, #py-preview-table td { padding: 4px 14px; text-align: right; }
-#py-preview-table th:first-child, #py-preview-table td:first-child { text-align: left; }
-#py-preview-table th {
+#py-preview-table th, #py-preview-table td,
+#wsx-preview-table th, #wsx-preview-table td { padding: 4px 14px; text-align: right; }
+#py-preview-table th:first-child, #py-preview-table td:first-child,
+#wsx-preview-table th:first-child, #wsx-preview-table td:first-child { text-align: left; }
+#py-preview-table th, #wsx-preview-table th {
   position: sticky; top: 0; background: var(--panel); color: var(--dim);
   font-weight: 500; text-transform: uppercase; letter-spacing: .04em; font-size: 10px;
   border-bottom: 1px solid var(--edge);
 }
-#py-preview-table td { color: var(--text); border-bottom: 1px solid transparent; }
-#py-preview-table tbody tr:nth-child(even) { background: var(--panel); }
+#py-preview-table td, #wsx-preview-table td { color: var(--text); border-bottom: 1px solid transparent; }
+#py-preview-table tbody tr:nth-child(even), #wsx-preview-table tbody tr:nth-child(even) { background: var(--panel); }
+/* The WORKSPACE data tab fills the editor's slot (no frame: the editor
+   has none); Copy code reads as the Download link beside it. */
+#wsx-preview { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#wsx-preview-copy { border: none; background: none; color: var(--text); font: inherit; cursor: pointer; padding: 0 8px 0 0; white-space: nowrap; }
+#wsx-preview-copy:hover, #wsx-preview-download:hover { text-decoration: underline; }
 /* Same two-layer highlighted editor as the workspace IDE and the ML
    blueprint; text metrics live in the shared wsx/ml/py rules. The wrapper
    grows to fill the IDE column (same as the ML page) and shrinks no
@@ -3236,6 +3304,9 @@ html:not(.dark) .hl-v { color: #001080; }
    says so by taking the pointer; nothing else changes about the line. */
 #tpx-symrow.tpx-browse { cursor: pointer; }
 #tpx-symrow.tpx-browse:hover #tpx-sym { color: var(--fg); }
+#tpx-instrument-context { margin: 0 0 6px; border-inline-start: 2px solid var(--line-strong);
+  padding-inline-start: 6px; color: var(--text); font-size: 12px; line-height: 1.35;
+  overflow-wrap: anywhere; }
 #tpx-brokerrow { display: flex; gap: 6px; margin-bottom: 6px; }
 /* The native select chrome (rounded field, fat OS chevron) is the single most
    "generic web form" element in the ticket, so it is drawn as one of the
@@ -3247,6 +3318,25 @@ html:not(.dark) .hl-v { color: #001080; }
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6'%3E%3Cpath d='M0 0h9L4.5 6z' fill='%23b0b0b0'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 7px center; }
 #tpx-brokerrow select:hover { border-color: var(--line-strong); }
+/* Follow chart: a tick box beside the ticket's list, in the list's own size. */
+#tpx-follow-wrap { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap; cursor: pointer; }
+#tpx-follow-wrap input { margin: 0; cursor: pointer; }
+/* The search of the account's list: a row of its own above the list (the row
+   wraps), its finds in a panel under the box, in groups by class. */
+#tpx-brokerrow { flex-wrap: wrap; }
+#tpx-brokerrow:not(:has(select:not(.hidden))) #tpx-bsearch-wrap { display: none; }
+#tpx-bsearch-wrap { order: -1; flex: 1 0 100%; position: relative; }
+#tpx-bsearch { width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--edge); border-radius: 2px;
+  color: inherit; padding: 4px 6px; font-size: 11px; }
+#tpx-bsearch:focus { outline: none; border-color: var(--line-strong); }
+#tpx-bresults { position: absolute; z-index: 40; left: 0; right: 0; top: 100%; max-height: 300px; overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--line-strong); border-top: 0; }
+#tpx-bresults .tpx-bclass { padding: 5px 6px 2px; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; opacity: .65; }
+#tpx-bresults .tpx-brow { display: flex; gap: 8px; align-items: baseline; width: 100%; text-align: left; background: none; border: 0;
+  color: inherit; padding: 4px 6px; font-size: 12px; cursor: pointer; }
+#tpx-bresults .tpx-brow:hover, #tpx-bresults .tpx-brow.first { background: var(--raise); }
+#tpx-bresults .tpx-brow span { opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tpx-bresults .tpx-bnone { padding: 6px; font-size: 11px; opacity: .75; }
 /* The ticket's logo tile: the watchlist's .wlogo, one step larger to sit
    with the 14px symbol, and centred on the row (the row aligns text by
    baseline, which would drop a circle below the line). */
@@ -3501,17 +3591,6 @@ nav#timeframes {
   #news-feed { flex-basis: 40%; }
   #news-globe-wrap { border-right: none; border-bottom: 1px solid var(--edge); }
 }
-
-/* Algo trading strip (live paper runs under the backtest bar) */
-#algo-strip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-  padding: 4px 8px; border-top: 1px solid var(--border, #2a2a2e); }
-#algo-strip .algo-row { display: flex; gap: 8px; align-items: center;
-  font-size: 12px; padding: 2px 6px; border: 1px solid var(--border, #2a2a2e);
-  border-radius: 4px; }
-#algo-strip .algo-last { opacity: 0.7; max-width: 220px; overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; }
-#algo-strip .algo-kill { color: #fff; background: #7f1d1d; border: none;
-  padding: 2px 10px; border-radius: 4px; cursor: pointer; }
 
 /* ── Level 3 (MBO) rail: charts | l3-rail | ai-rail ─────────────────────── */
 /* Neutral chrome; --up/--down appear only as side polarity, same rule as
@@ -4058,17 +4137,17 @@ html:not(.dark) #gd-side {
   padding-right: max(0px, calc(22px - var(--cs-gutter, 0px))); }
 #cs-head { font-size: 20px; font-weight: 600; margin-bottom: 18px; }
 #cs-head button { width: 32px; height: 32px; border-radius: 6px; font-size: 22px; line-height: 1; }
+#cs-head #cs-models { width: auto; margin-left: auto; margin-right: 8px; padding: 0 10px;
+  border: 1px solid var(--edge); color: var(--text); font-size: 13px; white-space: nowrap; }
 #cs-head button:hover { background: var(--hover); }
 .cs-section { font-size: 12px; font-weight: 600; letter-spacing: .06em; margin: 22px 0 10px; }
 
-.cs-tile { flex: none; width: 36px; height: 36px; border-radius: 8px; display: flex;
-  align-items: center; justify-content: center; background: var(--bg2); border: 1px solid var(--edge); }
 .cs-lse { border-radius: 8px; padding: 14px 16px; }
-.cs-lse-row { gap: 14px; }
-.cs-lse .cs-tile .cs-mark, .cs-lse .cs-tile .cs-mark svg { width: 22px; height: 22px; }
-.cs-lse-name { font-size: 15px; font-weight: 600; }
-.cs-lse-state { font-size: 13px; margin-top: 3px; }
-.cs-lse-act { gap: 8px; align-items: center; }
+.cs-lse-row { gap: 14px; flex-wrap: wrap; }
+.cs-lse-mid { display: flex; align-items: center; gap: 14px; flex: 1 1 195px; }
+.cs-lse-mid .lse-wordmark { flex: none; width: 92px; height: 46px; }
+.cs-lse-state { font-size: 13px; margin: 0; }
+.cs-lse-act { gap: 8px; align-items: center; flex-wrap: wrap; flex-shrink: 1; }
 .cs-lse-act .cs-act { font: inherit; font-size: 13.5px; font-weight: 500; height: 34px; padding: 0 14px;
   border-radius: 6px; border: 1px solid var(--line-strong); background: transparent; color: var(--text); cursor: pointer; }
 .cs-lse-act .cs-act:hover { background: var(--hover); }
@@ -4230,3 +4309,72 @@ html:not(.dark) #gd-side {
 .modal-terms { font-size: 12.5px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
 .modal-terms .cs-terms-link { font-size: 12.5px; color: var(--text); text-decoration: underline;
   text-underline-offset: 3px; }
+
+#model-connection, #ide-files {
+  width: min(390px, 92vw); padding: 20px; border: 1px solid var(--edge);
+  border-radius: 8px; background: var(--panel); color: var(--text); font: inherit;
+}
+#model-connection::backdrop, #ide-files::backdrop { background: #0008; }
+#model-connection header, #ide-files header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+#model-connection h3, #ide-files h3 { font-size: 16px; margin: 0; }
+#model-connection label { display: grid; gap: 4px; margin: 10px 0; font-size: 13px; }
+#model-connection input:not([type=checkbox]) { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; }
+#model-connection .model-check { display: flex; align-items: center; gap: 6px; }
+#model-connection p { line-height: 1.45; font-size: 13px; }
+#model-connection [hidden] { display: none; }
+#model-connection a, #air-hint button { color: inherit; text-decoration: underline; cursor: pointer; }
+#model-connection button { padding: 6px 10px; }
+#model-close { border: 0; background: none; color: inherit; font-size: 20px; }
+#model-status:empty { display: none; }
+#air-hint { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#air-hint button { background: transparent; border: 0; padding: 0; font: inherit; }
+.air-model-section { opacity: .7; font-size: 11px; margin: 7px 10px 3px; }
+
+#air-ide-task { color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: 4px; font: inherit; padding: 2px 3px; }
+#air-hint [hidden] { display: none; }
+
+#air-ide-file { max-width: 15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ide-file-list { display: grid; gap: 6px; max-height: 48vh; overflow: auto; }
+#ide-file-list button { text-align: left; overflow-wrap: anywhere; }
+
+#market-search { display:flex; align-items:center; gap:7px; margin:7px 9px; padding:0 8px;
+  min-height:32px; border:1px solid var(--edge); border-radius:5px; color:var(--dim); }
+#market-search:focus-within { border-color:var(--text); }
+#market-search svg { width:15px; height:15px; flex:none; fill:none; stroke:currentColor; stroke-width:1.7; }
+#market-search input { min-width:0; flex:1; width:100%; padding:0; border:0; outline:0; background:transparent; color:var(--text); font:inherit; }
+#market-search input::-webkit-search-cancel-button { display:none; }
+#market-search button { border:0; background:none; color:inherit; font-size:16px; cursor:pointer; }
+#market-search[hidden], #market-search button[hidden], #side.collapsed #market-search { display:none; }
+#watchlist .wl-folder { width:100%; text-align:left; border-left:0; border-right:0; border-radius:0; cursor:pointer; }
+#watchlist .wl-region { padding-inline-start:22px; text-transform:none; letter-spacing:0; }
+#watchlist .wrow:focus-visible, #watchlist .wl-folder:focus-visible { outline:1px solid var(--text); outline-offset:-2px; }
+.wl-more { margin:8px; padding:5px 9px; }
+
+.air-study-action { padding:3px 8px; margin-inline-start:5px; border-radius:4px; border:1px solid var(--edge); background:transparent; color:var(--text); font:inherit; cursor:pointer; }
+.air-study-action:hover { background:var(--hover); }
+.air-study-action:disabled { opacity:.5; cursor:default; }
+
+#chart-feed { padding: 4px 10px; color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
+
+.pm-sidebar-title { margin: 14px 8px 5px; font-size: 12px; font-weight: 600; color: var(--text); }
+.pm-sidebar-head.pm-source-active { font-weight: 700; }
+.pm-sidebar-body { padding: 4px 8px 8px; }
+.pm-sidebar-controls { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; }
+.pm-sidebar-controls select { flex: 1; min-width: 100px; }
+.pm-sidebar-body input, .pm-sidebar-controls select, .pm-sidebar-controls button {
+  color: var(--text); background: var(--panel); border: 1px solid var(--edge); padding: 5px 6px;
+  font: inherit; min-height: 28px;
+}
+.pm-sidebar-body input { width: 100%; box-sizing: border-box; }
+.pm-sidebar-detail { display: block; padding-top: 4px; overflow-wrap: anywhere; }
+.pm-sidebar-detail:empty, .pm-sidebar-body .pm-status:empty { display: none; }
+.pm-sidebar-result { display: flex; gap: 5px; align-items: baseline; width: 100%; min-width: 0;
+  text-align: left; color: var(--text); background: transparent; border: 0; padding: 5px;
+  cursor: pointer; }
+.pm-sidebar-result:hover, .pm-sidebar-result[aria-current="true"] { background: var(--hover); }
+.pm-sidebar-result strong { font-size: 12px; overflow-wrap: anywhere; }
+.pm-sidebar-result small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pm-sidebar-price { margin-inline-start: auto; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pm-sidebar-result time { font-size: 10px; color: var(--text); white-space: nowrap; }
+.pm-sidebar-price:empty, .pm-sidebar-result time:empty { display: none; }

@@ -50,10 +50,10 @@ function cut(name, optional) {
 }
 
 const FNS = ['readResult', 'tpxSetMsg', 'tpbSpec', 'tpbPlainReason', 'tpbNotArmedText', 'brokerIdentity',
-  'brokerDisplayName', 'tpxOrder', 'tpxPlacing', 'tpxOnePress', 'tpxNewClientId', 'tpxSameOrder',
+  'brokerDisplayName', 'isPersonalChart', 'tpxNoBrokerInstrument', 'tpxOrder', 'tpxPlacing', 'tpxOnePress', 'tpxNewClientId', 'tpxSameOrder',
   'tpxHeldText', 'tpxHeldFor', 'tpxHold', 'tpxShowHeld', 'tpxHeldDone', 'tpxRenderAgain', 'tpxAskAgain',
   'tpbOrder', 'tpxOnce', 'acdSend', 'acdClosePart', 'acdCloseFull', 'acdCancelOrder', 'tpxPlacePending',
-  'tpxQuickOrder'];
+  'tpxQuickOrder', 'tpxChartApart', 'tpbVenueOption', 'tpbBare'];
 // The helpers the rules above are written with (loaded when the page has them).
 const HELPERS = ['tpxSameRequest', 'tpxHeldOverlap', 'tpxHeldGate', 'tpxSay', 'acdCloseSend',
   'tpxHeldSymbol', 'tpxHeldName', 'acdHeldOrder', 'acdHeldPosition', 'tpxHeldLine', 'tpxHeldKey', 'tpxFetchHeld', 'tpxApplyHeld', 'tpxAnswered', 'tpxAnsweredText', 'tpxResay',
@@ -93,6 +93,8 @@ function page() {
     brokerPicker: { rows: [{ broker: 'my-oanda', identity: { display_name: 'OANDA' } }] },
     state: { symbol: 'EUR_USD' },
     tpbViaConnector: () => true,
+    // what the chart-order guard reads (tests/test_ticket_follows_chart.mjs holds its rules)
+    activeGridSymbol: () => null, LSE_SAVED_SYMBOLS: {}, TPB_SUFFIX_TWINS: { UK: 'L', L: 'UK', CA: 'TO', TO: 'CA' },
     acdPx: (s, p) => String(p), acdPxLine: (s, p) => String(p),
     refreshed: 0, ordersTab: 0,
     tpbRefreshAccount() {}, tpbRefreshPositions() { c.refreshed += 1; },

@@ -19,7 +19,6 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 
 const src = fs.readFileSync(new URL('../lse_terminal/ui/static/app.js', import.meta.url), 'utf8');
-const bundle = fs.readFileSync(new URL('../lse_terminal/ui/static/chart/chart.js', import.meta.url), 'utf8');
 const mount = fs.readFileSync(new URL('../frontend/src/mount.tsx', import.meta.url), 'utf8');
 
 function cut(name) {
@@ -35,7 +34,7 @@ async function test(name, f) {
 }
 function tradeCtx(opts) {
   const c = {
-    tpxVisible: () => true, tpx: { acct: { id: 'a' } }, state: { symbol: opts.chartSymbol },
+    tpxVisible: () => true, tpx: { acct: { id: 'a' } }, state: { symbol: opts.chartSymbol, provider: opts.provider },
     $: (id) => ({ value: opts.qty == null ? '' : String(opts.qty) }),
     tpbViaConnector: () => !!opts.connector,
     tpbSpec: () => opts.spec || null,
@@ -43,7 +42,7 @@ function tradeCtx(opts) {
     Number, Math, isFinite, String, parseFloat,
   };
   vm.createContext(c);
-  vm.runInContext(cut('tpxTradeInfo'), c);
+  vm.runInContext(cut('isPersonalChart') + '\n' + cut('tpxTradeInfo'), c);
   return c;
 }
 
@@ -84,29 +83,20 @@ await test('4. no account, or the ticket hidden: trading is not available', () =
   assert.deepEqual(Object.keys(r), ['available'], 'nothing else when trading is off');
 });
 
-// ── the bundle and its source: the menu gates its rows and prices the form ──
+await test('personal feed charts do not expose broker order actions', () => {
+  const c = tradeCtx({ provider: 'databento', connector: true, chartSymbol: 'XNAS.ITCH:AAOZ',
+    spec: {symbol: 'AAOZ'}, qty: 1000 });
+  assert.equal(c.tpxTradeInfo().available, false);
+});
+
+// ── the chart source: the menu gates its rows and prices the form ──
 await test('5. the menu offers its order rows only when the chart shows the instrument', () => {
-  // the bundle: the trade block is gated on available AND a bare-symbol match of
-  // the chart's symbol (e) to the instrument the order goes to (Ht.instrument)
-  assert.match(bundle, /available\)&&!!\w+\.instrument&&String\(e\)\.replace\(\/\[\^A-Z0-9\]\/gi,""\)\.toUpperCase\(\)===String\(\w+\.instrument\)\.replace/,
-               'the bundle gates the trade block on a bare-symbol match');
-  // the market rows and the form header name the instrument the order goes to
-  assert.ok(!bundle.includes('${wi}${Ht.symbol} at market'), 'the market rows no longer name the chart symbol');
-  assert.match(bundle, /\$\{wi\}\$\{Ht\.instrument\} at market/, 'the market rows name the instrument');
-  // the source (mount.tsx) says the same: a bareMatch helper gates the block
   assert.match(mount, /const bareMatch = /, 'mount.tsx defines a bare-symbol match');
   assert.match(mount, /ctxMenu\.trade\?\.available && bareMatch\(symbol, ctxMenu\.trade\.instrument\) &&/,
                'the trade block is gated on available and the bare-symbol match');
   assert.match(mount, /Buy \$\{qty\}\$\{t\.instrument\} at market/, 'the market rows name the instrument');
 });
 await test('6. the form\'s price is at the instrument\'s places, snapped to its tick', () => {
-  // the bundle's prefill: the ticket's digits and tick when it declares them,
-  // the chart source's (orderFormPrice) only when it does not
-  assert.ok(!bundle.includes('Z(ns!=null?__lseOrderPrice(ns,e,n):"")'), 'the old prefill is gone');
-  assert.match(bundle, /Ht\.tick>0\?Math\.round\(ns\/Ht\.tick\)\*Ht\.tick:ns\)\.toFixed\(Ht\.digits\)/,
-               'the bundle snaps to the tick and fills at the declared places');
-  assert.match(bundle, /:__lseOrderPrice\(ns,e,n\)/, 'the chart source is the fallback');
-  // the source says the same
   assert.match(mount, /t\.tick && t\.tick > 0 \? Math\.round\(p \/ t\.tick\) \* t\.tick : p\)\.toFixed\(t\.digits\)/,
                'mount.tsx snaps to the tick and fills at the declared places');
   assert.match(mount, /: orderFormPrice\(p, symbol, provider\)/, 'the chart source is the fallback');

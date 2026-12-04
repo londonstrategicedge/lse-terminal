@@ -1,10 +1,12 @@
 # Public Windows build from the retained release source; no environment upgrades or old overlays.
-# Provision the proved Python/dependencies and Brue 0.0.2 (it carries Brue Connect) first.
-param([string] $Python = "python")
+# Provision the proved Python/dependencies first. Brue Connect is this repository's own brueconnect folder
+# (the repository root is first on PYTHONPATH below, before anything the Python has installed).
+param([string] $Python = "python", [string[]] $BuildDependencies = @())
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Desk = Join-Path $Root "desktop"
 $env:PYTHONPATH = (Join-Path $Desk "vendor\lse_data_0_14") + [IO.Path]::PathSeparator + $Root + [IO.Path]::PathSeparator + $Desk
+if ($BuildDependencies) { $env:PYTHONPATH += [IO.Path]::PathSeparator + ($BuildDependencies -join [IO.Path]::PathSeparator) }
 Set-Location $Root
 & $Python (Join-Path $Desk "release_build_guard.py")
 if ($LASTEXITCODE -ne 0) { throw "Release inputs differ from the proved build" }
@@ -17,9 +19,23 @@ $Target = Join-Path $Desk "sidecar\lset-server"
 if (Test-Path $Target) { Remove-Item -Recurse -Force $Target }
 New-Item -ItemType Directory -Force (Join-Path $Desk "sidecar") | Out-Null
 Copy-Item -Recurse (Join-Path $Desk "pyi-dist\lset-server") $Target
+$Engine = Join-Path $Target "lset-server.exe"
+$Hook = Join-Path $Desk "sign-windows.js"
+& node -e "require(process.argv[1])({path:process.argv[2],hash:'sha256'}).catch(e=>{console.error(e.message);process.exit(1)})" $Hook $Engine
+if ($LASTEXITCODE -ne 0) { throw "Windows engine signing failed" }
+function Confirm-Signature([string] $File) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'CN=London Strategic Edge(,|$)') {
+        throw "Missing a valid timestamped London Strategic Edge signature on $File"
+    }
+}
+Confirm-Signature $Engine
 Set-Location $Desk
-npm ci
+npm.cmd ci --no-audit --no-fund
 if ($LASTEXITCODE -ne 0) { throw "Locked Electron dependencies failed" }
-npx electron-builder --win --publish never
+npx.cmd --no-install electron-builder --win --publish never
 if ($LASTEXITCODE -ne 0) { throw "Public Windows packaging failed" }
-Write-Output "Built local artifacts only. Run native customer and installation proof before release publication."
+$Package = Get-Content -LiteralPath (Join-Path $Desk "package.json") -Raw | ConvertFrom-Json
+Confirm-Signature (Join-Path $Desk "dist/win-unpacked/LSE Terminal.exe")
+Confirm-Signature (Join-Path $Desk ("dist/LSE Terminal Beta Setup " + $Package.version + ".exe"))
+Write-Output "Built and signed LSE Terminal for Windows."

@@ -107,7 +107,7 @@ const CandlestickChart = ({
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [countdown, setCountdown] = useState<string>("");
-  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onStatsRef = useRef(onStats);
 
   // Use the symbol table map hook for correct table name resolution
@@ -353,11 +353,13 @@ const CandlestickChart = ({
       // Fetch only what's needed to render ~1000 bars for the selected timeframe
       const maxIterations = Math.ceil(requiredCandles / pageSize);
       for (let i = 0; i < maxIterations; i++) {
-        const data = await api.getCandlesRange(tableName, {
-          offset: i * pageSize,
+        // Use the previous page's oldest bar as a cursor. Engine range
+        // bounds are inclusive and bar timestamps have second precision.
+        const oldest = all[all.length - 1]?.timestamp;
+        const data = await api.getCandles(tableName, {
           limit: pageSize,
           order: 'desc',
-          select: 'timestamp,open,high,low,close'
+          endTime: oldest ? new Date(Date.parse(oldest) - 1000).toISOString() : undefined,
         });
 
         if (!data || data.length === 0) break;

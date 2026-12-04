@@ -14,6 +14,7 @@
 // ============================================================================
 
 import { useEffect, useMemo, useRef } from 'react';
+import { useThemeIdentity } from '@/hooks/useTheme';
 import * as THREE from 'three';
 import { Canvas, useThree } from '@react-three/fiber';
 import { OrbitControls, Text } from '@react-three/drei';
@@ -213,19 +214,21 @@ function FitCamera() {
   return null;
 }
 
+const SURFACE_CAMERA = { position: [26, 19, 29] as [number, number, number], fov: 38 };
+
 function Surface3D({ data }: { data: ModelData }) {
+  const theme = useThemeIdentity();
+  const dark = isDark();
+  const background = theme === 'light'
+    ? 'radial-gradient(120% 120% at 50% 30%, #ffffff 0%, #f2f4f7 60%, #e6e9ee 100%)'
+    : theme === 'dark'
+      ? 'radial-gradient(120% 120% at 50% 30%, #232323 0%, #1a1a1a 60%, #141414 100%)'
+      : 'radial-gradient(120% 120% at 50% 30%, var(--panel) 0%, var(--bg2) 60%, var(--bg) 100%)';
   return (
-    <Canvas
-      camera={{ position: [26, 19, 29], fov: 38 }}
-      style={{
-        background: isDark()
-          ? 'radial-gradient(120% 120% at 50% 30%, #232323 0%, #1a1a1a 60%, #141414 100%)'
-          : 'radial-gradient(120% 120% at 50% 30%, #ffffff 0%, #f2f4f7 60%, #e6e9ee 100%)',
-      }}
-    >
+    <Canvas camera={SURFACE_CAMERA} style={{ background }}>
       <FitCamera />
-      <ambientLight intensity={isDark() ? 0.55 : 0.9} />
-      <directionalLight position={[12, 18, 8]} intensity={isDark() ? 0.7 : 0.5} />
+      <ambientLight intensity={dark ? 0.55 : 0.9} />
+      <directionalLight position={[12, 18, 8]} intensity={dark ? 0.7 : 0.5} />
       <SurfaceMesh data={data} />
       <AxisFrame data={data} />
       {/* Orbit about the surface's body, not the floor, so dragging feels
@@ -240,17 +243,21 @@ function Surface3D({ data }: { data: ModelData }) {
 // ---------------------------------------------------------------------------
 
 function Chart2D({ data }: { data: ModelData }) {
+  const theme = useThemeIdentity();
+  const previousData = useRef<ModelData>();
   const host = useRef<HTMLDivElement | null>(null);
   const inst = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
     if (!host.current) return;
-    if (!inst.current) inst.current = echarts.init(host.current, undefined, { renderer: 'canvas' });
+    if (!inst.current) inst.current = echarts.init(host.current, 'v5', { renderer: 'canvas' });
     const ink = cssVar('--text', '#e8e8e8');
     const dim = cssVar('--dim', '#b0b0b0');
     const edge = cssVar('--edge', '#3a3a3a');
     const panel = cssVar('--panel', '#2a2a2a');
     const chart = inst.current;
+    const replace = previousData.current !== data;
+    previousData.current = data;
     const many = (data.series || []).length > 6;
 
     const axisCommon = {
@@ -315,7 +322,7 @@ function Chart2D({ data }: { data: ModelData }) {
         visualMap: { min: lo, max: hi, calculable: true, orient: 'vertical', right: 6, top: 'middle',
                      inRange: { color: RAMP }, textStyle: { color: dim } },
         series: [{ type: 'heatmap', data: pts, progressive: 4000 }],
-      }, true);
+      }, replace);
     } else if (data.kind === 'bars') {
       const s0 = (data.series || [])[0] || { name: '', y: [] };
       const xs = s0.x || data.x || s0.y.map((_, k) => k);
@@ -334,7 +341,7 @@ function Chart2D({ data }: { data: ModelData }) {
         series: [{ type: 'bar', name: s0.name, data: s0.y,
                    itemStyle: { color: RAMP[2] }, barCategoryGap: '12%',
                    large: true }],
-      }, true);
+      }, replace);
     } else {
       const isScatter = data.kind === 'scatter';
       const series = (data.series || []).map((s, i) => {
@@ -367,12 +374,12 @@ function Chart2D({ data }: { data: ModelData }) {
         yAxis: { type: 'value', name: data.y_label, nameLocation: 'middle', nameGap: 46, scale: true, ...axisCommon },
         textStyle: { color: ink },
         series,
-      }, true);
+      }, replace);
     }
     const ro = new ResizeObserver(() => chart.resize());
     ro.observe(host.current);
     return () => { ro.disconnect(); zr.off('dblclick'); };
-  }, [data]);
+  }, [data, theme]);
 
   useEffect(() => () => { inst.current?.dispose(); inst.current = null; }, []);
 

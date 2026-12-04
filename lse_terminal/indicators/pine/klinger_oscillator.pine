@@ -1,0 +1,13 @@
+//@version=6
+indicator("Klinger Oscillator", overlay = false)
+hlc = high + low + close
+dm = high - low
+trend = hlc > hlc[1] ? 1.0 : -1.0
+sameWay = bar_index > 1 and (hlc > hlc[1]) == (hlc[1] > hlc[2])
+var float vf = 0.0
+cm = sameWay ? (vf[1] != 0.0 ? dm + math.abs(dm) : dm) : dm
+vf := bar_index == 0 ? 0.0 : cm == 0.0 ? 0.0 : nz(volume) * math.abs(2.0 * dm / cm - 1.0) * trend
+kvo = ta.ema(vf, 34) - ta.ema(vf, 55)
+plot(kvo, "kvo", color = #38bdf8, linewidth = 2)
+plot(ta.ema(kvo, 13), "signal", color = #fbbf24, linewidth = 2)
+hline(0, "Zero", color = color.gray, linestyle = hline.style_dashed)

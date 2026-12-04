@@ -8,6 +8,7 @@ private temporary file and only complete, validated walks become library rows.
 from __future__ import annotations
 
 import csv
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import quote
 
 UTC = timezone.utc
 MAX_FILE_BYTES = 300_000_000
@@ -73,11 +75,14 @@ def prepare(client, body, userdata):
     if dataset in candle_classes:
         kind, tf = 'ohlcv', (body.timeframe or '1h').strip()
         if tf not in meta['timeframes']:
-            raise ImportProblem('Choose a supported candle interval. Tick history is not available for library imports.')
+            raise ImportProblem('Choose a candle interval for this Terminal symbol. Select a market history instrument that offers Tick for raw records.')
     elif dataset in meta['series_classes']:
         kind, tf = 'series', None
     else:
-        raise ImportProblem('Library imports support market candles, economic series and bond yields. Options, tick history and reference exports are unavailable.')
+        raise ImportProblem('Choose an available Terminal symbol or select a dataset from Market history, Economic data or Reference data.')
+    product = getattr(body, "product", "")
+    if product and product not in (("candles",) if kind == "ohlcv" else ("candles", "series")):
+        raise ImportProblem("This Terminal symbol supplies candles or series. Select a market history instrument that offers Tick for raw records.")
     start, end = _bound(body.start), _bound(body.end, end=True)
     # Freeze an open-ended walk so incoming live bars cannot keep it running.
     end = end or datetime.now(UTC)
@@ -145,11 +150,16 @@ def _read_manifest(path):
 
 def _commit(stage, spec, userdata, rows, first, last):
     # Every existing library mutation takes this same short-lived lock.
-    with userdata.STORE_LOCK:
+    from . import market_account
+    current = spec.get("check_current")
+    with (market_account.connection_lock if current else nullcontext()), userdata.STORE_LOCK:
+        if current:
+            current()
         directory = userdata.data_dir()
         manifest_path = userdata._manifest_path()
         manifest = _read_manifest(manifest_path)
-        base = userdata._slug(spec['symbol'] + ('_' + spec['timeframe'] if spec['timeframe'] else '')).upper()
+        suffix = spec['timeframe'] or spec.get('product')
+        base = userdata._slug(spec['symbol'] + ('_' + suffix if suffix else '')).upper()
         symbol, serial = base, 1
         occupied = {str(k).casefold() for k in manifest}
         while symbol.casefold() in occupied or (directory / f'{userdata._slug(symbol)}.csv').exists():
@@ -157,11 +167,21 @@ def _commit(stage, spec, userdata, rows, first, last):
             symbol = f'{base}_{serial}'
         destination = directory / f'{userdata._slug(symbol)}.csv'
         entry = {'symbol': symbol, 'name': spec['name'], 'kind': spec['kind'], 'folder': spec['folder'],
-                 'columns': ['value'] if spec['kind'] == 'series' else [], 'file': destination.name, 'ext': '.csv',
+                 'columns': spec.get('columns', ['value'] if spec['kind'] == 'series' else []), 'file': destination.name, 'ext': '.csv',
                  'timeframe': spec['timeframe'], 'rows': rows,
-                 'first_ts': int(first.timestamp()), 'last_ts': int(last.timestamp()),
-                 'imported_at': int(time.time()), 'source': 'lse-import',
+                 'first_ts': int(first.timestamp()) if first is not None else None,
+                 'last_ts': int(last.timestamp()) if last is not None else None,
+                 'imported_at': int(time.time()), 'source': spec.get('source', 'lse-import'),
                  'source_dataset': spec['dataset'], 'source_symbol': spec['symbol']}
+        if spec.get('product'):
+            entry['source_product'] = spec['product']
+            entry['requested_start'] = spec['start'].isoformat() if spec['start'] is not None else None
+            entry['requested_end'] = spec['end'].isoformat() if spec['end'] is not None else None
+            entry['requested_end_inclusive'] = spec['end'] is not None and not isinstance(spec['end'], datetime)
+        if spec.get('source') == 'databento-import' and spec.get('schema'):
+            entry['source_schema'] = spec['schema']
+        if 'quoted_cost_usd' in spec:
+            entry['quoted_cost_usd'] = spec['quoted_cost_usd']
         manifest[symbol] = entry
         fd, name = tempfile.mkstemp(prefix='.lse-manifest-', suffix='.tmp', dir=directory)
         manifest_tmp = Path(name)
@@ -181,7 +201,7 @@ def _commit(stage, spec, userdata, rows, first, last):
             raise
         finally:
             manifest_tmp.unlink(missing_ok=True)
-        return entry, destination.stat().st_size
+        return {**entry, 'download_url': '/api/data/' + quote(symbol, safe='') + '/download'}, destination.stat().st_size
 
 
 def download(client, spec, userdata, job, *, sleep=time.sleep, monotonic=time.monotonic):
@@ -198,6 +218,8 @@ def download(client, spec, userdata, job, *, sleep=time.sleep, monotonic=time.mo
             writer.writerow(['ts', 'open', 'high', 'low', 'close', 'volume'] if spec['kind'] == 'ohlcv' else ['time', 'value'])
             while True:
                 sleep(max(0.0, next_call - monotonic()))
+                if spec.get("check_current"):
+                    spec["check_current"]()
                 params = {'dataset': spec['dataset'], 'start': _iso(cursor), 'end': _iso(spec['end']),
                           'order': 'asc', 'limit': spec['row_cap']}
                 next_call = monotonic() + spec['interval']
@@ -249,7 +271,7 @@ def download(client, spec, userdata, job, *, sleep=time.sleep, monotonic=time.mo
         stage.unlink(missing_ok=True)
 
 
-def submit(client, body, userdata, jobs):
+def submit(client, body, userdata, jobs, *, prepare_spec=None, run_download=None, close=None):
     """Keep the existing asynchronous job API used by the modal and tool."""
     global _active
     with _jobs_lock:
@@ -257,7 +279,7 @@ def submit(client, body, userdata, jobs):
             raise ImportProblem('An LSE import is already running. Wait for it to finish.', 409)
         _active = True
     try:
-        spec = prepare(client, body, userdata)
+        spec = (prepare_spec or prepare)(client, body, userdata)
     except BaseException:
         with _jobs_lock:
             _active = False
@@ -269,13 +291,18 @@ def submit(client, body, userdata, jobs):
     def run():
         global _active
         try:
-            download(client, spec, userdata, job)
+            (run_download or download)(client, spec, userdata, job)
         except Exception as exc:
+            detail = {'error_detail': exc.detail} if getattr(exc, 'detail', None) is not None else {}
             job.update(status='failed', error=str(getattr(exc, 'message', None) or exc)[:300],
-                       error_status=getattr(exc, 'status', None))
+                       error_status=getattr(exc, 'status', None), **detail)
         finally:
-            with _jobs_lock:
-                _active = False
+            try:
+                if close is not None:
+                    close()
+            finally:
+                with _jobs_lock:
+                    _active = False
     try:
         threading.Thread(target=run, daemon=True, name=f'lse-databank-{job_id}').start()
     except BaseException:

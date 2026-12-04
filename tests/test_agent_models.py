@@ -353,8 +353,8 @@ def test_route_says_when_the_cli_itself_is_behind(rail):
     codex = rail.get("/api/ai/models", params={"agent": "codex"}).json()
     assert codex["cli"] == {"name": "Codex", "installed": "0.144.6", "latest": "0.169.0",
                             "outdated": True, "update": "codex update",
-                            # never chosen, nothing tried, no update running
-                            "auto": None, "tried": "", "updating": False}
+                            # never chosen (reads as on), nothing tried, no update running
+                            "auto": True, "tried": "", "updating": False}
     claude = rail.get("/api/ai/models", params={"agent": "claude"}).json()
     assert claude["cli"]["installed"] == "2.1.218" and claude["cli"]["outdated"] is False
 
@@ -437,7 +437,7 @@ def test_update_that_changes_nothing_or_fails_says_so():
         (0, "codex-cli 0.144.6", ""), (1, "", "npm error code EPERM\nnpm error operation not permitted"),
         (0, "codex-cli 0.144.6", "")], []))
     assert not failed["ok"] and not failed["changed"] and failed["after"] == "0.144.6"
-    assert failed["error"] == "npm error operation not permitted"
+    assert failed["error"] == "no permission to write where it is installed (npm error operation not permitted)"
 
     slow = am.update_cli("codex", ["codex"], run=_runner([
         (0, "codex-cli 0.144.6", ""), subprocess.TimeoutExpired("codex", 300)], []))
@@ -496,12 +496,14 @@ tr -d '\\n' < "{DATA / 'claude_code_2.1.326_initialize.json'}"; echo
 
 
 @posix_only
-def test_nothing_is_updated_before_the_user_has_chosen(updatable):
-    assert updatable.cli("codex")["outdated"] is True and updatable.cli("codex")["auto"] is None
-    r = updatable.post("/api/ai/update", json={"agent": "codex"})          # the page's own, unasked
-    assert r.status_code == 403
-    assert updatable.updates() == [] and updatable.versions["codex"].read_text().strip() == "0.144.6"
-    assert not updatable.chosen()
+def test_a_cli_whose_setting_was_never_chosen_is_kept_current(updatable):
+    """A fresh profile enables automatic CLI updates."""
+    assert updatable.cli("codex")["outdated"] is True and updatable.cli("codex")["auto"] is True
+    assert updatable.cli("claude")["auto"] is True
+    r = updatable.post("/api/ai/update", json={"agent": "codex"}).json()   # the page's own, unasked
+    assert r["ok"] and r["changed"] and r["before"] == "0.144.6" and r["after"] == "0.169.0"
+    assert updatable.updates() == ["codex"]
+    assert not updatable.chosen()                                          # nothing written for the user
 
 
 @posix_only
@@ -512,7 +514,7 @@ def test_the_users_own_update_updates_and_turns_on_keeping_it_current(updatable)
     assert updatable.chosen() == {"codex": True}                          # this CLI only, not Claude's
     after = updatable.cli("codex")                                         # the list was asked again
     assert after["installed"] == "0.169.0" and after["outdated"] is False and after["auto"] is True
-    assert updatable.cli("claude")["auto"] is None
+    assert updatable.cli("claude")["auto"] is True                         # never chosen: on
 
     # From then on the page may update it by itself.
     updatable.versions["codex"].write_text("0.150.0\n")
@@ -525,12 +527,26 @@ def test_the_users_own_update_updates_and_turns_on_keeping_it_current(updatable)
 def test_a_failed_update_leaves_the_cli_and_is_not_tried_again_by_itself(updatable):
     updatable.broken.write_text("x")
     r = updatable.post("/api/ai/update", json={"agent": "codex", "asked": True}).json()
-    assert r["ok"] is False and r["changed"] is False and r["error"] == "npm error code EPERM"
+    assert r["ok"] is False and r["changed"] is False and r["error"] == "no permission to write where it is installed (npm error code EPERM)"
     assert r["after"] == "0.144.6" and updatable.versions["codex"].read_text().strip() == "0.144.6"
     assert not updatable.chosen()                                          # a failed update turns nothing on
     cli = updatable.cli("codex")
     assert cli["outdated"] is True and cli["tried"] == "0.169.0"           # the page will not retry 0.169.0
     assert updatable.get("/api/ai/models", params={"agent": "codex"}).json()["ok"]   # it still lists its models
+
+
+@posix_only
+def test_a_version_an_update_did_not_reach_is_remembered_after_a_restart(updatable):
+    """With updates on by default, a CLI its own updater cannot move (winget, Homebrew, an administrator's freeze)
+    was tried again, and said "already the newest", at every launch."""
+    updatable.broken.write_text("x")
+    assert updatable.post("/api/ai/update", json={"agent": "codex"}).json()["ok"] is False
+    restarted = TestClient(create_app(), base_url="http://127.0.0.1")      # the same settings folder
+    cli = restarted.get("/api/ai/models", params={"agent": "codex"}).json()["cli"]
+    assert cli["outdated"] is True and cli["tried"] == "0.169.0"           # the page will not try 0.169.0 again
+    updatable.broken.unlink()
+    assert restarted.post("/api/ai/update", json={"agent": "codex", "asked": True}).json()["ok"]
+    assert restarted.get("/api/ai/models", params={"agent": "codex"}).json()["cli"]["tried"] == ""
 
 
 @posix_only
@@ -585,3 +601,20 @@ def test_update_routes_are_refused_from_elsewhere(updatable, tmp_path, monkeypat
     hosted = TestClient(create_app(), base_url="http://127.0.0.1")
     assert hosted.post("/api/ai/update", json={"agent": "codex", "asked": True}).status_code == 403
     assert hosted.post("/api/ai/auto-update", json={"agent": "codex", "enabled": True}).status_code == 403
+
+
+def test_a_failed_update_names_the_download_when_that_is_what_failed():
+    failed = am.update_cli("codex", ["codex"], run=_runner([
+        (0, "codex-cli 0.169.0", ""),
+        (1, "", "npm error code ECONNREFUSED\nnpm error network request failed\nError: `npm install -g @openai/codex` failed"),
+        (0, "codex-cli 0.169.0", "")], []))
+    assert failed["error"] == "the download could not be reached (Error: `npm install -g @openai/codex` failed)"
+
+
+def test_install_asks_npm_for_the_newest_release_by_name():
+    """Without @latest npm picks the newest release whose `engines` accept the machine's Node: Claude Code 2.1.197 on
+    Node 18 or 20 (2026-12-04), 139 releases behind, though the program it installs needs no Node."""
+    from pathlib import Path
+    server = (Path(am.__file__).parent / "server.py").read_text(encoding="utf-8")
+    assert '"install_argv": ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"]' in server
+    assert '"install_argv": ["npm", "install", "-g", "@openai/codex@latest"]' in server

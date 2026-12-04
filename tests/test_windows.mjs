@@ -34,7 +34,7 @@ function world() {
   };
   w.window = (name, visible) => {
     const c = {
-      name, visible, paints: [], state: { provider: 'lse', symbol: 'CHARTED', prices: {}, quotes: {}, priceTimes: {} },
+      name, visible, paints: [], state: { provider: 'lse', lseConfigured: true, symbol: 'CHARTED', prices: {}, quotes: {}, priceTimes: {} },
       document: { hidden: false, querySelectorAll: () => [] }, performance: { now: () => now },
       Date: { now: () => now }, statusEl: { textContent: '' },
       visibleWatchSymbols() { return c.visible; }, $: () => c.statusEl, status(v) { c.statusEl.textContent = v; },

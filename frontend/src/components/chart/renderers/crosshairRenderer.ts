@@ -11,6 +11,8 @@
 // ============================================================================
 
 import { type Candle, CANDLE_GAP_RATIO } from '../core/types';
+import { fitLegendRow, LEGEND_CONTROLS_GAP, LEGEND_CONTROLS_WIDTH } from './legendFit';
+import { customOverlayLabels } from './legendLabel';
 
 // Relative-luminance based contrast picker: given a hex bg color, returns
 // '#000000' or '#ffffff' so label text stays legible over any user choice.
@@ -726,7 +728,7 @@ function renderInfoLegend(
 
   let currentX = ohlcX;
   // Short labels on mobile (O: H: L: C:), full word labels on desktop (Open: High: Low: Close:)
-  const items: { label: string; value: string; color: string }[] = isMobileScreen
+  let items: { label: string; value: string; color: string }[] = isMobileScreen
     ? [
       { label: 'O:', value: formatPrice(candle.open), color: colors.text },
       { label: 'H:', value: formatPrice(candle.high), color: colors.text },
@@ -757,9 +759,9 @@ function renderInfoLegend(
   // Mobile: no space between label and value (e.g. "O:66,833.76"),
   // no gap after label, minimal gap between items. Saves ~40px total.
   // Desktop: space after label, generous gap between items for readability.
-  const labelSuffix = isMobileScreen ? '' : ' ';
-  const labelGap = isMobileScreen ? 0 : 2;
-  const valueGap = isMobileScreen ? 3 : 14;
+  let labelSuffix = isMobileScreen ? '' : ' ';
+  let labelGap = isMobileScreen ? 0 : 2;
+  let valueGap = isMobileScreen ? 3 : 14;
 
   // Single row on all screen sizes. On mobile, measure first and scale
   // the font down if the OHLC text + chevron would overflow into the price axis.
@@ -778,6 +780,31 @@ function renderInfoLegend(
       // Scale font proportionally, minimum 7px for readability
       const scaled = Math.max(7, Math.floor(9 * (maxOhlcW / totalW)));
       actualFont = `${scaled}px "SF Mono", "Cascadia Code", Consolas, monospace`;
+    }
+  } else {
+    // A desktop plot narrower than the row (the chart beside the trade ticket
+    // in a 1280-wide window): the row ran on over the price axis and its
+    // buttons, which follow its end, were placed outside the chart. The row
+    // is drawn compact there, and smaller if it must be, so that it and its
+    // buttons end inside the plot (legendFit.ts). A row that fits is as before.
+    const compact = items.map((item) => ({ ...item, label: item.label[0] + ':' }));
+    const compactValueGap = 8;
+    const face = '"SF Mono", "Cascadia Code", Consolas, monospace';
+    const widthAt = (isCompact: boolean, px: number) => {
+      ctx.font = `${px}px ${face}`;
+      const suffix = isCompact ? '' : labelSuffix;
+      const afterLabel = isCompact ? 0 : labelGap;
+      const afterValue = isCompact ? compactValueGap : valueGap;
+      return (isCompact ? compact : items).reduce((w, item) =>
+        w + ctx.measureText(item.label + suffix).width + afterLabel + ctx.measureText(item.value).width + afterValue, ohlcX);
+    };
+    const fit = fitLegendRow(widthAt, chartW - LEGEND_CONTROLS_GAP - LEGEND_CONTROLS_WIDTH, 13, 8);
+    if (fit.compact) {
+      items = compact;
+      labelSuffix = '';
+      labelGap = 0;
+      valueGap = compactValueGap;
+      actualFont = `${fit.fontPx}px ${face}`;
     }
   }
   ctx.font = actualFont;
@@ -817,19 +844,8 @@ function renderInfoLegend(
     ctx.stroke();
   }
 
-  // Helper: skip indicator label when the indicator was auto-registered
-  // by an enabled Brue strategy (sourceScriptId is set and the owning
-  // script is currently on). Mirrors the MA filter below; keeps the
-  // indicator's chart line drawing while suppressing its standalone
-  // legend text so it nests under the strategy row.
-  const isOwnedByActiveScript = (key: 'bollinger' | 'vwap'): boolean => {
-    const owner = (indicators as any)?.[key]?.sourceScriptId;
-    if (!owner) return false;
-    return !!((indicators as any)?.customBrueScripts?.[owner]?.enabled);
-  };
-
   // Draw Bollinger Bands values below OHLC if enabled
-  if (indicatorData?.bollinger && indicators?.bollinger?.enabled && !isOwnedByActiveScript('bollinger')) {
+  if (indicatorData?.bollinger && indicators?.bollinger?.enabled) {
     const bbY = ohlcBottomY;
     const bbIdx = activeCandleIndex;
     if (bbIdx >= 0 && bbIdx < indicatorData.bollinger.upper.length) {
@@ -883,20 +899,7 @@ function renderInfoLegend(
       ctx.font = indicatorFont;
       // Detect dark mode once for the MA label loop below
       const _isDarkForMA = document.documentElement.classList.contains('dark');
-      // Auto-registered MAs (the ema()/sma()/etc calls inside a Brue
-      // strategy that get materialised as real chart indicators) carry
-      // sourceScriptId on their MAConfig. When the owning script's row
-      // is currently on the legend (customBrueScripts[id].enabled), skip
-      // the MA's standalone "EMA 9 close ..." text; the user thinks of
-      // them as part of the strategy, not as separate indicators. The
-      // line itself still draws on the chart; only its top-level legend
-      // text is suppressed. Disabling the script via Eye/Trash flips
-      // enabled=false and the standalone text reappears.
-      const maLines: { sourceScriptId?: string }[] = (indicators?.movingAverages?.lines as any) ?? [];
-      const customBrueScripts: Record<string, { enabled?: boolean }> = (indicators as any)?.customBrueScripts ?? {};
       indicatorData.movingAverages.forEach((ma: { data: number[]; color: string; name: string }, idx: number) => {
-        const ownerScript = maLines[idx]?.sourceScriptId;
-        if (ownerScript && customBrueScripts[ownerScript]?.enabled) return;
         if (maIdx < ma.data.length) {
           const maValue = ma.data[maIdx];
           const maText = !isNaN(maValue) && isFinite(maValue) ? formatPrice(maValue) : '--';
@@ -926,12 +929,12 @@ function renderInfoLegend(
   // Tighter line spacing on mobile to match the smaller 9px indicator font.
   const indicatorLineH = isMobileScreen ? 14 : 19;
   let currentIndicatorY = ohlcBottomY;
-  if (indicatorData?.bollinger && indicators?.bollinger?.enabled && !isOwnedByActiveScript('bollinger')) currentIndicatorY += indicatorLineH;
+  if (indicatorData?.bollinger && indicators?.bollinger?.enabled) currentIndicatorY += indicatorLineH;
   // Each MA occupies its own line, so advance by the number of MA lines rendered
   if (maLineCount > 0) currentIndicatorY += indicatorLineH * maLineCount;
 
   // Draw VWAP value below BB/MA if enabled
-  if (indicatorData?.vwap && indicators?.vwap?.enabled && !isOwnedByActiveScript('vwap')) {
+  if (indicatorData?.vwap && indicators?.vwap?.enabled) {
     const vwapIdx = activeCandleIndex;
     if (vwapIdx >= 0 && vwapIdx < indicatorData.vwap.length) {
       const vwapValue = indicatorData.vwap[vwapIdx];
@@ -1270,94 +1273,15 @@ function renderInfoLegend(
       key: 'fractals', enabled: !!(indicatorData?.fractals && indicators?.fractals?.enabled), segments: () =>
         [{ text: 'Fractals', color: '#22c55e' }]
     },
-    // Custom overlay indicators (formula + Brue). Two paths:
-    //
-    // 1) Brue plots are GROUPED BY SCRIPT. A `strategy("EMA Crossover", ...)`
-    //    that emits two plots (Fast EMA + Slow EMA) gets ONE legend row
-    //    showing "EMA Crossover" with both values inline. Per-plot rows
-    //    were noisy and didn't match the user's mental model; the script
-    //    is the indicator, not each individual line. Hit-test and toolbar
-    //    use `script-${scriptId}` as the selection key to match.
-    //
-    // 2) Formula plots stay per-entry (one row per plot); they have no
-    //    parent script to group under.
-    //
-    // safeIdx clamps to data.length-1 because brueRenderData (editor's
-    // last-Run output) can lag the live candle stream by a few bars.
-    ...(() => {
-      // Stricter filter than `data?.length > 0`: a plot with length but
-      // every value NaN draws no visible line. Letting it through here
-      // produces a legend label with nothing on the chart, which the user
-      // perceives as "the writing stays after I close" because the actual
-      // plots vanished but the label persisted from a stale all-NaN array.
-      // Require at least one finite value so legend visibility tracks
-      // line visibility 1:1.
-      const hasAnyVisibleValue = (data: any) => {
-        if (!Array.isArray(data) || data.length === 0) return false;
-        for (let i = 0; i < data.length; i++) {
-          const v = data[i];
-          if (typeof v === 'number' && !isNaN(v) && isFinite(v)) return true;
-        }
-        return false;
-      };
-      const all = (indicatorData?.customIndicators || []).filter((ci: any) => ci.display === 'overlay' && hasAnyVisibleValue(ci.data));
-      const brueByScript = new Map<string, any[]>();
-      const formula: any[] = [];
-      for (const ci of all) {
-        const isBrue = typeof ci.expression === 'string' && ci.expression.startsWith('brue:') && ci.scriptId;
-        if (isBrue) {
-          if (!brueByScript.has(ci.scriptId)) brueByScript.set(ci.scriptId, []);
-          brueByScript.get(ci.scriptId)!.push(ci);
-        } else {
-          formula.push(ci);
-        }
-      }
-
-      const formulaRows = formula.map((ci: any) => ({
-        key: `custom_overlay_${ci.id}`,
-        enabled: true,
-        segments: () => {
-          const safeIdx = Math.min(iIdx, ci.data.length - 1);
-          return [{ text: `${ci.name}: ${_fmtP(ci.data[safeIdx] ?? NaN)}`, color: ci.color || '#f59e0b' }];
-        }
-      }));
-
-      const brueRows = Array.from(brueByScript.entries()).map(([scriptId, plots]) => ({
-        key: `script_${scriptId}`,
-        enabled: true,
-        segments: () => {
-          // Script-level title only, no per-plot values. The user wants
-          // the legend to read like a clean strategy name (e.g.
-          // "EMA Crossover"), not a noisy "name + value1 + value2 + ..."
-          // breakdown. Per-plot values are still visible on the chart
-          // (the lines themselves) and via the crosshair tooltip.
-          const scriptName = (indicators?.customBrueScripts as any)?.[scriptId]?.name || plots[0].name || 'Brue script';
-          return [{ text: scriptName, color: plots[0].color || '#f59e0b' }];
-        }
-      }));
-
-      // Shape-only Brue scripts: a strategy that emits only shape()/label()/
-      // bgcolor()/hline()/etc and no plot() never lands in customIndicators,
-      // so brueByScript above misses it and the legend has nothing to print.
-      // Surface a row from customBrueScripts for any enabled entry not already
-      // grouped above so the canvas-painted arrows/labels still get a named,
-      // clickable legend entry the user can hide/remove via the toolbar.
-      const allBrueScripts: Record<string, any> = (indicators as any)?.customBrueScripts || {};
-      const shapeOnlyBrueRows = Object.entries(allBrueScripts)
-        .filter(([sid, entry]: any) => entry?.enabled && !brueByScript.has(sid))
-        .map(([sid, entry]: any) => ({
-          key: `script_${sid}`,
-          enabled: true,
-          segments: () => {
-            const scriptName = entry?.name || 'Brue script';
-            // Neutral slate: no plot color to inherit from. Stays on-brand
-            // (no neon green) and reads as a label rather than a price line.
-            return [{ text: scriptName, color: '#94a3b8' }];
-          },
-        }));
-
-      return [...formulaRows, ...brueRows, ...shapeOnlyBrueRows];
-    })(),
+    // Custom overlay indicators (engine, script and formula entries): one row per entry. Which entries have a row,
+    // what it says and in which colour is legendLabel.ts: a Pine Script study always has one (by its name alone when
+    // it plots no line, as a script that draws only a table), and a name is written in a colour that can be read on
+    // this chart's background.
+    ...customOverlayLabels(indicatorData?.customIndicators, iIdx, _fmtP, colors.background, colors.text).map((label) => ({
+      key: label.key,
+      enabled: true,
+      segments: () => [{ text: label.text, color: label.color }],
+    })),
   ];
 
   // Draw all overlay labels with uniform rendering

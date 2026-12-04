@@ -54,15 +54,17 @@ async function readSection<T>(section: Section): Promise<T | null> {
   }
 }
 
-async function writeSection<T>(section: Section, value: T): Promise<T> {
+async function writeSection<T>(section: Section, value: T, checked = false): Promise<T> {
   cache.set(section, value);
   try {
-    await fetch(`/api/workspace/${section}`, {
+    const res = await fetch(`/api/workspace/${section}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(value),
     });
-  } catch {
+    if (checked && !res.ok) throw new Error('Could not save chart settings');
+  } catch (error) {
+    if (checked) { cache.delete(section); throw error; }
     // Persistence failure must never break the interaction in progress; the
     // in-memory value stays correct for this session.
   }
@@ -169,10 +171,10 @@ export const api = {
     return all[key] || null;
   },
 
-  async setIndicators(key: string, config: any) {
+  async setIndicators(key: string, config: any, checked = false) {
     const all = (await readSection<Record<string, any>>('indicators')) || {};
     all[key] = config;
-    await writeSection('indicators', all);
+    await writeSection('indicators', all, checked);
     return config;
   },
 
@@ -366,10 +368,6 @@ export const api = {
     }
   },
 
-  // Brue strategy scripts are a website-account feature; the terminal's
-  // indicator editor manages local scripts through its own endpoints.
-  async getBrueScripts() { return [] as any[]; },
-
   // ── manual-backtest sessions ─────────────────────────────────────────────
   // Upstream these rows live server-side per user. Locally they are a
   // workspace section, so saved replays survive reinstalls with the rest of
@@ -420,7 +418,7 @@ export const api = {
   async getNewsArticles(_options?: Record<string, any>) { return []; },
   async getCotData(_options?: Record<string, any>) { return []; },
   async getSectorSentiment() { return []; },
-  async getOptionsPredictedPrice(_underlying: string) { return []; },
+  async getOptionsPredictedPrice(_underlying: string) { return null; },
 };
 
 // Generic local GET helper. Kept because the ported code imports it alongside
@@ -437,3 +435,5 @@ export async function apiGet<T = any>(
   if (!res.ok) throw new Error(`local API error: ${res.status}`);
   return res.json() as Promise<T>;
 }
+
+export type SmartSearchResult = Awaited<ReturnType<typeof api.smartSearch>>[number];

@@ -1,0 +1,7 @@
+//@version=6
+indicator("OBV with Trend Line", overlay = false)
+// On-balance volume, begun at the first bar's own volume.
+var float obv = na
+obv := bar_index == 0 ? nz(volume) : close > close[1] ? obv[1] + nz(volume) : close < close[1] ? obv[1] - nz(volume) : obv[1]
+plot(obv, "obv", color = #38bdf8, linewidth = 2)
+plot(ta.ema(obv, 21), "signal", color = #fbbf24, linewidth = 2)

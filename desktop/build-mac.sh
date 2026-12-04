@@ -5,12 +5,8 @@
 # paths are script-relative. Prereqs once: Xcode Command Line Tools
 # (xcode-select --install), python3 3.10+, node 20+.
 #
-# The brue SIBLING CLONE IS REQUIRED next to this repo:
-#   <parent>/lse-terminal  <parent>/brue
-# It holds the Brue language and Brue Connect, the broker kit the app
-# bundles. It is installed FIRST so pip sees the brue-language dependency
-# satisfied by that checkout, and the app bundles its Brue Connect rather
-# than a copy from PyPI.
+# Brue Connect, the broker kit the app bundles, is the brueconnect folder
+# of this repository; nothing else is cloned.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,17 +19,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-for sib in brue; do
-  if [ ! -f "$ROOT/../$sib/pyproject.toml" ]; then
-    echo "missing sibling clone ../$sib; clone it next to lse-terminal first" >&2
-    exit 1
-  fi
-done
-
 echo "== python venv"
 # Check the interpreter BEFORE building a venv from it. A stock Mac resolves
-# python3 to the Command Line Tools shim, which is 3.9; this project and
-# brue both declare requires-python >= 3.10, so a venv built on the
+# python3 to the Command Line Tools shim, which is 3.9; this project
+# declares requires-python >= 3.10, so a venv built on the
 # shim fails several steps later inside pip with a message that says nothing
 # about which python was wrong. PYTHON=/path/to/python3 overrides.
 PY="${PYTHON:-python3}"
@@ -53,16 +42,36 @@ if [ ! -x "$VENV/bin/python" ]; then
   "$PY" -m venv "$VENV"
 fi
 "$VENV/bin/pip" install --quiet --upgrade pip
-# An earlier build installed a separate brue-connect here; left in a reused
-# venv it is imported (and bundled) before the Brue Connect inside ../brue.
-"$VENV/bin/pip" uninstall --quiet -y brue-connect >/dev/null 2>&1 || true
-"$VENV/bin/pip" install --quiet -e "$ROOT/../brue"
+# An earlier build installed Brue Connect into this venv from somewhere else
+# (a separate brue-connect, or brue-language, which carried it); left in a
+# reused venv that copy is imported (and bundled) before this repository's.
+"$VENV/bin/pip" uninstall --quiet -y brue-connect brue-language >/dev/null 2>&1 || true
+"$VENV/bin/pip" install --quiet -e "$ROOT" pyinstaller
+# Freeze the same SDK as the Windows app. The index wheel has the same
+# version number but predates the futures catalogue correction.
+export PYTHONPATH="$DESK/vendor/lse_data_0_14${PYTHONPATH:+:$PYTHONPATH}"
+"$VENV/bin/python" - "$DESK" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import lse
+
+desktop = Path(sys.argv[1]).resolve()
+contract = json.loads((desktop / "release/0.1.13/build-contract.json").read_text())
+sdk = Path(lse.__file__).resolve().parent
+if sdk != desktop / "vendor/lse_data_0_14/lse" or lse.__version__ != contract["sdk_version"]:
+    sys.exit("The Mac build must use the release's retained LSE Data SDK.")
+for name, expected in contract["sdk"].items():
+    if hashlib.sha256((sdk / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest() != expected:
+        sys.exit(f"Unexpected SDK source in the Mac build: {name}")
+PY
 KIT="$("$VENV/bin/python" -c 'import brueconnect, os; print(os.path.realpath(os.path.dirname(brueconnect.__file__)))')"
-if [ "$KIT" != "$(cd "$ROOT/../brue/brueconnect" && pwd -P)" ]; then
-  echo "brueconnect resolves to $KIT, not ../brue/brueconnect; remove the old copy from $VENV first" >&2
+if [ "$KIT" != "$(cd "$ROOT/brueconnect" && pwd -P)" ]; then
+  echo "brueconnect resolves to $KIT, not this repository's brueconnect; remove the old copy from $VENV first" >&2
   exit 1
 fi
-"$VENV/bin/pip" install --quiet -e "$ROOT" pyinstaller
 
 echo "== frozen sidecar (PyInstaller onedir)"
 # --clean AND a deleted workpath: a plain rebuild reuses the cached Analysis
@@ -97,7 +106,7 @@ echo "smoke OK"
 
 echo "== electron app (dmg + zip)"
 cd "$DESK"
-npm install
+npm ci --no-audit --no-fund
 # Release channel. LSE_CHANNEL=demo builds LSE DEMO TERMINAL, a separate app
 # (own name, bundle id, updater cache and config folder) that installs next
 # to the public LSE Terminal and updates from the private shelf's demo/
@@ -193,10 +202,10 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID 
   export APPLE_API_ISSUER="$ISSUER_ID"
   if [ ! -f "$APPLE_API_KEY" ]; then echo "notary key $APPLE_API_KEY missing" >&2; exit 1; fi
   echo "   signing with Developer ID and notarizing (team T9GM7MY6B8)"
-  npx electron-builder --mac ${EB_ARGS[@]+"${EB_ARGS[@]}"}
+  npx --no-install electron-builder --publish never --mac ${EB_ARGS[@]+"${EB_ARGS[@]}"}
 else
   echo "   no Developer ID identity + notary key on this Mac: unsigned build"
-  CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac ${EB_ARGS[@]+"${EB_ARGS[@]}"}
+  CSC_IDENTITY_AUTO_DISCOVERY=false npx --no-install electron-builder --publish never --mac ${EB_ARGS[@]+"${EB_ARGS[@]}"}
 fi
 # Say the architecture out loud. The frozen sidecar is a native Mach-O and
 # PyInstaller cannot produce a universal one, so this dmg runs ONLY on Macs

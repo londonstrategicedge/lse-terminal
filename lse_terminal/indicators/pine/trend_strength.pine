@@ -1,0 +1,17 @@
+//@version=6
+indicator("Trend Strength", overlay = false)
+// Wilder's ADX with its two direction lines, the first bar counted with its own range.
+len = 14
+tr0 = bar_index == 0 ? high - low : math.max(high - low, math.abs(high - close[1]), math.abs(low - close[1]))
+up = high - high[1]
+down = low[1] - low
+plusDM = bar_index == 0 ? 0.0 : up > down and up > 0 ? up : 0.0
+minusDM = bar_index == 0 ? 0.0 : down > up and down > 0 ? down : 0.0
+str = ta.rma(tr0, len)
+plusDI = str == 0 ? na : 100 * ta.rma(plusDM, len) / str
+minusDI = str == 0 ? na : 100 * ta.rma(minusDM, len) / str
+dx = na(plusDI) ? na : plusDI + minusDI == 0 ? 0.0 : 100 * math.abs(plusDI - minusDI) / (plusDI + minusDI)
+plot(ta.rma(dx, len), "adx", color = #38bdf8, linewidth = 2)
+plot(plusDI, "+di", color = #fbbf24, linewidth = 2)
+plot(minusDI, "-di", color = #c084fc, linewidth = 2)
+hline(25, "Trend", color = color.gray, linestyle = hline.style_dashed)
