@@ -1,5 +1,6 @@
 """Desktop model connections. Managed messages use the Backtesting IDE's account and runner."""
 import asyncio
+import contextvars
 from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from . import lse_mcp
 from .approve_bridge import CAPABILITY_TOOLS
 from .config import config_dir, get_lse_api_key
 from .model_authoring import AUTHOR_PROMPT, StrategyStream, authoring_requested
@@ -29,7 +31,20 @@ MANAGED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}")
 _RESERVED_MODEL_IDS = {"lse", "claude", "codex"}
 _CONNECTION_SALT = os.urandom(32)
 STRATEGIES = dict(STARTERS)
-READ_TOOLS = {"list_datasets", "get_candles", "get_economics", "read_guide", "get_positions", "get_fills"}
+READ_TOOLS = {"list_datasets", "get_candles", "get_economics", "read_guide", "get_positions", "get_fills",
+              # since 2026-12-08: London Strategic Edge's own data server (engine/lse_mcp.py) and the person's skills
+              "lse_data", "list_skills", "read_skill"}
+# What a model may do on this computer besides reading: download history into the person's own library, and
+# keep a skill (a text file in their workspace, which the page says was saved). Since 2026-12-10 also what the
+# person added and the Terminal's own actions: they read freely, and an acting call of theirs waits for the person's
+# Allow on a card in the chat (engine/terminal_actions.py, the contract).
+ACT_TOOLS = {"import_lse_data", "save_skill", "my_tools", "terminal"}
+# The Terminal's own tools an LSE-credit model may call. The service's tools run on its box; these run here, and
+# the engine posts what they answered back into the turn that asked (stream_ide). The service takes eight: these
+# are all eight (terminal is declared only while it has an action), so a later tool lives inside my_tools or terminal.
+CLIENT_TOOLS = ("import_lse_data", "list_datasets", "lse_data", "list_skills", "read_skill", "save_skill",
+                "my_tools", "terminal")
+CLIENT_RESULT_CHARS = 150_000
 BACKTEST = {"type": "function", "function": {"name": "backtest_strategy",
     "description": "Backtest a built-in strategy on local imported candles or the demo feed.",
     "parameters": {"type": "object", "properties": {
@@ -39,7 +54,12 @@ BACKTEST = {"type": "function", "function": {"name": "backtest_strategy",
         "required": ["strategy", "provider", "symbol", "timeframe"]}}}
 LOCAL_PROMPT = ("You are the research assistant in LSE Terminal. Use the tools for market figures. "
                 "Name the data source and timeframe when reporting a backtest. A drafted strategy "
-                "that has not been run must be described as untested.")
+                "that has not been run must be described as untested. When the person asks for data "
+                "(to pull, download, import or save it), download it with import_lse_data and say what "
+                "was saved: do not ask them to confirm and do not send them to a form. For a price, a company's "
+                "figures, earnings, the economic calendar or a yield, read it with lse_data. The person's saved "
+                "skills are in list_skills: when a request matches one, read_skill and follow it; when they ask "
+                "you to remember how to do something, save_skill.")
 
 
 @dataclass(frozen=True)
@@ -226,7 +246,9 @@ def store():
 
 
 def site():
-    domain = "lsedemo.com" if os.environ.get("LSE_TERMINAL_IDE_ENV", os.environ.get("LSE_TERMINAL_CHANNEL")) == "demo" else "londonstrategicedge.com"
+    # Production's site on every channel, the Demo's included (testers outside our addresses cannot reach the
+    # replica); a replica test chooses lsedemo.com itself with LSE_TERMINAL_IDE_ENV=demo.
+    domain = "lsedemo.com" if os.environ.get("LSE_TERMINAL_IDE_ENV") == "demo" else "londonstrategicedge.com"
     return "https://" + domain, "https://api." + domain + "/chatbot-api/terminal"
 
 
@@ -289,10 +311,42 @@ def managed_connection():
     return origin, endpoint, "paired" if token else None, {"Authorization": "Bearer " + token} if token else {}
 
 
+_revision_salts: dict = {}
+
+
+def _revision_salt() -> bytes:
+    """The key the account revision is made with, kept in the settings folder (0600, made
+    once), so the revision changes when the credential changes and not when the engine restarts. A salt made afresh
+    at each start made every open window's first message after a restart fail as "Your LSE account changed", which
+    was untrue. The file holds random bytes only; without a folder to keep it in, this run's own salt is used."""
+    try:
+        path = config_dir() / "connection-revision.salt"
+    except Exception:  # noqa: BLE001
+        return _CONNECTION_SALT
+    kept = _revision_salts.get(str(path))
+    if kept:
+        return kept
+    try:
+        salt = path.read_bytes()
+        if len(salt) != 32:
+            raise ValueError("not a salt")
+    except (OSError, ValueError):
+        salt = os.urandom(32)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(salt)
+        except OSError:
+            return _CONNECTION_SALT
+    _revision_salts[str(path)] = salt
+    return salt
+
+
 def connection_revision(origin, headers):
     # The version binds the issuer and credential without exposing either credential.
     identity = origin + "\0" + headers.get("Authorization", "")
-    return hmac.new(_CONNECTION_SALT, identity.encode(), hashlib.sha256).hexdigest()[:24]
+    return hmac.new(_revision_salt(), identity.encode(), hashlib.sha256).hexdigest()[:24]
 
 
 def checked_connection(revision):
@@ -381,7 +435,73 @@ async def managed_catalogue(endpoint):
     return list(models.values())
 
 
-async def stream_ide(payload, endpoint, headers):
+def client_specs():
+    """The Terminal's own tools as a managed turn declares them to the service."""
+    return [{"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}
+            for t in lse_mcp.menu(CAPABILITY_TOOLS) if t["name"] in CLIENT_TOOLS]
+
+
+def client_call(frame):
+    """A call the service hands to this Terminal, read from one frame of the answer's stream."""
+    if b'"client_tool"' not in frame:
+        return None
+    for line in frame.split(b"\n"):
+        if line.startswith(b"data: "):
+            try:
+                found = json.loads(line[6:])
+            except ValueError:
+                return None
+            if (isinstance(found, dict) and found.get("type") == "client_tool"
+                    and isinstance(found.get("id"), str) and isinstance(found.get("name"), str)):
+                return found
+    return None
+
+
+# The call a tool is being run for, as the model's turn names it: what a tool tells the page while it works (a
+# download's progress, its landing) is then put on that call's own card. Each call runs in a task of its own.
+CALL = contextvars.ContextVar("terminal_tool_call", default="")
+# Which door a tool is run for when no chat socket names it: "hosted" (a model on LSE credits) or "personal" (the
+# person's own model connection); "" is an outside program on /mcp. The Toolbox asks its Allow / Deny card by it.
+DOOR = contextvars.ContextVar("terminal_tool_door", default="")
+CARD_CHARS = 4_000          # what a personal model's tool card carries of the call and its answer (ToolCards)
+
+
+def card_value(value):
+    """What a card in the chat may carry of a call's arguments or answer: whole up to CARD_CHARS as JSON, else None."""
+    try:
+        return value if len(json.dumps(value, default=str)) <= CARD_CHARS else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def answer_call(call, execute, endpoint, headers):
+    """Run one of the Terminal's own tools for the model and post what it answered into the waiting turn."""
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    try:
+        if call["name"] not in CLIENT_TOOLS:
+            raise HTTPException(404, "This Terminal has no such tool.")
+        CALL.set(str(call["id"])[:80])
+        DOOR.set("hosted")
+        answered = await asyncio.to_thread(execute, call["name"], args)
+        if isinstance(answered, str):
+            answered = answered[:CLIENT_RESULT_CHARS]
+            try:
+                answered = json.loads(answered)
+            except ValueError:
+                pass
+        body = {"id": call["id"], "ok": True, "result": answered}
+    except HTTPException as exc:
+        body = {"id": call["id"], "ok": False, "error": str(exc.detail)[:2000]}
+    except Exception:
+        body = {"id": call["id"], "ok": False, "error": "The Terminal could not complete this tool call."}
+    try:
+        async with client(30) as http:
+            await http.post(endpoint + "/tool-result", headers=headers, json=body)
+    except httpx.HTTPError:
+        pass        # the turn's own wait ends it and tells the model nothing is known to have been done
+
+
+async def stream_ide(payload, endpoint, headers, execute=None):
     http = client(600)
     try:
         request = http.build_request("POST", endpoint + "/chat", headers=headers, json=payload)
@@ -396,12 +516,27 @@ async def stream_ide(payload, endpoint, headers):
         raise
 
     async def frames():
+        # The stream is passed on as it comes. Beside that, a call of one of the Terminal's own tools is
+        # carried out here while the service holds the turn open for its answer.
+        unread, calls = b"", set()
         try:
             async for data in response.aiter_bytes():
                 yield data
+                if execute is None:
+                    continue
+                unread += data
+                while b"\n\n" in unread:
+                    frame, unread = unread.split(b"\n\n", 1)
+                    call = client_call(frame)
+                    if call:
+                        task = asyncio.create_task(answer_call(call, execute, endpoint, headers))
+                        calls.add(task)
+                        task.add_done_callback(calls.discard)
         except httpx.HTTPError:
             yield event("error", message="The connection to LSE was interrupted.")
         finally:
+            for task in list(calls):
+                task.cancel()
             await response.aclose()
             await http.aclose()
     return StreamingResponse(frames(), media_type="text/event-stream")
@@ -513,7 +648,8 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                     args = json.loads(c["function"]["arguments"] or "{}")
                     if not isinstance(args, dict):
                         raise ValueError
-                    yield event("tool", id=c["id"], name=name)
+                    # The call and its answer ride on the card's events, as a hosted turn's do (ToolCards, toolbox.js).
+                    yield event("tool", id=c["id"], name=name, **({"args": args} if card_value(args) is not None else {}))
                     try:
                         result = await asyncio.to_thread(execute, name, args)
                         ok = not isinstance(result, dict) or "error" not in result
@@ -521,10 +657,10 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         result, ok = {"error": str(exc.detail)[:500]}, False
                     except Exception:
                         result, ok = {"error": "The terminal could not complete this tool call."}, False
-                    yield event("tool_result", id=c["id"], name=name, ok=ok)
+                    content = result if isinstance(result, str) else json.dumps(result, default=str)
+                    yield event("tool_result", id=c["id"], name=name, ok=ok, result=content[:CARD_CHARS])
                     if name == "backtest_strategy" and ok:
                         yield event("backtest", id=c["id"], result=result)
-                    content = result if isinstance(result, str) else json.dumps(result, default=str)
                     conversation.append({"role": "tool", "tool_call_id": c["id"], "content": content[:20000]})
     except HTTPException as exc:
         yield event("error", message=str(exc.detail))
@@ -534,7 +670,8 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
 
 def read_specs():
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-            "parameters": t["inputSchema"]}} for t in CAPABILITY_TOOLS if t["name"] in READ_TOOLS]
+            "parameters": t["inputSchema"]}} for t in lse_mcp.menu(CAPABILITY_TOOLS)
+            if t["name"] in READ_TOOLS | ACT_TOOLS]
 
 
 def stored_profile(profile_id):
@@ -718,16 +855,24 @@ def register(app, guard, json_object, run_tool, registry):
             if not any(row["id"] == model for row in await managed_catalogue(endpoint)):
                 raise HTTPException(404, "This model is unavailable on LSE. Refresh the model list or choose another model.")
             endpoint, headers = checked_connection(revision)
-            return await stream_ide({"model": model, "messages": messages, "context": context[:8000],
-                                     "mode": body.get("mode", "instant"), "task": body.get("task", "auto"),
-                                     "file": body.get("file")}, endpoint, headers)
+            payload = {"model": model, "messages": messages, "context": context[:8000],
+                       "mode": body.get("mode", "instant"), "task": body.get("task", "auto"),
+                       "file": body.get("file")}
+            if isinstance(body.get("dial"), str) and re.fullmatch(r"[a-z]{2,12}", body["dial"]):
+                payload["dial"] = body["dial"]      # how deep a task goes (a skill's `depth`): the service's own word
+            if payload["task"] == "chart":      # a chart turn is written by the model alone
+                return await stream_ide(payload, endpoint, headers)
+            payload["client_tools"] = client_specs()
+            return await stream_ide(payload, endpoint, headers,
+                                    execute=lambda name, args: run_tool(request, name, args))
         profile = stored_profile(model)
         if any(not isinstance(m, dict) or m.get("role") not in ("user", "assistant") or not isinstance(m.get("content"), str) for m in messages):
             raise HTTPException(400, "Invalid personal model conversation.")
         # A custom endpoint receives messages and explicitly advertised financial tools only.
         messages = [{"role": m["role"], "content": m["content"]} for m in messages]
         def execute(name, args):
-            if name in READ_TOOLS:
+            DOOR.set("personal")        # this call's own context (run in a thread of its own)
+            if name in READ_TOOLS or name in ACT_TOOLS:
                 return run_tool(request, name, args)
             strategy, provider = args.get("strategy"), args.get("provider")
             if name != "backtest_strategy" or strategy not in STRATEGIES or provider not in ("demo", "userdata"):

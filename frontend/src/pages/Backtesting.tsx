@@ -30,6 +30,7 @@ import PlacedOrderLines from "@/components/backtesting/PlacedOrderLines";
 import SlTpDragLines from "@/components/backtesting/SlTpDragLines";
 import { DrawingEditToolbar } from "@/components/chart/DrawingEditToolbar";
 import { useChartThemeColors } from "@/hooks/useChartThemeColors";
+import { controlsOn } from "@/components/chart/renderers/chartInk";
 import { format, parseISO, differenceInDays, subDays } from "date-fns";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -460,6 +461,12 @@ const Backtesting = () => {
 
   // Theme-aware chart colors - uses theme defaults unless user has saved custom layout
   const customColors = useChartThemeColors();
+  // What this page lays over the chart while a position's stop and target are set (the hint, Cancel, Apply SL/TP) is
+  // written in the chart's ink, worked out from the chart's own background (renderers/chartInk.ts), not in the app
+  // theme's colours: the theme's light grey was unreadable on a white chart, and Apply's white on the theme's light
+  // "primary" was unreadable on any. The hint and Cancel stand on a ground of the chart's colour, so candles under
+  // them do not cut through the words; Apply is the one solid action, the ink itself with the background's colour on it.
+  const { bare: onChartBare, solid: onChartSolid } = controlsOn(customColors.backgroundColor);
 
   // Memoize converter setter to prevent unnecessary re-renders
   const handleConverterReady = useCallback((conv: CoordinateConverter | null) => {
@@ -1514,7 +1521,8 @@ const Backtesting = () => {
                   <Button
                     size="sm"
                     onClick={handleApplySlTp}
-                    className="bg-primary hover:bg-primary/80 text-white px-4"
+                    className="px-4 hover:opacity-70"
+                    style={onChartSolid}
                   >
                     Apply SL/TP
                   </Button>
@@ -1531,14 +1539,15 @@ const Backtesting = () => {
                         wasPlayingBeforeTradeRef.current = false;
                       }
                     }}
-                    className="glass border border-border"
+                    className="glass border hover:opacity-70"
+                    style={onChartBare}
                   >
                     Cancel
                   </Button>
                 </div>
 
                 {/* Instructions */}
-                <div className="absolute top-4 left-1/2 -translate-x-1/2 glass-strong px-3 py-1.5 rounded-lg border border-border text-xs text-text-secondary pointer-events-auto">
+                <div className="absolute top-4 left-1/2 -translate-x-1/2 glass-strong px-3 py-1.5 rounded-lg border text-xs pointer-events-auto" style={onChartBare}>
                   Drag lines or use inputs in panel above • Right-click to cancel
                 </div>
               </div>
@@ -1601,7 +1610,8 @@ const Backtesting = () => {
                 <Button
                   size="sm"
                   onClick={handleApplySlTp}
-                  className="bg-primary hover:bg-primary/80 text-white px-4"
+                  className="px-4 hover:opacity-70"
+                  style={onChartSolid}
                 >
                   Apply SL/TP
                 </Button>
@@ -1619,7 +1629,8 @@ const Backtesting = () => {
                       wasPlayingBeforeTradeRef.current = false;
                     }
                   }}
-                  className="glass border border-border"
+                  className="glass border hover:opacity-70"
+                  style={onChartBare}
                 >
                   Cancel
                 </Button>

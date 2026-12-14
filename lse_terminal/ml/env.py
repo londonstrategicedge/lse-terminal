@@ -209,7 +209,7 @@ def gpu_info(refresh: bool = False) -> Dict[str, Any]:
         try:
             proc = subprocess.run(
                 [sys.executable, "-c", _TORCH_PROBE],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
             )
             _gpu_cache = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception as e:

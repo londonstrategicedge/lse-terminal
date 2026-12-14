@@ -247,7 +247,26 @@ const guestChart = (() => {
     view = null;
     dropSeries();
   }
+  function requiresKey(symbol, category) {
+    return /^CME:|\.F$/i.test(symbol) || category === "Futures";
+  }
   function open(spec, force = false) {
+    // Never replace a locked instrument with another price, even from cache.
+    if (requiresKey(spec.symbol, spec.category)) {
+      stop();
+      $("guest-chart").hidden = true;
+      $("guest-chart").removeAttribute("aria-label");
+      $("guest-price").textContent = "";
+      $("guest-sample-label").textContent = "";
+      $("guest-chart-date").textContent = "";
+      $("guest-chart-date").removeAttribute("datetime");
+      $("guest-chart-retry").hidden = true;
+      $("guest-interval").disabled = true;
+      const key = /^CME:/i.test(spec.symbol) ? "LSE CME" : "LSE";
+      $("guest-chart-status").textContent = "Add your " + key + " API key to see prices for " + spec.symbol.replace(/^CME:/i, "") + ".";
+      return;
+    }
+    $("guest-chart").hidden = false;
     const id = JSON.stringify([spec.symbol, spec.interval, spec.sample?.key]);
     if (!force && view?.id === id) {
       if (spec.precision !== view.precision) {
@@ -271,5 +290,5 @@ const guestChart = (() => {
     v.clock = setInterval(describe, 10000);
   }
   function stop() { clear(); stream.watch(""); }
-  return {open, stop};
+  return {open, stop, requiresKey};
 })();

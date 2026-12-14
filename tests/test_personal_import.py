@@ -304,6 +304,35 @@ def test_economic_calendar_divides_full_pages_and_retains_text(monkeypatch):
         assert [r["actual"] for r in csv.DictReader(file)] == ["57K", "3.1%"]
 
 
+def test_economic_calendar_takes_an_id_the_archive_writes_in_quotes(monkeypatch):
+    """The archive serves an event's 64-bit id as a string of digits. Held to a number alone, every calendar import
+    ended "The calendar returned a missing or out-of-order event." (found 2026-12-05, any dates)."""
+    class Calendar:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def vault_meta(self):
+            return {"reference": ["economic_calendar"]}
+
+        def _vault_call(self, path):
+            return {"max_rows_per_request": 5000, "calls_per_minute": -1}
+
+        def economic_calendar(self, **request):
+            return [{"datetime": f"{DAY}T04:00:00Z", "id": self.ids[0], "region_code": "US", "event": "Jobs", "actual": "57K"},
+                    {"datetime": f"{DAY}T20:00:00Z", "id": self.ids[1], "region_code": "US", "event": "GDP", "actual": "3.1%"}]
+
+    monkeypatch.setattr(calendar_import.time, "sleep", lambda secs: None)
+    selection = body("economic_calendar", "", "events", region="US")
+    provider, job = Calendar(["501912141", "501912142"]), {}
+    calendar_import.download(provider, calendar_import.prepare(provider, selection, userdata), userdata, job)
+    with userdata.dataset_path(job["entry"]["symbol"]).open() as file:
+        assert [(r["id"], r["event"]) for r in csv.DictReader(file)] == [("501912141", "Jobs"), ("501912142", "GDP")]
+    for missing in (None, "", "12a", "١٢٣", 1.5, True):       # an event with no id of its own is still refused
+        provider, job = Calendar(["501912141", missing]), {}
+        with pytest.raises(lse_import.ImportProblem, match="missing or out-of-order"):
+            calendar_import.download(provider, calendar_import.prepare(provider, selection, userdata), userdata, job)
+
+
 def test_massive_candles_refuse_apparent_base_bar_truncation():
     source = MassiveFixture(truncated=True).source()
     try:

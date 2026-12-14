@@ -29,3 +29,14 @@ def test_guest_request_cannot_select_an_exchange_reader_or_unbounded_window(monk
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: pytest.fail("must not contact a reader"))
     with pytest.raises(ValueError):
         market.guest_candles(symbol, interval, count)
+
+
+def test_guest_can_browse_but_not_chart_any_futures(monkeypatch):
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: pytest.fail("must not contact a reader"))
+    futures = {row["symbol"] for row in market.search("", None)
+               if row["category"] == "Futures" or row["symbol"].endswith(".F")}
+    assert "US10Y.F" in futures
+    for symbol in futures | {"CME:ZNH7"}:
+        with pytest.raises(ValueError):
+            market.guest_candles(symbol, "1m", 180)
+    assert "AAPL" in market._guest_symbols()

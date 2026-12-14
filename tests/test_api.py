@@ -41,6 +41,10 @@ def _add_paper_fast():
 def test_health(client):
     body = client.get("/api/health").json()
     assert body["ok"] is True
+    # this run of the engine: the same while it runs, another after a restart (a window then reconnects its demo
+    # account, app.js tpbEngineBack)
+    assert len(body["run"]) == 12 and client.get("/api/health").json()["run"] == body["run"]
+    assert TestClient(create_app(), base_url="http://127.0.0.1").get("/api/health").json()["run"] != body["run"]
 
 
 def test_providers_listing(client):

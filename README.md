@@ -9,6 +9,26 @@ the same screen you do and works the same engine: it reads the chart, runs
 the backtest, edits the file, runs it again. The engine is a local Python
 process. Connecting a hosted assistant sends it the conversation and the workspace context you choose to share.
 
+## Toolbox
+
+Choose **Create a tool** in chat or under **Toolbox → Tools**. Describe the
+calculation you want and review the code before saving it. You can run the
+tool again by name or pin a result to a dashboard.
+
+For an example you can try straight away, open **Ready-made from LSE** and
+add **Position size**. It runs on your computer.
+
+![Running the Position size example in the Toolbox](docs/readme/toolbox.gif)
+
+Save a workflow under **Skills** and type its name after `/` in chat.
+For example, `/market-brief` prepares a brief for one instrument.
+
+| Skills | Ready-made tools |
+| --- | --- |
+| ![Saved skills and their commands](docs/readme/skills.png) | ![Tools available to add](docs/readme/tools.png) |
+
+## Workspace and charts
+
 **Workspace.** A Python editor where your strategy lives. `strategy.py` is
 the file the backtester and the live runner both use. Lookbacks are written
 in days and the engine converts them to bars for whatever timeframe the
@@ -65,7 +85,7 @@ table.” The assistant writes an editable Pine indicator and applies it to the
 chart. Open **Pine source** in the reply to inspect or edit it. Ask for a change
 such as “Make that box teal” to revise the study.
 
-In the demo terminal, **Open chart** returns to the saved instrument, interval
+**Open chart** returns to the saved instrument, interval
 and studies. **Copy chart link** reopens that view in the same terminal
 profile on this computer. The chart loads prices through your connected data
 provider. You can also write or paste indicators in the Pine editor. Pine
@@ -74,7 +94,9 @@ Script is a trademark of TradingView, Inc.
 ## Market data keys
 
 Open Markets for a Global Markets preview with recent candles and prices updating
-up to twice per second. The key field and **How do I get a key?** guide appear
+up to twice per second. Guests can browse futures listings, but futures prices
+require a key. Select a CME contract and add your LSE CME API key to chart it.
+The key field and **How do I get a key?** guide appear
 at the top of every page until you connect. A Global Markets key serves the data
 in that plan. For paid CME Group or Nasdaq data, select the exchange listing or
 add its key under **Connections → Exchange feeds**.

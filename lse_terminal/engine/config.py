@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from lse_terminal.textfiles import read_text as _read_text
 
 
 def config_dir() -> Path:
@@ -18,7 +19,7 @@ def config_dir() -> Path:
 def load() -> dict:
     path = config_dir() / "config.json"
     try:
-        return json.loads(path.read_text())
+        return json.loads(_read_text(path))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
@@ -27,7 +28,7 @@ def save(cfg: dict) -> None:
     d = config_dir()
     d.mkdir(parents=True, exist_ok=True)
     path = d / "config.json"
-    path.write_text(json.dumps(cfg, indent=2) + "\n")
+    path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     # The config can hold the API key; keep it out of other local users' reach.
     os.chmod(path, 0o600)
 

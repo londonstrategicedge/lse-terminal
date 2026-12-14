@@ -2,7 +2,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import time
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
@@ -10,11 +9,9 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 from fastapi import HTTPException
 
-REFERENCE = (
-    "https://terminal.lsedemo.com/releases/demo-preview/reference/cme-leaders.json"
-    if os.environ.get("LSE_TERMINAL_CHANNEL") == "demo"
-    else "https://terminal.londonstrategicedge.com/releases/reference/cme-leaders.json"
-)
+# The public shelf's copy on every channel, the Demo's included: the Demo is handed to testers outside our own
+# addresses, and the replica's copy (terminal.lsedemo.com) answers only those.
+REFERENCE = "https://terminal.londonstrategicedge.com/releases/reference/cme-leaders.json"
 BUNDLED_REFERENCE = Path(__file__).resolve().parents[1] / "ui/static/assets/markets/cme-leaders.json"
 MAX_AGE = timedelta(days=7)
 

@@ -80,6 +80,26 @@ const exchangeBooks = (() => {
     }
     return block;
   }
+  // How many instruments each venue holds (the archive's overview, through the engine), shown on its folder to
+  // everyone, a visitor and a key without the plan included. Read at most once in six hours, as the engine keeps it;
+  // a failed read leaves the folder as it was and is tried again two minutes later.
+  let venueCounts = {}, countsDue = 0, countsReading = false;
+  const grouped = n => n.toLocaleString("en-US");
+  function loadCounts() {
+    if (countsReading || Date.now() < countsDue) return;
+    countsReading = true;
+    fetch("/api/depth/counts", {cache: "no-store"}).then(r => r.ok ? r.json() : null).then(body => {
+      const next = body && typeof body === "object" && Object.keys(body).length ? body : null;
+      countsDue = Date.now() + (next ? 21600000 : 120000);
+      if (next && JSON.stringify(next) !== JSON.stringify(venueCounts)) { venueCounts = next; renderWatchlist(); }
+    }).catch(() => { countsDue = Date.now() + 120000; }).finally(() => { countsReading = false; });
+  }
+  function countWords(m) {
+    const c = venueCounts[m];
+    if (!c || !(c.instruments > 0)) return "";
+    return grouped(c.instruments) + " " + names[m] + " instruments" +
+      (c.contracts > 0 ? " and " + grouped(c.contracts) + " contracts" : "") + " in our archive";
+  }
   const newList = view => ({view, rows: new Map(), next: null, loaded: false, loading: false, message: "", refreshed: 0});
   function refreshDue(list) {
     return Date.now() - list.refreshed >= 300000;
@@ -140,6 +160,7 @@ const exchangeBooks = (() => {
   }
   function folders(parent, rowBuilder) {
     if (state.hosted) return;
+    loadCounts();
     for (const [m, name] of Object.entries(names)) {
       let list = listings.get(m);
       if (!list) {
@@ -151,6 +172,15 @@ const exchangeBooks = (() => {
       head.type = "button"; head.className = "wgroup venue-folder"; head.dataset.venue = m;
       head.setAttribute("aria-expanded", String(expanded)); head.setAttribute("aria-label", name);
       caret.className = "wcaret"; caret.textContent = expanded ? "▾" : "▸"; head.append(caret, name);
+      const held = countWords(m);
+      if (held) {
+        const count = document.createElement("span");
+        count.className = "wcount"; count.textContent = grouped(venueCounts[m].instruments);
+        const planless = checked && !rights[m]?.levels.includes(1) && !accessErrors[m];
+        head.title = held + "." + (planless ? " Charts and prices need a " + names[m] + " plan." : "");
+        head.setAttribute("aria-label", name + ", " + grouped(venueCounts[m].instruments) + " instruments");
+        head.append(count);
+      }
       head.onclick = () => {
         state.groupsOpen[name] = !expanded;
         if (!state.lseConfigured && state.provider === "lse") {
@@ -165,7 +195,8 @@ const exchangeBooks = (() => {
       if (!expanded) continue;
       if (m === "cme") parent.append(cmeView(list));
       if (state.lseConfigured && checked && !rights[m]?.levels.includes(1) && !accessErrors[m]) {
-        const notice = note("Live " + name + " data requires a paid " + name + " plan.");
+        const held = countWords(m);
+        const notice = note((held ? held + ". " : "") + "Live " + name + " data requires a paid " + name + " plan.");
         notice.append(note("", "Connect " + lseKeyName(m), () => showLseKeyDialog(m)), planLink(m)); parent.append(notice);
       }
       const issue = () => list.needKey

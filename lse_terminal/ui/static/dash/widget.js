@@ -239,9 +239,18 @@
           return v == null || isNum(v);
         });
       });
+      // A column of long words (an event's name) may wrap, so the table's other columns keep room; figures, dates and
+      // short words keep their one line, and every column has room on both sides (dash.js).
+      var wraps = cols.map(function (c, i) {
+        return !numeric[i] && rows.slice(0, 50).some(function (r) {
+          var v = r == null ? null : r[c.key];
+          return typeof v === "string" && v.length > 26 && /\s/.test(v);
+        });
+      });
       cols.forEach(function (c, i) {
         var th = make("th", null, c.label != null ? c.label : c.key);
         if ((c.align || (numeric[i] ? "right" : "left")) === "right") th.className = "r";
+        else if (wraps[i]) th.className = "w";
         head.appendChild(th);
       });
       var thead = make("thead"); thead.appendChild(head); table.appendChild(thead);
@@ -254,6 +263,7 @@
           var text = c.format ? c.format(v, r) : isNum(v) ? fmtNum(v, c.decimals) : v == null ? "–" : String(v);
           var td = make("td", null, text);
           if ((c.align || (numeric[i] ? "right" : "left")) === "right") td.className = "r";
+          else if (wraps[i]) td.className = "w";
           var col = c.tone ? tone(c.tone(v, r)) : null;
           if (col) td.style.color = col;
           tr.appendChild(td);
@@ -263,7 +273,38 @@
       table.appendChild(body);
       wrap.appendChild(table);
       if (!rows.length) wrap.appendChild(make("div", "w-empty", opts.empty || "No rows"));
-      return add(wrap);
+      var added = add(wrap);
+      // opts.fit (a pinned answer): a table wider than its widget is made narrower first (less room between columns,
+      // headings on two lines), then its last columns give way, said in a line under it, so no column is cut at the
+      // frame's edge behind a sideways scroll. Widening the widget brings them back.
+      if (opts.fit && rows.length) {
+        var note = make("div", "w-table-note");
+        note.hidden = true;
+        wrap.parentNode.insertBefore(note, wrap.nextSibling);
+        var lastWidth = -1;
+        var showCol = function (i, on) {
+          table.querySelectorAll("tr").forEach(function (tr) { var cell = tr.children[i]; if (cell) cell.style.display = on ? "" : "none"; });
+        };
+        var fit = function () {
+          var width = wrap.clientWidth;
+          if (!width || width === lastWidth) return;
+          lastWidth = width;
+          table.classList.remove("narrow");
+          cols.forEach(function (_, i) { showCol(i, true); });
+          note.hidden = true; note.textContent = "";
+          if (table.scrollWidth <= width + 1) return;
+          table.classList.add("narrow");
+          var gone = [];
+          for (var i = cols.length - 1; i > 1 && table.scrollWidth > width + 1; i--) {
+            showCol(i, false);
+            gone.unshift(cols[i].label != null ? cols[i].label : cols[i].key);
+          }
+          if (gone.length) { note.textContent = "Widen this widget to see " + gone.join(", ") + "."; note.hidden = false; }
+        };
+        requestAnimationFrame(fit);
+        if (typeof ResizeObserver === "function") new ResizeObserver(function () { requestAnimationFrame(fit); }).observe(wrap);
+      }
+      return added;
     },
 
     /* A line chart. data is one series (points as [t, v], {t, v}, candle

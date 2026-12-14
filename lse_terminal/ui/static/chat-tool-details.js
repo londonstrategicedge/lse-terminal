@@ -1,6 +1,6 @@
-/* Structured results from the assistant's read-only tools. */
+/* Structured results from the assistant's read-only tools, and from the download it runs on this computer. */
 (() => {
-  const names = new Set(["web_search", "describe_instrument", "show_chart"]);
+  const names = new Set(["web_search", "describe_instrument", "show_chart", "import_lse_data"]);
   const text = (value, limit) => typeof value === "string" ? value.trim().slice(0, limit) : "";
   const day = value => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) ? value : "";
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -62,10 +62,63 @@
     }
     return {next, named, left};
   }
+  // What a download was asked for, in a line: the instrument (or the search), the interval and the dates, as far as named.
+  function download(args) {
+    const data = object(args) || {}, action = text(data.action, 20) || "import";
+    if (data.job_id) return "Checking the download";
+    if (action === "discover") return "What " + (text(data.source, 20) || "lse") + " offers";
+    if (action === "search") return "Search " + (text(data.query, 80) || text(data.symbol, 80));
+    const dates = day(data.from) && day(data.to) ? data.from + " to " + data.to : "";
+    return [text(data.symbol, 80) || (text(data.dataset, 60) ? text(data.dataset, 60) : "The chart's instrument"),
+      text(data.product, 20) && data.product !== "candles" ? text(data.product, 20) : text(data.timeframe, 8), dates]
+      .filter(Boolean).join(" · ");
+  }
+  // What a running download says of itself, with its bytes said as a person reads them.
+  function progress(detail) {
+    const said = text(detail, 160), bytes = /^Downloaded ([\d,]{1,20}) of ([\d,]{1,20}) bytes$/.exec(said);
+    if (!bytes) return said;
+    const [had, all] = [bytes[1], bytes[2]].map(n => Number(n.replace(/,/g, "")));
+    const unit = all >= 1e6 ? [1e6, "MB"] : [1e3, "kB"], size = n => (n / unit[0]).toFixed(all >= 1e7 || all < 1e6 ? 0 : 1);
+    return `Downloaded ${size(had)} of ${size(all)} ${unit[1]}`;
+  }
+  function downloaded(data) {
+    if (data.status === "not_downloaded") {
+      const listings = (Array.isArray(data.listings) ? data.listings : []).slice(0, 12).flatMap(item => {
+        const symbol = text(item?.ticker, 60) || text(item?.symbol, 60);
+        return symbol ? [[symbol, text(item.name, 120), text(item.dataset, 60).replace(/^market:/, "")].filter(Boolean).join(" · ")] : [];
+      });
+      return {notSaved:text(data.why, 300) || "Nothing was downloaded.", listings};
+    }
+    const saved = object(data.saved);
+    if (data.status === "done" && saved) {
+      return {saved:{dataset:text(saved.dataset_name, 120), rows:count(saved.rows), timeframe:text(saved.timeframe, 8),
+        from:text(saved.from, 25), to:text(saved.to, 25), folder:text(saved.folder, 200), file:text(saved.file, 600)},
+        job:text(data.job_id, 40)};
+    }
+    if (data.status === "failed") return {error:text(data.error, 600) || "The download failed."};
+    if (Array.isArray(data.rows)) return {found:data.rows.length};
+    if (Array.isArray(data.groups)) return {offered:data.groups.reduce((n, group) => n + (Array.isArray(group?.datasets) ? group.datasets.length : 0), 0)};
+    // Still running when the tool answered: the engine watches it and says when it lands (its job names it).
+    if (typeof data.status === "string") return {running:text(data.detail, 200) || text(data.status, 40), job:text(data.job_id, 40)};
+    return null;
+  }
   function input(name, args) {
     if (name === "show_chart") {
       const spec = chart(args);
       return spec ? [spec.symbol, spec.timeframe].filter(Boolean).join(" · ") : "";
+    }
+    if (name === "import_lse_data") return download(args);
+    if (name === "lse_data") {
+      // What was read from London Strategic Edge's data server: its tool, and the instrument, company or series.
+      const call = object(args) || {}, inner = object(call.args) || call;
+      const subject = ["symbol", "underlying", "query", "code", "dataset", "country"].map(key => text(String(inner[key] ?? ""), 80)).find(Boolean) || "";
+      return [text(call.tool, 60) || "help", subject].filter(Boolean).join(" · ");
+    }
+    // What the person added, and the Terminal's own actions (the Toolbox, toolbox.js): what was called, on what.
+    if (name === "my_tools" || name === "terminal") return globalThis.ToolCards ? ToolCards.line(name, args) : "";
+    if (name === "read_skill" || name === "save_skill") {
+      const skill = text(object(args)?.name, 60).replace(/^\//, "");
+      return skill ? "/" + skill : "";
     }
     return names.has(name) ? text(object(args)?.[name === "web_search" ? "query" : "symbol"], 400) : "";
   }
@@ -75,6 +128,7 @@
     if (!data) return null;
     if (data.error) return {error:text(data.error, 600) || "The tool returned an error."};
     if (name === "show_chart") return data.opened ? {opened:true} : null;
+    if (name === "import_lse_data") return downloaded(data);
     if (name === "web_search") {
       if (!Array.isArray(data.results)) return null;
       const sources = data.results.slice(0, 12).flatMap(item => {
@@ -181,6 +235,37 @@
       return true;
     }
 
+    if (row.name === "import_lse_data") {
+      // The Chart card's box: the same lines and the same quiet button.
+      const saved = summary?.saved, box = add("div");
+      box.className = "air-tc-chart";
+      if (summary?.error || (row.status === "error" && !summary)) add("div", summary?.error || "The download did not complete.", box);
+      else if (saved) {
+        add("strong", [saved.dataset, saved.timeframe].filter(Boolean).join(" · "), box);
+        add("div", [saved.rows !== null ? saved.rows.toLocaleString() + " rows" : "", saved.from && saved.to ? saved.from + " to " + saved.to : ""]
+          .filter(Boolean).join(" · "), box);
+        if (saved.folder) add("div", saved.folder, box);
+        if (saved.file) add("div", saved.file, box).className = "air-tc-file";
+        if (saved.dataset && actions?.openDataset) {
+          const open = add("button", "Open dataset", box);
+          open.type = "button";
+          open.onclick = () => actions.openDataset(saved.dataset);
+        }
+      } else if (summary?.notSaved) {
+        add("div", summary.notSaved, box);
+        if (summary.listings.length) {
+          const list = add("ul", "", box);
+          for (const line of summary.listings) add("li", line, list);
+        }
+      } else if (summary?.found !== undefined) add("div", summary.found ? summary.found + " listings found." : "No listing matched.", box);
+      else if (summary?.offered !== undefined) add("div", summary.offered + " datasets on offer.", box);
+      else if (summary?.running) add("div", row.downloading ? "Still downloading: " + (row.progress || progress(summary.running)) + ". It will be said here when it lands."
+        : "It was still downloading when the assistant answered. Look for it under DATA.", box);
+      else add("div", row.status === "running" ? (view?.pending === false ? "The download was interrupted." : row.progress || "Downloading into My Data…")
+        : view?.pending ? "Waiting for the download's details…" : "Done on this computer.", box);
+      return true;
+    }
+
     if (summary?.error || row.status === "error") {
       add("div", summary?.error || (row.name === "web_search" ? "The search did not complete." : "The instrument lookup did not complete."));
     } else if (summary?.sources) {
@@ -219,5 +304,5 @@
     }
     return true;
   }
-  globalThis.ChatToolDetails = {input, result, history, render, chart, studies};
+  globalThis.ChatToolDetails = {input, result, history, render, chart, studies, progress};
 })();

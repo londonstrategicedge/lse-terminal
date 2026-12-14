@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from lse_terminal.ml.env import python_argv
+from lse_terminal.textfiles import read_text as _read_text
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 
@@ -95,7 +96,7 @@ class MLJobManager:
 
     def history(self) -> List[Dict[str, Any]]:
         try:
-            return json.loads(self.history_path.read_text())
+            return json.loads(_read_text(self.history_path))
         except Exception:
             return []
 
@@ -104,7 +105,7 @@ class MLJobManager:
         entries.insert(0, job.public())
         del entries[MAX_HISTORY:]
         tmp = self.history_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries, default=str))
+        tmp.write_text(json.dumps(entries, default=str), encoding="utf-8")
         tmp.replace(self.history_path)
 
     def saved_results(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -115,7 +116,7 @@ class MLJobManager:
         path = self.jobs_dir / f"{job_id}.json"
         if path.exists():
             try:
-                return json.loads(path.read_text())
+                return json.loads(_read_text(path))
             except Exception:
                 return None
         return None
@@ -305,7 +306,7 @@ class MLJobManager:
         # copy; weights stay under weights_dir.
         try:
             (self.jobs_dir / f"{job.id}.json").write_text(
-                json.dumps(job.public(with_results=True), default=str))
+                json.dumps(job.public(with_results=True), default=str), encoding="utf-8")
             self._append_history(job)
             shutil.rmtree(job_dir, ignore_errors=True)
         except Exception:

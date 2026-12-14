@@ -11,7 +11,7 @@ def digest(path):
 
 def verify(root=None):
     root = Path(root or Path(__file__).resolve().parent.parent)
-    contract = json.loads((root / "desktop/release/0.1.13/build-contract.json").read_text())
+    contract = json.loads((root / "desktop/release/0.1.14/build-contract.json").read_text())
     if sys.version.split()[0] != contract["python"]:
         raise RuntimeError("Use the release's proved Python " + contract["python"])
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
@@ -45,7 +45,7 @@ def verify(root=None):
             or build.get("appId") != "com.londonstrategicedge.terminal"
             or build.get("publish") != [{"provider": "generic", "url": "https://terminal.londonstrategicedge.com/releases/"}]):
         raise RuntimeError("This release builds only the public LSE Terminal identity and update feed")
-    resources = json.loads((root / "desktop/release/0.1.13/resources.json").read_text())
+    resources = json.loads((root / "desktop/release/0.1.14/resources.json").read_text())
     missing = [name for name in resources if not (root / name).is_file()]
     if missing:
         raise RuntimeError("Missing packaged resources: " + repr(missing[:10]))

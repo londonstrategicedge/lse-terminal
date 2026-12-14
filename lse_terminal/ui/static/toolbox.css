@@ -1,0 +1,467 @@
+/* The Toolbox and what lives in it. Step A writes the shared look; B to F append under a comment with their letter. */
+
+/* ── The panel in the assistant's rail and the pieces every tab shares ──────────────────────────────
+   Neutral chrome from the rail's own variables, in every theme: writing in --text, rules in --edge, the chosen tab
+   inverted (--cs-on), the one strong action black (--cs-act), focus a crisp outline in the ink. Nothing under 12px. */
+#air-head #air-toolbox {
+  display: grid; place-items: center; width: 27px; height: 28px; padding: 0; border: 0;
+  border-radius: 7px; color: var(--dim); background: transparent; cursor: pointer;
+}
+#air-head #air-toolbox:hover, #air-head #air-toolbox[aria-expanded="true"] { color: var(--text); background: var(--hover); }
+/* "Toolbox" beside its icon where the rail has room */
+#air-head #air-toolbox .tb-word { display: none; }
+#air-head #air-toolbox.worded { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 0 8px 0 6px; }
+#air-head #air-toolbox.worded .tb-word { display: inline; font: 500 12px/1 Inter, "Segoe UI", sans-serif; color: var(--text); }
+#air-head #air-toolbox svg { width: 15px; height: 15px; flex: none; }
+
+/* The line over the panel while the chat behind it waits on the person or runs */
+.tb-wait { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 9px 16px; border-bottom: 1px solid var(--edge);
+  font-size: 13px; line-height: 1.45; font-weight: 600; color: var(--text); }
+.tb-wait[hidden] { display: none; }
+.tb-wait > span { flex: 1 1 12em; }
+#ai-rail.tb-open > :is(#air-tools, #air-md, #air-chat, #air-term) { display: none !important; }
+/* Open, the Toolbox has the rail's whole height: the ticket is at its smallest step (toolbox.js ticketFold)
+   and the rail's widgets give way until it closes. */
+#ai-rail.tb-open > #rw-stack { display: none !important; }
+
+
+#toolbox {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  color: var(--text); background: var(--bg); font-family: Inter, "Segoe UI", sans-serif;
+  /* A quiet control's hover is the ink at a low strength, so it is seen on the panel's grey and on a
+     list's white alike (the rail's --hover was 1.05 to 1 on the light theme's ground) */
+  --tb-hover: color-mix(in srgb, var(--text) 9%, transparent);
+}
+#toolbox[hidden], #ai-rail.collapsed > #toolbox { display: none; }
+.tb-head { display: flex; align-items: center; gap: 8px; padding: 14px 14px 10px 16px; }
+.tb-head h2 { flex: 1; margin: 0; font: 600 16px/1.3 Inter, "Segoe UI", sans-serif; letter-spacing: -.01em; color: var(--text); }
+.tb-close {
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0;
+  border-radius: 7px; color: var(--dim); background: transparent; cursor: pointer;
+}
+.tb-close svg { width: 16px; height: 16px; display: block; }
+.tb-close:hover { color: var(--text); background: var(--tb-hover); }
+.tb-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 16px 12px; border-bottom: 1px solid var(--edge); }
+.tb-tab {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 0; border-radius: 7px;
+  color: var(--text); background: transparent; font: 500 13px/1.3 Inter, "Segoe UI", sans-serif; cursor: pointer;
+}
+.tb-tab:hover { background: var(--tb-hover); }
+.tb-tab[aria-selected="true"] { color: var(--cs-on-ink); background: var(--cs-on); }
+.tb-count { font-weight: 400; font-variant-numeric: tabular-nums; }
+.tb-count:empty { display: none; }
+.tb-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; scrollbar-gutter: stable; }
+.tb-body:focus { outline: none; }
+.tb-about { margin: 0 0 12px; font-size: 13px; line-height: 1.5; color: var(--text); }
+
+/* A row: a name, one line of what it does, the quiet actions on the right. Rows share one outlined list. */
+.tb-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--edge); border-radius: 8px; background: var(--panel);
+  container-type: inline-size; }
+/* The name and the actions share the first line; what it does takes the row's whole width under them. The
+   name keeps its one line (cut with …, whole in its title); in a list narrower than four words and a name need, the
+   first action stays a word and the others are behind "⋯". */
+.tb-row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 10px; padding: 10px 8px 11px 12px; }
+.tb-row + .tb-row { border-top: 1px solid var(--edge); }
+.tb-main { display: contents; }
+.tb-name { grid-area: 1 / 1; min-width: 0; font: 600 14px/1.35 Inter, "Segoe UI", sans-serif; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tb-name.mono { font: 600 13px/1.4 var(--mono); }
+.tb-line { grid-area: 2 / 1 / 3 / 3; margin-top: 3px; padding-right: 4px; font-size: 13px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.tb-acts { grid-area: 1 / 2; display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.tb-more { display: none; min-width: 30px; letter-spacing: .04em; }
+@container (max-width: 459px) {
+  .tb-acts.has-more > .tb-act:not(:first-child) { display: none; }
+  .tb-acts.has-more > .tb-more { display: inline-block; }
+}
+.tb-row.asking .tb-acts { grid-area: 3 / 1 / 4 / 3; justify-content: flex-start; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.tb-ask { margin-right: 4px; font-size: 13px; font-weight: 600; color: var(--text); }
+/* The "⋯" menu: the pinned answers' menu, under the row's right edge. */
+.tb-menu {
+  position: absolute; z-index: 5; top: calc(100% - 8px); right: 8px; min-width: 150px; padding: 5px; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: 0 18px 40px -18px var(--shadow);
+}
+.tb-menu-item {
+  display: block; width: 100%; padding: 6px 10px; border: 0; border-radius: 5px; color: var(--text); background: transparent;
+  font: 500 13px/1.3 Inter, "Segoe UI", sans-serif; text-align: left; cursor: pointer;
+}
+.tb-menu-item:hover, .tb-menu-item:focus-visible { background: var(--tb-hover); outline: none; }
+
+/* Buttons: quiet by default; the one strong action is black (the Connections screen's). */
+.tb-btn {
+  padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; white-space: nowrap;
+  color: var(--text); background: transparent; font: 500 13px/1.3 Inter, "Segoe UI", sans-serif; cursor: pointer;
+}
+.tb-btn:hover { background: var(--tb-hover); }
+.tb-btn.primary { padding: 5px 12px; color: var(--cs-act-ink); background: var(--cs-act); border-color: var(--cs-act-edge); font-weight: 600; }
+.tb-btn.primary:hover:not(:disabled) { background: var(--cs-act-h); border-color: var(--cs-act-edge-h); }
+.tb-btn:disabled { opacity: .55; cursor: default; }
+:is(#air-toolbox, .tb-close, .tb-tab, .tb-btn, .tb-example, .tc-action):focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+/* An empty tab: what the thing is, in one sentence, and one sentence to ask the assistant for. */
+.tb-empty { max-width: 34em; padding: 2px 0; }
+.tb-empty-what { margin: 0 0 10px; font-size: 14px; line-height: 1.55; color: var(--text); }
+.tb-empty-try { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text); }
+.tb-example {
+  display: inline; padding: 0; border: 0; border-radius: 2px; color: var(--text); background: none; font: inherit;
+  text-align: left; text-decoration: underline 1px; text-underline-offset: 3px; cursor: pointer;
+}
+.tb-example:hover { text-decoration-thickness: 2px; }
+
+/* A small form: a label over each box. */
+.tb-form { display: grid; gap: 12px; }
+.tb-field { display: grid; gap: 5px; }
+.tb-field label { font: 600 13px/1.3 Inter, "Segoe UI", sans-serif; color: var(--text); }
+.tb-field :is(input, textarea, select) {
+  width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--cs-input-border); border-radius: 7px;
+  color: var(--text); background: var(--cs-input-bg); font: 14px/1.4 Inter, "Segoe UI", sans-serif;
+}
+.tb-field textarea { font: 13px/1.5 var(--mono); resize: vertical; }
+.tb-field :is(input, textarea)::placeholder { color: var(--cs-placeholder); }
+.tb-field :is(input, textarea, select):focus { outline: none; border-color: var(--text); box-shadow: 0 0 0 3px var(--cs-ring); }
+.tb-hint { font-size: 12px; line-height: 1.45; color: var(--text); }
+.tb-form-acts { display: flex; align-items: center; gap: 8px; }
+/* What is wrong with a box, in red under it, the box ruled red; the code's own name small beside a label */
+.tb-field-error { font-size: 12px; line-height: 1.45; color: var(--err); }
+.tb-field-error[hidden] { display: none; }
+.tb-field :is(input, textarea, select)[aria-invalid="true"] { border-color: var(--err); }
+.tb-code-name { margin-left: 6px; font: 400 12px/1.3 var(--mono); color: var(--dim); }
+/* A sentence box to ask the assistant (New skill, New tool) */
+.tb-new-area:empty { display: none; }
+.tb-new-area { margin: 0 0 14px; }
+.tb-empty .tb-new-area, .tb-empty-acts + .tb-new-area { margin: 12px 0 0; }
+
+/* A program's code before it is kept (a pack's preview, the chat's Allow card): every character on screen,
+   a long line wrapped where it would run off, each line numbered as WORKSPACE numbers it; at most about fourteen
+   lines tall, scrolled in its own box, with its length said under it. */
+.tb-code {
+  --tb-code-most: 14; counter-reset: tb-ln;
+  margin: 6px 0 0; max-height: calc(var(--tb-code-most) * 18px + 16px); overflow: auto; overflow-x: hidden;
+  padding: 8px 10px 8px 0; border: 1px solid var(--edge); border-radius: 6px; overscroll-behavior: contain;
+  color: var(--text); background: var(--bg); font: 12px/18px var(--mono); white-space: break-spaces; overflow-wrap: anywhere;
+}
+.tb-code-line { display: block; position: relative; padding-left: 3.4em; }
+.tb-code.wide .tb-code-line { padding-left: 4.2em; }
+.tb-code-line::before {
+  counter-increment: tb-ln; content: counter(tb-ln); position: absolute; left: 0; width: 2.5em; text-align: right;
+  color: var(--dim); user-select: none;
+}
+.tb-code.wide .tb-code-line::before { width: 3.3em; }
+.tb-code:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.tb-code-box > .tb-code { margin-bottom: 0; }
+.tb-code-said { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var(--text); }
+
+/* The one status line, and the foot (F's Import / Export). */
+.tb-status { margin: 0; font-size: 13px; line-height: 1.45; color: var(--text); }
+.tb-status:not(:empty) { padding: 9px 16px; border-top: 1px solid var(--edge); }
+.tb-status.error { color: var(--err); }
+.tb-status .tb-btn { margin-left: 2px; padding: 2px 6px; text-decoration: underline 1px; text-underline-offset: 3px; }
+.tb-foot { display: flex; align-items: center; gap: 8px; padding: 10px 16px 12px; border-top: 1px solid var(--edge); }
+.tb-foot[hidden] { display: none; }
+
+/* In the chat: what an Allow / Deny card shows of an acting call (a tool's code), and quiet buttons under a result.
+   The preview wraps long lines. Allow and Deny stay at the chat's
+   foot while any of a waiting card is in view (sticky), so a long card never hides them below the fold. */
+.air-perm-preview {
+  margin: 6px 0 0; max-height: 268px; overflow: auto; overflow-x: hidden; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 6px;
+  color: var(--text); background: var(--bg); font: 12px/1.5 var(--mono); white-space: break-spaces; overflow-wrap: anywhere;
+}
+.air-perm-preview.words { font: 13px/1.5 Inter, "Segoe UI", sans-serif; }
+.air-perm:not(.settled) .air-perm-btns {
+  position: sticky; bottom: -6px; z-index: 1; margin: 8px -11px -9px; padding: 8px 11px 9px;
+  background: var(--quote); border-radius: 0 0 6px 6px; box-shadow: 0 12px 0 var(--quote);
+}
+.air-tc-status.said { font-size: 12px; color: var(--text); }
+.air-tc-status.said.error { color: var(--err); }
+.tc-said { font-size: 12px; line-height: 1.5; color: var(--text); }
+.tc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.tc-action {
+  padding: 4px 10px; border: 1px solid var(--edge); border-radius: 6px; color: var(--text); background: transparent;
+  font: 12px/1.3 Inter, "Segoe UI", sans-serif; cursor: pointer;
+}
+.tc-action:hover { background: var(--hover); }
+
+/* Pack checkboxes and import choices */
+.ap-tick {
+  position: relative; flex: none; width: 16px; height: 16px; margin-top: 2px; padding: 0;
+  border: 1.5px solid var(--text); border-radius: 4px; background: transparent; cursor: pointer;
+}
+.ap-tick[aria-checked="true"]::after {
+  content: ""; position: absolute; left: 4px; top: 0; width: 4px; height: 9px;
+  border: solid var(--text); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.ap-tick:disabled { opacity: .55; cursor: default; }
+:is(.ap-tick, .ap-choice):focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.ap-where-choice { display: flex; flex-wrap: wrap; gap: 4px; }
+.ap-choice {
+  padding: 5px 10px; border: 1px solid var(--edge); border-radius: 7px; color: var(--text); background: transparent;
+  font: 500 13px/1.3 Inter, "Segoe UI", sans-serif; cursor: pointer;
+}
+.ap-choice:hover { background: var(--hover); }
+.ap-choice[aria-checked="true"] { color: var(--cs-on-ink); background: var(--cs-on); border-color: var(--cs-on); }
+.tb-field[hidden] { display: none; }
+
+/* ── Pinned answers, in the chat and on WORKSPACE > DASHBOARD ──────────────────────────────────────
+   The box under a card is the Toolbox's own form; on the board a pin wears the dashboard's card and head (dash.css),
+   with one line for a refresh that failed, its menu, the question asked in the head and Undo over the board. */
+.pin-box { margin-top: 10px; padding: 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--panel); gap: 10px; }
+.pin-box-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.pin-box-row > .tb-field { flex: 1 1 190px; min-width: 0; }
+.pin-box-said { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.pin-box-said.error { color: var(--err); }
+.pin-said { margin-bottom: 2px; }
+
+.pin-fail {
+  flex: none; padding: 5px 14px; font-size: 12px; line-height: 1.4; color: var(--err);
+  border-bottom: 1px solid var(--edge); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pin-fail.hidden { display: none; }
+.pin-more { letter-spacing: .04em; }
+.pin-title-input {
+  flex: 1; min-width: 0; height: 28px; padding: 3px 8px; font: inherit; font-size: 14px; font-weight: 600;
+  color: var(--text); background: var(--cs-input-bg); border: 1px solid var(--cs-input-border); border-radius: 6px; outline: none;
+}
+.pin-title-input:focus { border-color: var(--text); box-shadow: 0 0 0 3px var(--cs-ring); }
+.pin-ask { flex: none; margin-right: 4px; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; }
+.dash-btn.pin-ask-btn { padding: 4px 10px; font-size: 13px; }
+.dash-card.pin-new { border-color: var(--text); box-shadow: 0 0 0 3px var(--cs-ring); }
+
+.pin-menu {
+  position: absolute; z-index: 35; min-width: 210px; padding: 6px; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: 0 18px 40px -18px var(--shadow);
+}
+.pin-menu-group { padding: 6px 10px 2px; font-size: 12px; font-weight: 600; color: var(--dim); }
+.pin-menu-rule { height: 1px; margin: 5px 4px; background: var(--edge); }
+.pin-menu-item {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 10px 6px 6px; border: 0; border-radius: 5px;
+  color: var(--text); background: transparent; font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.pin-menu-item:hover:not(:disabled), .pin-menu-item:focus-visible { background: var(--hover); outline: none; }
+.pin-menu-item:disabled { color: var(--dim); cursor: default; }
+.pin-menu-mark { flex: none; width: 14px; text-align: center; font-size: 12px; }
+
+.pin-undo {
+  flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 18px; font-size: 13px; color: var(--text);
+  background: var(--panel); border-bottom: 1px solid var(--edge);
+}
+.dash-btn.pin-undo-btn { padding: 4px 10px; font-size: 13px; color: var(--text); text-decoration: underline 1px; text-underline-offset: 3px; }
+/* ── An order the assistant proposes, as a card in the chat in the ticket's family (chat-order.js) ──
+   The ticket's own grammar at the rail's 12px floor: the side is a word in the tone of its price (the ticket's #tpx-ask
+   and #tpx-bid mix), figures tabular at the instrument's places, quiet labels over figures as in the margin strip, the
+   account on a line of its own as the ticket's account line says it, LIVE in words and weight (the Connections
+   screen's rule: real money is said, not alarmed). A card that can no longer be placed keeps its facts in the dim ink. */
+.tpo { display: grid; gap: 8px; font-size: 13px; line-height: 1.45; color: var(--text); }
+.tpo-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+.tpo-side { font-size: 12px; font-weight: 700; letter-spacing: .1em; }
+:is(.tpo.buy .tpo-side, .tpo-staged-kind.buy) { color: color-mix(in srgb, var(--up) 84%, var(--text)); }
+:is(.tpo.sell .tpo-side, .tpo-staged-kind.sell) { color: color-mix(in srgb, var(--down) 84%, var(--text)); }
+.tpo-size { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tpo-sym { font-size: 14px; font-weight: 700; letter-spacing: .02em; }
+.tpo-name { font-size: 12px; color: var(--dim); }
+.tpo-terms {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 8px 0;
+  border-top: 1px solid var(--edge); border-bottom: 1px solid var(--edge);
+}
+.tpo-terms > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tpo-terms > div:last-child { align-items: flex-end; text-align: right; }
+.tpo-terms dt { font-size: 12px; color: var(--dim); }
+.tpo-terms dd { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tpo-acct { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; color: var(--dim); }
+.tpo-acct-name { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.tpo-acct-mode { flex: none; font-size: 12px; font-weight: 600; letter-spacing: .06em; }
+.tpo.live .tpo-acct-mode, .tpo-live { color: var(--text); font-weight: 700; }
+.tpo-live { margin: 0; font-size: 12px; }
+.tpo-why { margin: 0; font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
+.tpo-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tpo-until { margin-left: auto; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.tpo-said { margin: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.tpo-note { margin: 0; font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
+.tpo-note.refused, .tpo.failed .tpo-said, .tpo.refused .tpo-said { color: var(--err); }
+.tpo.refused .tpo-said { font-weight: 400; }
+.tpo:is(.checking, .reading, .dismissed) .tpo-said { font-weight: 400; color: var(--dim); }
+.tpo:is(.lapsed, .dismissed) :is(.tpo-side, .tpo-size, .tpo-sym, .tpo-terms dd, .tpo-acct-name) { color: var(--dim); }
+
+/* In the ticket: a limit or stop the assistant proposed, handed to the ticket by Review in ticket, on a line of its own
+   under the size, in the size row's own look; its Place is black and white like the ticket's other actions. */
+.tpo-staged { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px; margin-top: 8px; }
+.tpo-staged-kind { font-size: 12px; font-weight: 700; letter-spacing: .08em; white-space: nowrap; }
+.tpo-staged-at { font-size: 12px; color: var(--dim); }
+.tpo-staged input {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: 5px 6px; border: 1px solid var(--edge); border-radius: 2px;
+  color: inherit; background: var(--bg); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.tpo-staged input:focus { outline: none; border-color: var(--line-strong); }
+.tpo-staged-place {
+  padding: 5px 10px; border: 1px solid var(--text); border-radius: 2px; color: var(--bg); background: var(--text);
+  font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.tpo-staged-place:hover:not(:disabled) { opacity: .85; }
+.tpo-staged-place:disabled { opacity: .5; cursor: default; }
+.tpo-staged-clear {
+  display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 2px;
+  color: var(--dim); background: transparent; cursor: pointer;
+}
+.tpo-staged-clear svg { width: 14px; height: 14px; display: block; }
+.tpo-staged-clear:hover { color: var(--text); background: var(--hover); }
+:is(.tpo-staged-place, .tpo-staged-clear):focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+/* An exported pack's card in the chat */
+.sc-made { display: grid; gap: 2px; font-size: 13px; line-height: 1.45; color: var(--text); }
+.sc-made-name { font-weight: 600; }
+.sc-made .tc-action { justify-self: start; margin-top: 6px; }
+/* ── The Tools tab, a run's form and answer under its row, and a saved tool's card in the chat ──────
+   A run opens under its row across the row's width; the answer is a table in a quiet well (the WORKSPACE data
+   preview's look: mono figures right-aligned, a sticky header, a faint zebra), scrolled in place, never cut. */
+.tb-row.running { padding-bottom: 12px; }
+.tb-row.broken .tb-line { color: var(--err); }
+.tbt-under { grid-column: 1 / -1; display: grid; gap: 10px; min-width: 0; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--edge); }
+.tbt-answer { display: grid; gap: 8px; min-width: 0; }
+.tbt-meta, .tbt-values { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text); }
+.tbt-values { font-family: var(--mono); overflow-wrap: anywhere; }
+.tbt-scroll {
+  max-height: 320px; overflow: auto; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg);
+  overscroll-behavior: contain;
+}
+.tbt-scroll:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.tbt-table { width: 100%; border-collapse: collapse; font: 12px/1.45 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tbt-table th, .tbt-table td { padding: 4px 10px; text-align: left; color: var(--text); }
+.tbt-table thead th {
+  position: sticky; top: 0; z-index: 1; background: var(--panel); border-bottom: 1px solid var(--edge);
+  font: 600 12px/1.45 Inter, "Segoe UI", sans-serif;
+}
+.tbt-table :is(th, td).n { text-align: right; }
+.tbt-table tbody tr:nth-child(even) { background: var(--panel); }
+.tbt-pairs tbody th { font: 600 12px/1.45 Inter, "Segoe UI", sans-serif; }
+.tbt-pairs tbody td { text-align: right; }
+.tbt-text {
+  margin: 0; max-height: 320px; overflow: auto; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 6px;
+  color: var(--text); background: var(--bg); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.tbt-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: -8px; }
+.tbt-answer.in-chat .tc-actions { margin-top: 0; }
+/* The creation action opens chat. Only the template asks for a file name. */
+.tbt-first { min-height: 100%; display: flex; flex-direction: column; justify-content: safe center; }
+.tbt-start { max-width: 280px; width: 100%; margin: 0 auto; padding: 12px 0 32px; text-align: center; }
+.tbt-start h3 { margin: 0; color: var(--text); font: 600 17px/1.35 Inter, "Segoe UI", sans-serif; letter-spacing: -.02em; }
+.tbt-start p { margin: 8px auto 20px; max-width: 254px; text-wrap: balance; color: var(--dim); font-size: 13px; line-height: 1.55; }
+.tbt-start .tbt-create.tb-btn { min-height: 34px; padding: 7px 18px; border: 0; border-radius: 7px;
+  color: var(--cs-on-ink); background: var(--cs-on); }
+.tbt-start .tbt-create.tb-btn:hover:not(:disabled) { color: var(--cs-on-ink); background: var(--cs-on); opacity: .85; }
+.tbt-code { margin-top: 10px; }
+.tbt-code .tbt-template { font-size: 12px; color: var(--dim); }
+.tbt-code .tb-form { text-align: left; }
+.tbt-start:has(form) > :is(h3, p, button) { display: none; }
+.tbt-first:has(.tbt-kept) { min-height: auto; }
+/* ── One look for every tab, the pages over the tabs (Export, Import, the shelf), the foot ─────────
+   A tab's line and its main action share a bar at the top. */
+.tb-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+.tb-bar .tb-about { margin: 0; }
+.tb-bar > .tb-btn.primary { flex: none; }
+.tb-empty-try > p { margin: 0; }
+.tb-examples { display: grid; justify-items: start; gap: 4px; margin-top: 4px; }
+.tb-empty-acts { margin-top: 14px; }
+.tb-help-box { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--edge); font-size: 13px; line-height: 1.55; }
+.tb-help { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; color: var(--text); }
+.tb-help[hidden] { display: none; }
+.tb-help strong { font-weight: 600; }
+/* A page over the tabs: Back to the tab, its title, then what it holds. */
+.tb-view-head { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px -8px; }
+.tb-view-title { margin: 0; font: 600 15px/1.3 Inter, "Segoe UI", sans-serif; color: var(--text); }
+.tb-back { color: var(--text); }
+/* In the chat: a closed card's quiet actions under its head, where they are seen without opening it. */
+.air-tc > .tc-actions { margin: 0; padding: 0 9px 8px 26px; }
+.air-tc > .pin-box { margin: 0 9px 9px 26px; }
+.tbt-kept { margin: 12px 0 0; font-size: 13px; line-height: 1.55; color: var(--text); }
+.tbt-kept-ask { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; }
+/* The foot: Import a file and Export… on the left, the shelf on the right. A file held over the panel is outlined. */
+.tb-foot { flex-wrap: wrap; row-gap: 4px; }
+.tb-foot > .tb-btn:first-child { margin-left: -8px; }
+.tb-foot > .tb-btn:last-child { margin-right: -8px; }
+.tb-foot-gap { flex: 1; }
+#toolbox.pk-dropping { outline: 2px dashed var(--text); outline-offset: -6px; }
+/* A pack, item by item, before anything is added: its kind, all of a program's code, the choice. */
+.pk-meta { margin: -6px 0 12px; font-size: 12px; line-height: 1.45; color: var(--dim); }
+.pk-kind { margin-right: 2px; font: 500 12px/1.3 Inter, "Segoe UI", sans-serif; color: var(--dim); }
+.pk-under { grid-column: 1 / -1; display: grid; gap: 8px; min-width: 0; margin-top: 8px; }
+.pk-warn { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.45; color: var(--text); }
+.pk-warn.error, .pk-not { color: var(--err); }
+.pk-note, .pk-have { margin: 0; font-size: 13px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.pk-have { font-weight: 600; }
+.pk-code {
+  margin: 0; max-height: 260px; overflow: auto; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 6px;
+  color: var(--text); background: var(--bg); font: 12px/1.5 var(--mono); white-space: pre; overscroll-behavior: contain;
+}
+.pk-code.pk-words { white-space: pre-wrap; max-height: 180px; }
+.pk-code:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.pk-widgets { margin: 0; padding: 0 0 0 2px; list-style: none; display: grid; gap: 2px; font-size: 13px; line-height: 1.45; }
+.pk-choice { margin-top: 2px; }
+.pk-acts { margin-top: 14px; }
+.pk-done { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.pk-done .tb-form-acts { flex-wrap: wrap; }
+.pk-not { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.5; }
+/* Export: a tick for each thing, grouped as the tabs are. */
+.pk-lists { display: grid; gap: 12px; }
+.pk-group-title { margin: 0 0 4px; font: 600 13px/1.3 Inter, "Segoe UI", sans-serif; color: var(--text); }
+.pk-ticks { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.pk-tick { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 10px; align-items: start; }
+.pk-tick.in { margin-left: 26px; }
+.pk-name { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.pk-line { font-size: 12px; line-height: 1.45; color: var(--dim); overflow-wrap: anywhere; }
+.pk-never { margin: 0; }
+.pk-added { font-weight: 600; }
+/* ── Packs' pages, their ticks, and a run's failure ──────────────────────────────────────────────────────────────
+   Export's one button in the page's bar with the count ticked beside it; a tick for a whole kind (a dash when some of
+   it is ticked); the foot's button of the page that shows marked as a chosen tab is; a run's failure under its row. */
+.tb-view-head { flex-wrap: wrap; row-gap: 6px; position: sticky; top: -14px; z-index: 3; margin-top: -14px; padding: 10px 0 8px;
+  margin-left: -8px; background: var(--bg); }
+.tb-view-head > .tb-foot-gap { flex: 1; }
+.pk-count { font-size: 13px; line-height: 1.45; color: var(--text); font-variant-numeric: tabular-nums; }
+.pk-count.error { color: var(--err); }
+.pk-group-head { display: flex; align-items: center; gap: 10px; margin: 0 0 6px; }
+.pk-group-head .pk-group-title { margin: 0; }
+.pk-group > .pk-ticks { padding-left: 26px; }
+.pk-group > .pk-ticks .pk-tick.in { margin-left: 26px; }
+.ap-tick[aria-checked="mixed"]::after {
+  content: ""; position: absolute; left: 3px; top: 6px; width: 7px; height: 0; border-top: 2px solid var(--text);
+}
+.tb-foot .tb-btn.current { color: var(--cs-on-ink); background: var(--cs-on); }
+.tbt-failed { margin: 0; font-size: 13px; line-height: 1.45; color: var(--err); overflow-wrap: anywhere; }
+.tbt-pin { margin-top: 2px; }
+.tb-asker .tb-form-acts { margin-top: -2px; }
+/* An order card that waits for its press keeps Place order in view at the chat's foot (as Allow and Deny do). */
+.air-tc:has(.tpo.proposed) { overflow: visible; }
+.tpo.proposed .tpo-acts { position: sticky; bottom: -6px; z-index: 1; margin: 0 -9px -7px; padding: 6px 9px 7px; background: var(--bg2);
+  box-shadow: 0 12px 0 var(--bg2); }
+/* MY DATA: the answers the assistant kept by name, under a heading of their own (24) */
+#md-kept { display: grid; gap: 6px; margin-top: 6px; padding-top: 12px; border-top: 1px solid var(--edge); }
+.md-kept-title { margin: 0; font: 600 14px/1.35 Inter, "Segoe UI", sans-serif; color: var(--text); }
+.md-kept-help { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text); }
+.md-kept-list { margin: 2px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.md-kept-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; line-height: 1.45; }
+.md-kept-name { font: 500 13px/1.45 var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.md-kept-rows { flex: none; font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+.md-kept-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+:is(.md-kept-clear, .md-kept-no) { padding: 2px 0; border: 0; color: var(--text); background: none; font: inherit; font-size: 13px;
+  text-decoration: underline 1px; text-underline-offset: 3px; cursor: pointer; }
+.md-kept-ask { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.md-kept-yes { padding: 4px 12px; border: 1px solid var(--cs-act-edge); border-radius: 6px; color: var(--cs-act-ink);
+  background: var(--cs-act); font: 600 13px/1.3 Inter, "Segoe UI", sans-serif; cursor: pointer; }
+.md-kept-said:empty { display: none; }
+/* A second way, said plainly: an outlined button beside the one strong action (New tool's Write it yourself) */
+.tb-btn.outline { padding: 4px 11px; border-color: var(--line-strong); }
+.tb-btn.outline:hover { border-color: var(--text); }
+/* A pack's page scrolls in one place only: its code and a skill's steps stand whole in it (the chat's Allow card keeps
+   its fourteen lines and their own scroll, beside Allow and Deny). */
+.pk-under .tb-code, .pk-under .pk-code.pk-words { max-height: none; overflow-y: visible; }
+.pk-under .tb-code-said { display: none; }
+/* ── A pack's long code folded to its first lines, the rest on asking; a failed turn said red */
+.tb-code-box.folded { display: grid; justify-items: start; gap: 2px; }
+.tb-code-box.folded > .tb-code { justify-self: stretch; }
+.tb-code-more { margin-left: -8px; text-decoration: underline 1px; text-underline-offset: 3px; }
+.tb-wait.failed > span { color: var(--err); }
+.pk-needs:empty { display: none; }
+.pk-needs { display: grid; gap: 4px; }
+.pk-need { margin: 0; font-size: 13px; line-height: 1.45; color: var(--text); }
+.pk-need.error { color: var(--err); }
+.pk-need .tb-btn { padding: 2px 6px; text-decoration: underline 1px; text-underline-offset: 3px; }
+.pk-tick.broken .pk-line { color: var(--err); }
+.tbt-failed.quiet { color: var(--text); }
+.tb-form-acts[hidden] { display: none; }   /* (Export's own button stands in the page's bar) */

@@ -49,6 +49,19 @@ FIELDS = {"broker", "client_id", "route", "what", "request", "since", "detail", 
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
+
+class _LoginMark:
+    """The held record's account of a request from the window on a broker bound to no account: a mark of the login it
+    went out under (order_proposals.account_mark, 2026-12-10), so an Ask again under another key is refused."""
+    def __eq__(self, other):
+        return isinstance(other, str) and other.startswith("login-") and len(other) == 30
+
+    def __repr__(self):
+        return "<a login mark>"
+
+
+LOGIN = _LoginMark()
+
 def held(c, headers=WIN_GET):
     r = c.get("/api/broker/held", headers=headers)
     assert r.status_code == 200, r.text
@@ -194,7 +207,7 @@ def test_the_route_is_the_windows_alone_and_answers_its_shape(client, home, cloc
                       "route": "/api/broker/order", "what": "order", "request": first,
                       "since": "2026-11-15T10:00:00Z", "detail": answer["detail"],
                       "code": "internal", "state": "unknown", "instrument": "EURUSD",
-                      "account": None}
+                      "account": LOGIN}
     assert answer["detail"].startswith("internal: the broker did not answer the order.place")
     assert (got[1]["route"], got[1]["what"], got[1]["request"], got[1]["since"],
             got[1]["state"], got[1]["instrument"]) == (
@@ -226,7 +239,7 @@ def test_each_route_holds_replaces_and_lets_go(client, home, clock, kind, settle
     assert got == [{"broker": "local", "client_id": body["client_id"], "route": route,
                     "what": WHAT[kind], "request": body, "since": "2026-11-15T10:00:00Z",
                     "detail": first["detail"], "code": "internal", "state": "unknown",
-                    "instrument": body.get("symbol"), "account": None}], got
+                    "instrument": body.get("symbol"), "account": LOGIN}], got
     assert on_disk(home) == got
     # 2. asked again, the kit gave up waiting: replaced, its first time kept
     clock["t"] = "2026-11-15T10:01:30Z"

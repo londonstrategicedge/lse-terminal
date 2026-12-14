@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
 import urllib.request
 
 PROTOCOL_FALLBACK = "2024-11-05"
@@ -158,32 +159,61 @@ CAPABILITY_TOOLS = [
          "order": {"type": "string", "description": "asc (default) or desc"},
          "limit": {"type": "integer", "maximum": 1000}}}},
     {"name": "import_lse_data",
-     "description": "Import history into My Data from an existing connection or public Polymarket outcomes. "
-                    "Use action=discover for connected source/dataset/product capabilities or "
-                    "action=search for the exact provider symbol. Ask before substituting a "
-                    "source or a product. Submit only after the user requests the import and "
-                    "provides the instrument and inclusive dates. Call again with job_id to "
-                    "check progress. The import uses the connection's quota; no key is needed in chat. "
-                    "Any quoted Databento charge requires the user's confirmation in the Terminal import review.",
+     "description": "Download history into the person's data library (My Data, listed under DATA in the "
+                    "WORKSPACE tab) from London Strategic Edge (source lse for Global Markets, cme, nasdaq), "
+                    "a connected vendor (databento, massive) or public Polymarket outcomes. When the person "
+                    "asks for data (pull, download, import, get, save it to my workspace or library), call "
+                    "this and do it: do not ask them to confirm, do not ask which instrument, and do not send "
+                    "them to a form. What they did not say is filled in: no instrument, the one on their "
+                    "chart; no dates, the last 90 days it has (the latest day for ticks, trades, quotes and "
+                    "orders, ten years for a series); no interval, 1h candles; no source, lse. When they name "
+                    "no instrument and no "
+                    "chart is open, choose it yourself and pass it: the one their open file or their datasets "
+                    "point to, else SP500.F, the S&P 500 future. "
+                    "Write the symbol as the charts do (EUR/USD, BTC/USD, SP500.F, NDX.IDX, "
+                    "AAPL, VOD.UK) and its dataset is found for you. For a name rather than a symbol (gold, "
+                    "the dollar index) use action=search first and pass that row's dataset and symbol. A "
+                    "government yield or an economic series is not an instrument: search dataset macro:yield "
+                    "(or one that discover lists) for it and pass that dataset. The economic calendar is "
+                    "dataset economic_calendar, with no symbol: it holds what is to come as well, and a region "
+                    "code (US) or an event's name narrows it. The "
+                    "call waits for the file and answers its rows, dataset name and path: say in one sentence "
+                    "what was saved and what you chose for them. A large download that is still running when "
+                    "the call answers finishes by itself, and the Terminal says so in the chat: say that it "
+                    "is on its way, do not wait for it. Several instruments are several calls, one "
+                    "after another. Never swap a source or a kind of data they named for another: if it "
+                    "cannot be had, say so. A vendor's quoted charge is approved by the person in the import "
+                    "window: tell them the amount. action=discover lists a source's datasets and products; "
+                    "job_id reads a download that is still running.",
      "inputSchema": {"type": "object", "properties": {
          "action": {"enum": ["discover", "search", "import"], "description": "Defaults to import"},
-         "source": {"enum": ["lse", "cme", "nasdaq", "databento", "massive", "polymarket"]},
-         "dataset": {"type": "string", "description": "Exact dataset ID returned by discover"},
-         "query": {"type": "string", "description": "Symbol or name for search"},
+         "source": {"enum": ["lse", "cme", "nasdaq", "databento", "massive", "polymarket"],
+                    "description": "Defaults to lse"},
+         "dataset": {"type": "string", "description": "A dataset ID from discover or from a search row. "
+                                                      "Left out for lse: found from the symbol"},
+         "query": {"type": "string", "description": "Symbol or name for search. With no dataset, every "
+                                                    "Global Markets dataset is searched"},
          "cursor": {"type": "string", "description": "Opaque next cursor for a vendor directory"},
          "offset": {"type": "integer", "description": "Next offset for an exchange directory"},
-         "symbol": {"type": "string", "description": "Exact symbol returned by search"},
-         "pair_id": {"type": "string", "description": "Exact LSE pair_id from search, if present"},
+         "symbol": {"type": "string", "description": "As the charts write it, or as a search row writes it "
+                                                     "with that row's dataset. Left out: the chart's instrument; "
+                                                     "with no chart open, pass one you chose"},
+         "pair_id": {"type": "string", "description": "The LSE pair_id of a search row, if present"},
          "status": {"enum": ["all", "open", "closed", "resolved"], "description": "Polymarket search filter"},
-         "product": {"type": "string", "description": "Exact product ID from discover, e.g. tick, series, prices or orders (Level 3)"},
+         "product": {"type": "string", "description": "A product ID from discover, e.g. candles, tick, series, "
+                                                      "prices or orders (Level 3). Left out: candles"},
          "schema": {"type": "string", "description": "Exact Databento schema when specified"},
-         "timeframe": {"type": "string", "description": "Use an interval from discover. Tick is event-level data."},
-         "from": {"type": "string", "description": "Inclusive YYYY-MM-DD start, or exact UTC timestamp for supported providers"},
-         "to": {"type": "string", "description": "Inclusive YYYY-MM-DD end, or exclusive UTC timestamp for supported providers"},
-         "folder": {"type": "string", "description": "My Data library folder; e.g. Downloads/ESZ6"},
+         "timeframe": {"type": "string", "description": "1s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d or 1w for lse "
+                                                        "candles. Left out: 1h. Tick is event-level data."},
+         "from": {"type": "string", "description": "Inclusive YYYY-MM-DD start, or exact UTC timestamp for "
+                                                   "supported providers. Left out: 90 days before the end"},
+         "to": {"type": "string", "description": "Inclusive YYYY-MM-DD end, or exclusive UTC timestamp for "
+                                                 "supported providers. Left out: the latest day it has"},
+         "folder": {"type": "string", "description": "A My Data folder, only when the person named one. "
+                                                     "Left out: the source's own folder (LSE)"},
          "region": {"type": "string", "description": "Optional economic calendar region code"},
          "event": {"type": "string", "description": "Optional economic calendar event name"},
-         "job_id": {"type": "string", "description": "Check an existing import job"}}}},
+         "job_id": {"type": "string", "description": "Read a download that was still running"}}}},
     # ── Machine learning (BACKTEST > MACHINE LEARNING, code-first) ──
     {"name": "list_ml_models",
      "description": "The terminal's 20 trainable ML models with their full "
@@ -366,7 +396,98 @@ CAPABILITY_TOOLS = [
          "path": {"type": "string",
                   "description": "workspace-relative, e.g. strategies/x.py"},
          "content": {"type": "string"}}}},
+    {"name": "lse_data",
+     "description": "London Strategic Edge's own data, read with the person's LSE key: prices and ticks of "
+                    "stocks, forex, crypto, futures, indices, commodities and US options, company profiles "
+                    "and financial reports, earnings, insider trades, the economic calendar and series, "
+                    "bond yields, Commitments of Traders. USE THIS for any market, company or economic "
+                    "figure. It reads and returns; it saves nothing (to put history into the person's "
+                    "library use import_lse_data). Call it first with tool='help' to see its tools and "
+                    "their parameters, then with tool= one of them and args= its parameters.",
+     "inputSchema": {"type": "object", "properties": {
+         "tool": {"type": "string", "description": "one of the data server's tools, or help"},
+         "args": {"type": "object", "description": "that tool's parameters"}},
+         "required": ["tool"]}},
+    {"name": "list_skills",
+     "description": "The person's saved skills: playbooks they (or you, on their word) saved to run again, "
+                    "each with a name and one sentence saying when to use it. Look here when a request "
+                    "sounds like something done before, when the person says to use or run a skill, or "
+                    "when they type a name starting with a slash. read_skill gives a skill's steps.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "read_skill",
+     "description": "The steps of one saved skill. Read it, then carry the steps out now, in order, with "
+                    "the tools you have.",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "the skill's name, as list_skills gives it"}},
+         "required": ["name"]}},
+    {"name": "save_skill",
+     "description": "Save a skill: a playbook the person can run again by typing /name in the chat. Use it "
+                    "when they ask you to remember how to do something, to make a skill, or to save what "
+                    "you have just worked out together. Write the steps for an agent that has not seen "
+                    "this conversation: what the person gives (an instrument, a date), which tools to "
+                    "call in which order with which settings, what to work out, and the exact shape of "
+                    "the answer. Leave out anything true only of today. Saving under an existing name "
+                    "replaces that skill.",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string",
+                  "description": "2 to 40 lower-case letters, digits and hyphens, e.g. earnings-preview"},
+         "description": {"type": "string", "description": "one sentence: when to use this skill"},
+         "steps": {"type": "string", "description": "the steps, in order, in plain words (markdown)"}},
+         "required": ["name", "description", "steps"]}},
+    # The Toolbox: what the person added (engine/my_tools.py) and the Terminal's own actions
+    # (engine/terminal_actions.py). The engine writes in what is registered now (lse_mcp.menu) and leaves terminal out
+    # while it has no action; these entries stand in only when the engine does not answer.
+    {"name": "my_tools",
+     "description": "Run a saved Python tool with tool= its name and args= its parameters. "
+                    "Use tool='list' for the full list or tool='help' with args={'tool': name} for one "
+                    "tool's description.",
+     "inputSchema": {"type": "object", "properties": {
+         "tool": {"type": "string", "description": "a tool's name, or list, help, save, delete"},
+         "args": {"type": "object", "description": "that tool's parameters"}},
+         "required": ["tool"]}},
+    {"name": "terminal",
+     "description": "The Terminal's own actions, done in the person's Terminal on their word. Give action= one of "
+                    "its actions and args= its parameters; action='help' lists them.",
+     "inputSchema": {"type": "object", "properties": {
+         "action": {"type": "string", "description": "which action, or help"},
+         "args": {"type": "object", "description": "that action's parameters"}},
+         "required": ["action"]}},
 ]
+
+# Which of the tools above only read, so Claude's CLI lets them through at the Ask level
+# (--allowedTools, server.py) and reading a figure, a skill or a file never prompts. Every other tool still asks through
+# the approver (ACTS: code that runs, a file or a note written, a download, a page opened on the person's screen, a
+# web address reached with the model's words). my_tools and terminal are let through because they ask their own card
+# before an acting call (engine/terminal_actions.py). tests/test_terminal_actions.py holds that every tool is one
+# of the two.
+READS = ("get_fills", "get_positions", "get_candles", "list_datasets", "get_economics", "list_ml_models",
+         "generate_ml_blueprint", "get_ml_job", "list_research", "read_research_paper", "read_guide", "recall",
+         "list_workspace", "read_workspace_file", "lse_data", "list_skills", "read_skill", "my_tools", "terminal")
+ACTS = ("run_backtest", "run_montecarlo", "run_walkforward", "import_lse_data", "build_ml_dataset", "run_ml_blueprint",
+        "open_in_app", "web_search", "fetch_url", "browse", "run_python", "remember", "write_workspace_file",
+        "save_skill")
+
+
+def claude_allowed_tools() -> str:
+    """Claude's --allowedTools: the Terminal's tools that only read, as Claude names them."""
+    return ",".join("mcp__lse_terminal__" + name for name in READS)
+
+
+def _engine_menu(port: int, token: str) -> list:
+    """The menu as the engine has it now: the same tools, with what only the engine knows written in (the data
+    server's present list of tools in lse_data). The list above when the engine does not answer in time."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/ai/tool-menu",
+            json.dumps({"token": token}).encode(), {"Content-Type": "application/json"})
+        tools = json.loads(urllib.request.urlopen(req, timeout=4).read().decode()).get("tools")
+        if isinstance(tools, list) and tools and all(isinstance(t, dict) and t.get("name") for t in tools):
+            return tools
+    except Exception:
+        pass
+    # Without the engine nothing says which of the Terminal's actions there are, so `terminal` is not offered.
+    return [tool for tool in CAPABILITY_TOOLS if tool["name"] != "terminal"]
+
 
 
 def main(port: int, token: str, role: str = "approve") -> int:
@@ -384,7 +505,7 @@ def main(port: int, token: str, role: str = "approve") -> int:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": f"lse-{role}", "version": "1.0"}}})
         elif method == "tools/list":
-            tools = CAPABILITY_TOOLS if role == "tools" else [{
+            tools = _engine_menu(port, token) if role == "tools" else [{
                 "name": "approve",
                 "description": "Ask the LSE Terminal user to approve or "
                                "deny a tool call",
@@ -405,6 +526,16 @@ def main(port: int, token: str, role: str = "approve") -> int:
                     {"Content-Type": "application/json"})
                 out = urllib.request.urlopen(req, timeout=180).read().decode()
                 reply = {"content": [{"type": "text", "text": out[:20000]}]}
+            except urllib.error.HTTPError as e:
+                # The engine says why in the body; without it the agent is told only "HTTP Error 400".
+                raw = e.read().decode("utf-8", "replace")
+                try:
+                    why = json.loads(raw).get("detail") or raw
+                except (ValueError, AttributeError):
+                    why = raw
+                reply = {"content": [{"type": "text",
+                                      "text": f"tool failed: {str(why)[:2000] or e}"}],
+                         "isError": True}
             except Exception as e:
                 reply = {"content": [{"type": "text",
                                       "text": f"tool failed: {e}"}],

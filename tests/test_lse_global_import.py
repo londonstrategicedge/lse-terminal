@@ -142,6 +142,21 @@ TICKS = (b"time,price,size,kind\n"
          b"2025-10-01 12:00:00.123456789,1.25,9007199254740994,trade\n")
 
 
+def test_a_selection_too_wide_is_refused_with_the_archives_two_figures_and_none_of_its_other_words():
+    """The archive says what a selection reads and what the plan allows. Told only "choose shorter dates", a person, or
+    an agent downloading for them, cannot tell how much shorter (ten years of daily candles on the free plan, 2026-12-05)."""
+    said = "This export would read 3,674,883 rows; your plan allows at most 2,500,000 rows an export. Choose shorter dates."
+    with pytest.raises(imports.GlobalProblem) as exc:
+        imports._error(413, {"code": "export-too-wide", "message": said, "status": 413})
+    assert exc.value.status == 413 and exc.value.code == "export-too-wide"
+    assert exc.value.message == ("This selection would read 3,674,883 rows and your LSE plan allows 2,500,000 rows in one "
+                                 "download. Choose shorter dates.")
+    for other in (None, "", 7, "Anything else the archive might say <b>here</b>.", said + " And more.", said.replace("3,674,883", "lots of")):
+        with pytest.raises(imports.GlobalProblem) as exc:
+            imports._error(413, {"code": "export-too-wide", "message": other})
+        assert exc.value.message == "This selection exceeds the LSE export limit. Choose shorter dates."
+
+
 def test_tick_import_verifies_receipt_and_preserves_distinct_same_time_rows():
     client, calls = fixture(export=data_response(TICKS))
     job = {}

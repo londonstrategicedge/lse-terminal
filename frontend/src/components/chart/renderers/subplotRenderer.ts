@@ -12,6 +12,7 @@
 // as part of the context object so the caller can read them after rendering.
 // ============================================================================
 
+import { inkOn, readable } from './chartInk';
 import type { Candle } from '../core/types';
 import { renderPineIndicator, type PineHitLayer } from './pineRenderer';
 
@@ -59,8 +60,10 @@ export interface SubplotRenderContext {
   // Index of the candle the user is hovering, or null if not hovering.
   // Used to show the indicator value at the hovered bar in the label area.
   hoveredCandleIndex: number | null;
-  // Colors from the chart theme, only textDim is needed for separator lines.
-  colors: { textDim: string; grid: string };
+  // Colors from the chart theme: textDim for separator lines, and the chart's background and text colour, which
+  // a pane's name and values and a Pine Script's writing have to be read on (paneInk below, pineRenderer.ts). A chart
+  // that hands no background over leaves that writing as it is.
+  colors: { textDim: string; grid: string; background?: string; text?: string };
   // Indicator config from the parent, used to read user-set colors and periods.
   // Typed as any because the full IndicatorConfig type is enormous and we only
   // read optional color/period fields from specific indicator keys.
@@ -81,6 +84,15 @@ export interface SubplotRenderContext {
   skipIndicators: boolean;
   // The key of the currently clicked/selected indicator (for selection dots).
   clickedIndicatorKey: string | null;
+}
+
+
+// A pane's name and its values are written straight onto the chart's background, the name in a fixed light grey and
+// the values in their lines' own colours. They are held to the chart's one rule (chartInk.ts): kept while they can be
+// read on this chart's background, otherwise moved towards its text colour. On a white chart the names were 1.5 to 1.
+export function paneInk(cx: { colors: { background?: string; text?: string } }, colour: string): string {
+  const bg = cx.colors.background;
+  return bg ? readable(colour, bg, cx.colors.text || inkOn(bg)) : colour;
 }
 
 // ── drawSimpleSubplot: the generic single-line subplot renderer ──────────
@@ -165,10 +177,10 @@ function drawSimpleSubplot(
   const hIdx = hoveredCandleIndex !== null ? hoveredCandleIndex : visible.startIndex + visible.candles.length - 1;
   const curVal = opts.data[hIdx];
   const valText = !isNaN(curVal) && isFinite(curVal) ? fmt(curVal) : '--';
-  ctx.fillStyle = '#d1d5db';
+  ctx.fillStyle = paneInk(cx, '#d1d5db');
   ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(opts.label, 5, spTop + 15);
-  ctx.fillStyle = opts.color;
+  ctx.fillStyle = paneInk(cx, opts.color);
   const lw = ctx.measureText(opts.label).width;
   ctx.fillText(valText, 13 + lw, spTop + 15);
   subplotLabelEndX[opts.boundsKey] = 13 + lw + ctx.measureText(valText).width + 8;
@@ -263,14 +275,14 @@ function drawGroupedSubplot(
 
   // Label: group name once, then each member's hovered/last value in its color.
   const hIdx = hoveredCandleIndex !== null ? hoveredCandleIndex : visible.startIndex + visible.candles.length - 1;
-  ctx.fillStyle = '#d1d5db';
+  ctx.fillStyle = paneInk(cx, '#d1d5db');
   ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText(group, 5, spTop + 15);
   let lx = 13 + ctx.measureText(group).width;
   for (const m of members) {
     const v = m.data[hIdx];
     const txt = !isNaN(v) && isFinite(v) ? v.toFixed(2) : '--';
-    ctx.fillStyle = m.kind === 'histogram' ? '#9ca3af' : m.color;
+    ctx.fillStyle = paneInk(cx, m.kind === 'histogram' ? '#9ca3af' : m.color);
     ctx.fillText(txt, lx, spTop + 15);
     lx += ctx.measureText(txt).width + 8;
   }
@@ -377,13 +389,13 @@ function drawDualLineSubplot(
   // Top-left label: indicator name + current value for each line in its color
   const hIdx = hoveredCandleIndex !== null ? hoveredCandleIndex : visible.startIndex + visible.candles.length - 1;
   ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillStyle = '#d1d5db';
+  ctx.fillStyle = paneInk(cx, '#d1d5db');
   ctx.fillText(label, 5, spTop + 15);
   let valX = 5 + ctx.measureText(label).width + 4;
   for (const line of lines) {
     const v = line.data[hIdx];
     const valText = !isNaN(v) && isFinite(v) ? v.toFixed(2) : '--';
-    ctx.fillStyle = line.color;
+    ctx.fillStyle = paneInk(cx, line.color);
     ctx.fillText(valText, valX, spTop + 15);
     valX += ctx.measureText(valText).width + 6;
   }
@@ -457,7 +469,7 @@ export function renderGenericSubplots(cx: SubplotRenderContext, startY: number):
         ctx.fillRect(x - barW / 2, Math.min(y0, yv), barW, Math.abs(yv - y0));
       }
     });
-    ctx.fillStyle = '#d1d5db'; ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif'; ctx.fillText('AO', 5, spTop + 15);
+    ctx.fillStyle = paneInk(cx, '#d1d5db'); ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif'; ctx.fillText('AO', 5, spTop + 15);
     subplotLabelEndX.ao = 5 + ctx.measureText('AO').width + 8;
     (indicatorBounds as any).ao = { top: spTop, bottom: spBottom };
     currentSubplotY = spBottom;

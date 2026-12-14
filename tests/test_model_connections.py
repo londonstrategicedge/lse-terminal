@@ -214,6 +214,29 @@ def test_stale_window_cannot_use_new_wallet_or_workspace(tmp_path, monkeypatch):
     assert upstream[-1] == ("api.lsedemo.com", "/chatbot-api/terminal/usage", "LSE-Key fixture-key-two")
 
 
+def test_a_restart_keeps_the_account_revision_and_only_a_new_key_changes_it(tmp_path, monkeypatch):
+    """every open window's first message after an engine restart failed as "Your LSE account
+    changed": the revision was keyed afresh at each start. It is now keyed once and kept, 0600, in the settings
+    folder, so only another credential changes it."""
+    from lse_terminal.engine import config
+
+    monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("LSE_API_KEY", raising=False)
+    monkeypatch.delenv("LSE_TERMINAL_KEY_ISSUER", raising=False)
+    config.set_lse_api_key("fixture-key-one")
+    origin, _, _, headers = models.managed_connection()
+    before = models.connection_revision(origin, headers)
+    models._revision_salts.clear()                     # the engine started again: nothing kept in memory
+    assert models.connection_revision(origin, headers) == before
+    models.checked_connection(before)                  # the window's revision from before the restart still holds
+    kept = tmp_path / "connection-revision.salt"
+    assert len(kept.read_bytes()) == 32 and stat.S_IMODE(kept.stat().st_mode) == 0o600
+    assert b"fixture-key-one" not in kept.read_bytes()
+    config.set_lse_api_key("fixture-key-two")
+    origin, _, _, headers = models.managed_connection()
+    assert models.connection_revision(origin, headers) != before
+
+
 def test_kimi_live_cached_offline_and_pinned_provenance(tmp_path, monkeypatch):
     from collections import OrderedDict
 
@@ -412,3 +435,14 @@ def test_managed_model_rollover_only_relays_current_issuer_ids(tmp_path, monkeyp
     assert send("codex").status_code == 404
     assert send(new["id"]).status_code == 200
     assert relayed == [old["id"], new["id"]]
+
+
+def test_demo_channel_signs_in_to_production_unless_a_replica_test_asks(monkeypatch):
+    # The Demo is handed to testers outside our own addresses, which the replica (lsedemo.com) refuses.
+    from lse_terminal.engine import model_connections
+    monkeypatch.setenv("LSE_TERMINAL_CHANNEL", "demo")
+    monkeypatch.delenv("LSE_TERMINAL_IDE_ENV", raising=False)
+    assert model_connections.site() == ("https://londonstrategicedge.com",
+                                        "https://api.londonstrategicedge.com/chatbot-api/terminal")
+    monkeypatch.setenv("LSE_TERMINAL_IDE_ENV", "demo")
+    assert model_connections.site()[0] == "https://lsedemo.com"

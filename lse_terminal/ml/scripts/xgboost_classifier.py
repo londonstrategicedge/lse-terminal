@@ -733,7 +733,7 @@ if __name__ == "__main__":
     
     # Build params dict
     if args.config:
-        with open(args.config, 'r') as f:
+        with open(args.config, 'r', encoding="utf-8") as f:
             params = json.load(f)
     else:
         params = dict(vars(args))

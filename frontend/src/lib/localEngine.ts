@@ -130,20 +130,24 @@ export async function fetchLocalCandles(
     // Explicit timeframe override, for callers whose table name does not
     // encode the timeframe (the rpc aggregation shim).
     timeframe?: string;
+    // The source, for a caller that is handed it (a pane of the multi-chart grid): its first request goes out
+    // before the mount layer has set the context, which then still names the engine's "demo" source.
+    provider?: string;
   } = {}
 ): Promise<CandleRow[]> {
   const symbol = options.symbol || ctx.symbol;
   if (!symbol) return [];
+  const provider = options.provider || ctx.provider;
 
   let timeframe = options.timeframe ?? resolveTimeframe(tableName);
-  if (ctx.provider === 'userdata') {
+  if (provider === 'userdata') {
     const native = (await datasetTimeframes())[symbol.toUpperCase()];
     const nm = tfMinutes(native || '');
     if (nm > 0 && tfMinutes(timeframe) > 0 && tfMinutes(timeframe) < nm) timeframe = native;
   }
 
   const url = new URL('/api/candles', window.location.origin);
-  url.searchParams.set('provider', ctx.provider);
+  url.searchParams.set('provider', provider);
   url.searchParams.set('symbol', symbol);
   url.searchParams.set('timeframe', timeframe);
   // The engine caps at 5000 server-side; ask for the caller's limit and let it

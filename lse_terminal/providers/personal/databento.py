@@ -29,6 +29,57 @@ def live_record(r):
     return row
 
 
+def dataset_name(publishers, dataset):
+    """A dataset's name from its publishers' descriptions, never the first of several.
+
+    A feed several venues publish is described once for each ('OPRA - NYSE American Options', 'OPRA - Cboe
+    Options', ...). Its name is, in this order: its own venue's plain description ('NYSE Trades' beside
+    'FINRA/NYSE TRF'); its own venue's description without ' - Consolidated' ('Databento US Equities Basic');
+    the head every description shares ('OPRA', 'Nasdaq Basic'); its code.
+    """
+    words = [str(p.get("description") or "").strip() for p in publishers]
+    words = [text for text in words if text]
+    if not words:
+        return dataset
+    if len(words) == 1:
+        return words[0]
+    venue = str(dataset).split(".", 1)[0]
+    own = [str(p["description"]).strip() for p in publishers if p.get("venue") == venue and p.get("description")]
+    for text in own:
+        if " - " not in text:
+            return text
+    for text in own:
+        if text.endswith(" - Consolidated"):
+            return text.removesuffix(" - Consolidated")
+    heads = {text.split(" - ", 1)[0].strip() for text in words}
+    if len(heads) == 1 and all(" - " in text for text in words):
+        return heads.pop()
+    return dataset
+
+
+_CONTRACT = re.compile(r"([A-Z0-9]+?)([FGHJKMNQUVXZ])(\d{1,2})")
+
+
+def contract_expiry(symbol, today=None):
+    """An outright futures contract's root, year and month from its symbol ('ESZ6' -> ('ES', 2026, 12)), else None.
+
+    One year digit is the first year from this one that ends in it: the vendor's dictionary is of the last few days,
+    so a contract in it has not expired in an earlier year.
+    """
+    match = _CONTRACT.fullmatch(str(symbol or ""))
+    if not match:
+        return None
+    digits = match[3]
+    if len(digits) == 2:
+        year = 2000 + int(digits)
+    else:
+        this = (today or datetime.now(timezone.utc).date()).year
+        year = this - this % 10 + int(digits)
+        if year < this:
+            year += 10
+    return match[1], year, "FGHJKMNQUVXZ".index(match[2]) + 1
+
+
 class Databento(RestSource):
     name = "databento"
     title = "Databento"
@@ -50,8 +101,8 @@ class Databento(RestSource):
             result = []
             for ds in datasets:
                 pubs = [p for p in publishers if p.get("dataset") == ds]
-                name = next((p["description"] for p in pubs if p.get("description")), ds)
-                result.append({"id": ds, "name": name, "venues": sorted({p["venue"] for p in pubs if p.get("venue")})})
+                result.append({"id": ds, "name": dataset_name(pubs, ds),
+                               "venues": sorted({p["venue"] for p in pubs if p.get("venue")})})
             return result
         return self.cached("markets", 300, discover, refresh)
 
@@ -175,7 +226,14 @@ class Databento(RestSource):
 
                 parent_spans = defaultdict(list)
                 parent_mappings = resolve(parents, "parent", "instrument_id")
-                for mappings in parent_mappings.values():
+                for key, mappings in parent_mappings.items():
+                    if key not in parents:
+                        # The vendor answers a parent with its contracts' own symbols as the keys (read 2026-12-09:
+                        # 46 for ES.FUT, 9,259 for ES.OPT). They are the names: asking the 9,305 numbers back, 500
+                        # at a time, was nineteen more calls and half a minute before a first search of ES showed.
+                        if mappings and isinstance(key, str) and key:
+                            names.add(key)
+                        continue
                     for mapping in mappings:
                         ident = str(mapping.get("s", ""))
                         if ident.isascii() and ident.isdigit():
@@ -193,8 +251,14 @@ class Databento(RestSource):
                                 first < end and start < last for start, end in parent_spans.get(ident, ())
                             ):
                                 names.add(name)
-            return sorted(names, key=lambda name: (name != term, name.upper() != upper,
-                          not bool(re.fullmatch(r"[A-Z0-9]+[FGHJKMNQUVXZ]\d{1,4}", name)), name))
+            def order(name):
+                # What was typed first; then the outright contracts, the nearest expiry first; then the spreads, the
+                # options, and the exchange's user-defined strategies last.
+                expiry = contract_expiry(name)
+                kind = 0 if expiry else 3 if name.startswith("UD:") else 2 if " " in name else 1
+                return (name != term, name.upper() != upper, kind, expiry[1:] if expiry else (0, 0), name)
+
+            return sorted(names, key=order)
 
         names = self.cached(("parent", market, term), 300, fetch, refresh)
         start = int(cursor or 0)
@@ -229,6 +293,24 @@ class Databento(RestSource):
                          "ORDER BY symbol COLLATE NOCASE,symbol LIMIT ? OFFSET ?", (term,limit+1,offset))]
         return {"items":[{"symbol":s,"name":s} for s in names[:limit]], "next":str(offset+limit) if len(names)>limit else "",
                 "refreshing":slot.get("busy",False), "message":slot.get("error","")}
+
+    def symbols(self, market):
+        """The dataset's whole dictionary as the last index read it, sorted, or None where there is none to hand
+        (not indexed yet, or a dataset the vendor resolves by product only). Never starts a read of the vendor."""
+        with self._lock:
+            slot = self._indices.get(market) or {}
+            path = slot.get("path")
+            if not path or slot.get("per_product"):
+                return None
+            if slot.get("names_of") == path:
+                return slot["names"]
+            try:
+                with closing(sqlite3.connect(path)) as db:
+                    names = [row[0] for row in db.execute("SELECT symbol FROM listings ORDER BY symbol COLLATE NOCASE,symbol")]
+            except sqlite3.Error:
+                return None
+            slot.update(names=names, names_of=path)
+            return names
 
     def historical_page(self, market, query, cursor, limit):
         if market != "OPRA.PILLAR":

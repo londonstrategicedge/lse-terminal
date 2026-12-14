@@ -25,7 +25,7 @@ const source = [
   app.match(/^const AIR_EFFORTS = .*;$/m)[0],
   between("const AIR_LEVELS = [", "function billingHint() {"),             // managedLevel, codexLevels, renderLevel
   between("const runTrades = new WeakMap();", "async function toolStudies("),   // tradesFor
-  cut("persistChat"), cut("modelSend"),
+  cut("persistChat"), cut("notSent"), app.match(/^  function sentNow\(s\) .*$/m)[0], app.match(/^  const STILL_ANSWERING = .*;$/m)[0], cut("modelSend"),
   "({renderLevel, codexLevels, managedLevel, tradesFor, runTrades, modelSend, TerminalModels, AIR_EFFORTS})",
 ].join("\n");
 
@@ -45,13 +45,14 @@ function list() {
   return box;
 }
 
-function page({agent = HOSTED, live = null, kept = {}, says = []} = {}) {
+function page({agent = HOSTED, live = null, kept = {}, says = [], answer = null} = {}) {
   const store = new Map(Object.entries(kept)), sessions = {}, level = list(), asked = [], saved = [];
   const context = vm.createContext({
     TextDecoder, AbortController, setTimeout, clearTimeout, leavingChatPage:false,
     ChatToolDetails: globalThis.ChatToolDetails,
     localStorage: {getItem: key => store.has(key) ? store.get(key) : null, setItem: (key, value) => { store.set(key, String(value)); }},
-    document: {createElement: () => ({})},
+    document: {createElement: () => ({}), dispatchEvent() {}},
+    Event: class { constructor(type) { this.type = type; } },
     $: id => id === "air-level" ? level : {value:""},
     ai: {agent, level:"", sessions},
     aiLiveModels: live ? {codex:live} : {},
@@ -59,16 +60,22 @@ function page({agent = HOSTED, live = null, kept = {}, says = []} = {}) {
     state: {lseConfigured:true, lseKeyStatus:"valid", provider:"lse", symbol:"NVDA", timeframe:"1h"},
     // the service, answering a message with the events of one turn
     fetch: async (url, options) => {
+      const own = answer && answer(url, options);
+      if (own) return own;
       asked.push({url, body:JSON.parse(options.body)});
       return new Response(says.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {status:200});
     },
-    chatId: () => "chat-1", loadChats: () => [], saveChats() {}, saveChatToDisk: entry => { saved.push(plain(entry)); },
+    chatId: () => "chat-" + (saved.length + 1), saveChats() {}, saveChatToDisk: entry => { saved.push(plain(entry)); },
+    loadChats: () => [...new Map(saved.map(entry => [entry.id, entry])).values()].reverse(),
     // the rest of the page, called and not looked at here
     exchangeBooks: {sessionBrief: () => ""},
-    chatRender() {}, billingHint() {}, showConnection() {}, focusLseKeyEntry() {}, hasGlobalLseKey: () => true,
+    chatRender() {}, billingHint() {}, showConnection() {}, focusLseKeyEntry() {}, hasGlobalLseKey: () => !!context.state.lseConfigured,
     chartTurn: () => ({}), brokerRowsFresh: async () => {}, aiContext: () => "", studyBrief: () => "", ChatCharts: {offer:""},
+    pushWorkspace: async () => {},      // the view told to the engine before a turn, for its own tools
+    aiNowLine: () => "Saturday 2026-12-05, 12:58 UTC",      // the day and the hour a turn says
     strategy: {track: () => ({accept: () => false, paintDelta() {}, finish: async () => {}}), interrupt() {}},
     finishChart: async () => {}, chartWork: new Map(), openToolChart() {}, oneLine: words => String(words),
+    lseKeyConnected: () => { context.state.lseConfigured = true; },
   });
   vm.runInContext(asset("model-connections.js") + "\n" + asset("chat-files.js")
     + "\nconst chatFiles = {messages:ChatFiles.messages, take() {}, render() {}};", context);
@@ -76,7 +83,7 @@ function page({agent = HOSTED, live = null, kept = {}, says = []} = {}) {
   Object.assign(lifted.TerminalModels.state, {loaded:true, connected:true, account_revision:"revision-1",
     profiles:[{id:OWN, label:"Own model", provider:"ollama"}]});
   const session = context.session;
-  return {...lifted, level, store, asked, saved, session, ai:context.ai,
+  return {...lifted, level, store, asked, saved, session, ai:context.ai, pageState:context.state,
     async send(words = "Is the dollar strong today?") {
       await lifted.modelSend(words);
       assert.deepEqual(plain(session(context.ai.agent).msgs.filter(row => row.kind === "error")), []);
@@ -268,4 +275,64 @@ test("a reopened chat marks the trades of the result its run card kept", async (
   assert.deepEqual(reopened, {trades:[trade(3000)], total:1, timeframe:"1h", periods:1});
   const spoiled = {msgs:[{...run("rsi_dip.py"), command:"not a result"}]};
   assert.equal(p.tradesFor(spoiled, spec, "NVDA"), null);
+});
+
+test("the first message after the LSE key changed is never lost in silence: the engine's reason is in the chat", async () => {
+  let revision = "revision-2", p = null;
+  p = page({answer: (url) => {
+    if (url === "/api/models/chat")
+      return new Response(JSON.stringify({detail:"Your LSE account changed. Review your message and try again."}), {status:412});
+    if (!String(url).includes("connections")) return null;
+    delete p.ai.sessions[HOSTED];        // what the page does on an account change: this model's chat begins afresh
+    return new Response(JSON.stringify({connected:true, account_revision:revision, site:"x"}), {status:200});
+  }});
+  const left = p.session(HOSTED);
+  await p.modelSend("Is the dollar strong today?");
+  assert.notEqual(p.session(HOSTED), left);
+  const rows = plain(p.session(HOSTED).msgs);
+  assert.deepEqual(rows.map(r => r.kind), ["note"], "the message is not left in the chat as if sent; one line says why");
+  assert.equal(rows[0].text, "Your LSE account changed. Your message was not sent: it is back in the box. Press Enter to send it on this account.");
+  assert.equal(p.TerminalModels.state.account_revision, "revision-2", "the next send carries the new account's revision");
+  assert.equal(p.session(HOSTED).busy, false);
+});
+
+test("a window that thinks it has no key asks the engine, takes the key it has, and sends; else it says why", async () => {
+  let engineHasKey = true;
+  const p = page({says:[{type:"text", text:"Hello."}, done], answer: (url) => String(url).includes("connections")
+    ? new Response(JSON.stringify(engineHasKey ? {connected:true, auth_method:"lse_key", account_revision:"revision-9", site:"x"}
+      : {connected:false, account_revision:"", site:"x"}), {status:200}) : null});
+  Object.assign(p.TerminalModels.state, {connected:false, account_revision:""});      // after Sign out and this page's reload
+  p.pageState.lseConfigured = false;
+  await p.modelSend("Say hello in one line.");
+  assert.equal(p.asked.at(-1)?.url, "/api/models/chat", "signed in again elsewhere: the message goes");
+  assert.deepEqual(plain(p.session(HOSTED).msgs).map(m => m.kind), ["user", "text"]);
+  // nobody signed in again: the chat says why, once however often Enter is pressed
+  assert.equal(p.pageState.lseConfigured, true, "the key the engine has is this window's too now");
+  engineHasKey = false;
+  p.pageState.lseConfigured = false;
+  p.session(HOSTED).msgs.length = 0;
+  Object.assign(p.TerminalModels.state, {connected:false, account_revision:""});
+  const before = p.asked.length;
+  await p.modelSend("Say hello in one line.");
+  await p.modelSend("Say hello in one line.");
+  assert.equal(p.asked.length, before, "nothing is sent");
+  assert.deepEqual(plain(p.session(HOSTED).msgs).map(m => m.text), [
+    "This window has no LSE key, so your message was not sent: it is back in the box. Enter your LSE API key at the top, then send it."]);
+});
+
+test("the line that said why a message did not go is gone once a message is sent", async () => {
+  const p = page({says:[{type:"text", text:"Yes."}, done]});
+  p.session(HOSTED).msgs.push({kind:"note", unsent:true, text:"Your LSE account changed. Your message was not sent: it is back in the box."});
+  await p.send();
+  assert.deepEqual(plain(p.session(HOSTED).msgs).map(m => m.kind), ["user", "text"]);
+});
+
+test("a message pressed while the assistant is still answering is said as such, never nothing", async () => {
+  const p = page();
+  p.session(HOSTED).busy = true;
+  await p.modelSend("Another question");
+  await p.modelSend("Another question");
+  assert.deepEqual(plain(p.session(HOSTED).msgs).map(m => m.text), [
+    "The assistant is still answering. Your message is in the box: send it when the answer has ended, or press Stop."]);
+  assert.equal(p.asked.length, 0);
 });

@@ -45,6 +45,7 @@
 <link rel="stylesheet" href="./chart/chart.css">
 <link rel="stylesheet" href="./dash/dash.css">
 <link rel="stylesheet" href="./assistant.css">
+<link rel="stylesheet" href="./toolbox.css">
 <link rel="stylesheet" href="./exchange-book.css">
 <link rel="stylesheet" href="./terminal-palettes.css">
 <link rel="stylesheet" href="./theme-picker.css">
@@ -91,7 +92,7 @@
          the document is guide.md next to this file and the same text is
          what every AI the terminal talks to reads (see the #guide section
          comment). Never hidden, hosted included: it is a static page. -->
-    <button id="rail-guide" class="rail-btn">TERMINAL WALKTHROUGH</button>
+    <button id="rail-guide" class="rail-btn"><span class="rail-word-long">TERMINAL </span>WALKTHROUGH</button>
     <!-- MY DATA lives top-right next to the theme toggle, not in the left
          rail. Same id + .rail-btn class, so the rail handlers and the
          hosted-mode hide in app.js keep working unchanged. -->
@@ -1309,12 +1310,19 @@ def my_ind(df, length=20):
       <button id="tpx-back" class="hidden" type="button"
               title="Switch this broker back to the account the request went out on.">Switch back</button>
     </div>
-    <!-- The ticket/assistant resize sash is GONE:
-         it existed so a long ticket positions list could be
-         traded against the chat, but those rows moved to the dock,
-         and a remembered drag height kept pinning the ticket
-         taller than its content, leaving a dead band under the margin
-         block. The ticket is content-sized and not user-resizable. -->
+    <!-- The ticket's size (tpxSize* in app.js): dragged up, the ticket folds
+         in steps (the margin figures, then the account's list and search,
+         then the account line, with a lower Buy/Sell bar), so the assistant
+         under it has more room; dragged down, they come back. The
+         instrument, its notice, SELL and BUY, the size with SL and TP and
+         any message are never folded. What is kept is the STEP, never a
+         height: the ticket is always exactly as tall as what it shows. The
+         sash that stood here before kept a height, which pinned the ticket
+         taller than its content and left a dead band under the margin block;
+         it was removed for that, and this is not that. -->
+    <div id="tpx-size" class="hidden" role="separator" aria-orientation="horizontal" tabindex="0"
+         aria-label="Ticket size" aria-controls="trade-panel" aria-valuemin="0" aria-valuemax="3" aria-valuenow="3"
+         title="Drag up to make the ticket smaller and the assistant longer. Double-click for the smallest, or for the whole ticket."></div>
     <!-- Rail widgets: the strip between the ticket and
          the assistant hosts user-picked cards (news wire, economic calendar,
          options board, quotes). Every card reads a route the engine already
@@ -1326,16 +1334,6 @@ def my_ind(df, length=20):
          so no new section name would save there). Shows on MARKETS only,
          same gate as the ticket. -->
     <div id="rw-stack" class="hidden"></div>
-    <!-- STRATEGY BRIEF: BACKTEST > ALGO DEVELOPMENT looked
-         like WORKSPACE > IDE, so on that page the assistant moves down and
-         this panel sits above it: pre-configured choices for the backtest
-         the user wants (dataset, approach, direction, horizon, risk, costs,
-         validation, a free line), and BUILD sends one precise request
-         through the assistant's own composer path. Choices persist. Shown
-         only while the Algo Development page is on screen (app.js
-         btBriefSync watches #pyide); the trade panel does the same for
-         MARKETS. Rendered by btBriefRender(). -->
-    <div id="bt-brief" class="hidden"></div>
     <div id="air-head">
       <!-- Collapse folds the rail to a slim reopen strip; lives on the LEFT
            edge, next to the edge it folds toward. -->
@@ -1576,7 +1574,13 @@ def my_ind(df, length=20):
 <script src="./chat-python.js"></script>
 <script src="./chat-workspace.js"></script>
 <script src="./import-instrument.js"></script>
+<script src="./toolbox.js"></script>
+<script src="./toolbox-tools.js"></script>
+<script src="./toolbox-packs.js"></script>
+<script src="./chat-pin.js"></script>
+<script src="./chat-order.js"></script>
 <script src="./app.js"></script>
 <script src="./dash/dash.js"></script>
+<script src="./dash-pins.js"></script>
 </body>
 </html>

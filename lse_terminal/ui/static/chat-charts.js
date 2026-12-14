@@ -95,6 +95,9 @@ const ChatCharts = (() => {
   function intent(words, task) {
     if (task === 'chart') return true;
     if (task && task !== 'auto') return false;
+    // "pin Apple's closes to my dashboard" keeps an answer on WORKSPACE > DASHBOARD (dash-pins.js): the assistant's
+    // work, not a drawing on the chart ("pin" is a making verb and "dashboard" a chart word below; 2026-12-10).
+    if (/\b(?:pin|keep|add|put)\b[^.!?;\n]*\b(?:to|on|onto)\s+(?:my|the)\s+(?:\w+\s+)?dashboards?\b/i.test(String(words))) return false;
     if (studyName.test(String(words).trim())) return true;
     // A request for a strategy or a backtest is not a chart request, whatever
     // else it says: "write a strategy, backtest it and show me the trades on
@@ -102,6 +105,12 @@ const ChatCharts = (() => {
     // request, and the turn drew two indicators and tested nothing
     // (2026-12-04). The backtest path opens the chart with its trades itself.
     if (/\b(?:backtest(?:s|ed|ing)?|strateg(?:y|ies))\b/i.test(String(words))) return false;
+    // Nor is a request to make, change or run one of the person's tools (engine/user_tools.py):
+    // "make me a tool that gives ... over the last five sessions" was sent off as a chart script with no tools.
+    if (/\b(?:make|build|create|write|save|change|edit|update|run|use)\b[^.!?\n]{0,40}?\btools?\b|\bmy tools?\b/i.test(String(words))) return false;
+    // Nor one to put the person's things in a pack to share (engine/packs.py), nor one naming a tool
+    // of theirs by its name: "put my gap_scan tool ... into one pack" was sent off as a Pine script called Gap Scan.
+    if (/\bpacks?\b|\.lsepack\b|\bexport\b[^.!?\n]{0,60}\b(?:tools?|skills?|boards?|dashboards?)\b|\bmy\s+[\w-]+\s+(?:tool|skill)s?\b/i.test(String(words))) return false;
     const clauses = String(words).split(/[.!?;\n]+|\b(?:and then|and also|then|but|and (?=(?:please |also )?(?:draw|add|mark|plot|shade|open|make|build|show|explain)\b))\s*/i);
     return clauses.some(clause => {
       const t = clause.trim().replace(/^(?:now|also)\s+/i, '');

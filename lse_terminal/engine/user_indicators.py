@@ -21,6 +21,7 @@ from pathlib import Path
 
 from lse_terminal.contracts.indicator import REGISTRY
 from lse_terminal.engine.config import config_dir
+from lse_terminal.textfiles import read_text as _read_text
 
 # Brue-language indicator scripts: no longer run (the Terminal's script
 # language for the chart is Pine Script). A .brue file a user wrote is still
@@ -103,7 +104,7 @@ def _bundled() -> tuple[list[dict], dict[str, str]]:
         if BUNDLED_PINE_DIR.is_dir():
             for path in sorted(BUNDLED_PINE_DIR.glob("*.pine")):
                 try:
-                    spec = pine_spec(path.stem, path.read_text())
+                    spec = pine_spec(path.stem, _read_text(path))
                 except Exception as e:
                     errors[path.name] = f"{type(e).__name__}: {e}"
                     continue
@@ -123,7 +124,7 @@ def _pine_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
-        return path.read_text()  # older desktop editors used the system encoding
+        return _read_text(path)  # older desktop editors used the system encoding
 
 
 class UserIndicators:
@@ -177,7 +178,7 @@ class UserIndicators:
         before = set(REGISTRY)
         mod_name = f"lse_terminal_user.{path.stem}"
         try:
-            source = path.read_text()
+            source = _read_text(path)
             module = types.ModuleType(mod_name)
             module.__file__ = str(path)
             sys.modules[mod_name] = module
@@ -260,7 +261,7 @@ class UserIndicators:
         path = indicators_dir() / filename
         if not path.exists():
             return None
-        return _pine_text(path) if filename.endswith(PINE_EXTS) else path.read_text()
+        return _pine_text(path) if filename.endswith(PINE_EXTS) else _read_text(path)
 
     def listing(self) -> list[dict]:
         files = sorted({p.name for p in indicators_dir().glob("*.py")}

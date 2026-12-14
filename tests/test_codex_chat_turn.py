@@ -132,10 +132,11 @@ def test_reasoning_a_web_search_and_a_tool_call_reach_the_page_and_a_card_carrie
     assert shown == [
         {"type": "thinking", "text": THOUGHT},                                  # a stretch with no words is no row
         {"type": "tool", "name": "search", "detail": QUERY},                    # a search with no query is no row
-        {"type": "tool_start", "id": "t1-item_4", "name": "get_candles", "detail": ""},
-        {"type": "tool_start", "id": "t1-item_4", "name": "get_candles", "detail": ""},
+        # the Terminal's own tool's card carries what it was given, for a later step to draw on (ToolCards)
+        {"type": "tool_start", "id": "t1-item_4", "name": "get_candles", "detail": "", "args": {"symbol": "EUR/USD", "timeframe": "1h"}},
+        {"type": "tool_start", "id": "t1-item_4", "name": "get_candles", "detail": "", "args": {"symbol": "EUR/USD", "timeframe": "1h"}},
         {"type": "tool_result", "id": "t1-item_4", "output": "240 candles", "is_error": False},
-        {"type": "tool_start", "id": "t1-item_5", "name": "notes.save", "detail": ""},
+        {"type": "tool_start", "id": "t1-item_5", "name": "notes.save", "detail": ""},              # another program's: not
         {"type": "tool_result", "id": "t1-item_5", "output": "MCP tool call requires approval", "is_error": True},
         {"type": "text", "text": "It fell on the jobs figure."},
     ]

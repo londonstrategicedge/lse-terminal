@@ -38,6 +38,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from lse_terminal.engine import config
+from lse_terminal.textfiles import read_text as _read_text
 
 # Sections the API will accept. An allowlist rather than free-form keys so a
 # bug (or a malicious page on the same origin) cannot grow the file unbounded
@@ -77,7 +78,7 @@ def path() -> Path:
 
 def load() -> dict:
     try:
-        data = json.loads(path().read_text())
+        data = json.loads(_read_text(path()))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
     # A hand-edited file that is valid JSON but not an object would break every
@@ -93,7 +94,7 @@ def save(doc: dict) -> None:
     # existing workspace. Write a sibling temp file, fsync, then rename.
     fd, tmp = tempfile.mkstemp(dir=str(d), prefix=".workspace-", suffix=".json")
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, indent=2)
             fh.write("\n")
             fh.flush()

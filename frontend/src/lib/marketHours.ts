@@ -107,6 +107,32 @@ const US_HOLIDAYS_2026 = [
   '2026-12-25', // Christmas
 ];
 
+const US_HOLIDAYS_2027 = [
+  '2027-01-01', // New Year's Day
+  '2027-01-18', // MLK Day
+  '2027-02-15', // Presidents Day
+  '2027-03-26', // Good Friday
+  '2027-05-31', // Memorial Day
+  '2027-06-18', // Juneteenth (observed)
+  '2027-07-05', // Independence Day (observed)
+  '2027-09-06', // Labor Day
+  '2027-11-25', // Thanksgiving
+  '2027-12-24', // Christmas (observed)
+];
+
+// New Year's Day 2028 is a Saturday and is not observed on the Friday before.
+const US_HOLIDAYS_2028 = [
+  '2028-01-17', // MLK Day
+  '2028-02-21', // Presidents Day
+  '2028-04-14', // Good Friday
+  '2028-05-29', // Memorial Day
+  '2028-06-19', // Juneteenth
+  '2028-07-04', // Independence Day
+  '2028-09-04', // Labor Day
+  '2028-11-23', // Thanksgiving
+  '2028-12-25', // Christmas
+];
+
 // Early close at 1pm ET
 const US_EARLY_CLOSE_2025 = [
   '2025-07-03', // Independence Day observed
@@ -117,6 +143,17 @@ const US_EARLY_CLOSE_2025 = [
 const US_EARLY_CLOSE_2026 = [
   '2026-11-27', // Day after Thanksgiving
   '2026-12-24', // Christmas Eve
+];
+
+// Christmas Eve 2027 is the observed holiday itself.
+const US_EARLY_CLOSE_2027 = [
+  '2027-11-26', // Day after Thanksgiving
+];
+
+// Christmas Eve 2028 is a Sunday.
+const US_EARLY_CLOSE_2028 = [
+  '2028-07-03', // Day before Independence Day
+  '2028-11-24', // Day after Thanksgiving
 ];
 
 const UK_HOLIDAYS_2025 = [
@@ -141,15 +178,43 @@ const UK_HOLIDAYS_2026 = [
   '2026-12-28', // Boxing Day (observed)
 ];
 
+const UK_HOLIDAYS_2027 = [
+  '2027-01-01', // New Year's Day
+  '2027-03-26', // Good Friday
+  '2027-03-29', // Easter Monday
+  '2027-05-03', // Early May Bank Holiday
+  '2027-05-31', // Spring Bank Holiday
+  '2027-08-30', // Summer Bank Holiday
+  '2027-12-27', // Christmas Day (observed)
+  '2027-12-28', // Boxing Day (observed)
+];
+
+const UK_HOLIDAYS_2028 = [
+  '2028-01-03', // New Year's Day (observed)
+  '2028-04-14', // Good Friday
+  '2028-04-17', // Easter Monday
+  '2028-05-01', // Early May Bank Holiday
+  '2028-05-29', // Spring Bank Holiday
+  '2028-08-28', // Summer Bank Holiday
+  '2028-12-25', // Christmas Day
+  '2028-12-26', // Boxing Day
+];
+
 const FOREX_CLOSED_DATES = [
   '2025-12-25', // Christmas Day
   '2026-01-01', // New Year's Day
   '2026-12-25', // Christmas Day
+  '2027-01-01', // New Year's Day
+  '2027-12-25', // Christmas Day
+  '2028-01-01', // New Year's Day
+  '2028-12-25', // Christmas Day
 ];
 
 const FOREX_REDUCED_LIQUIDITY = [
   '2025-12-24', '2025-12-26', '2025-12-31',
   '2026-01-02', '2026-12-24', '2026-12-26', '2026-12-31',
+  '2027-12-24', '2027-12-31',
+  '2028-12-26',
 ];
 
 // CME metals (Gold, Silver etc.) have a DIFFERENT holiday schedule than US stocks.
@@ -169,9 +234,42 @@ const CME_COMMODITY_HOLIDAYS_2026 = [
   '2026-12-25', // Christmas
 ];
 
+// From 2027 Thanksgiving is not listed: CME trades that day until its midday
+// halt and again from 6:00 PM ET, so the day is not a closed one.
+const CME_COMMODITY_HOLIDAYS_2027 = [
+  '2027-01-01', // New Year's Day
+  '2027-03-26', // Good Friday
+  '2027-12-24', // Christmas (observed)
+];
+
+// New Year's Day 2028 is a Saturday.
+const CME_COMMODITY_HOLIDAYS_2028 = [
+  '2028-04-14', // Good Friday
+  '2028-12-25', // Christmas
+];
+
+// The Friday after Thanksgiving in 2027 and 2028. New Year's Eve 2027 is a
+// Friday with a regular close, so it is not listed.
 const COMMODITY_EARLY_CLOSE = [
   '2025-12-24', '2025-12-31', '2025-11-28',
   '2026-12-24', '2026-12-31', '2026-11-27',
+  '2027-11-26',
+  '2028-11-24',
+];
+
+// One list per table for the checks below. A new year is added here once.
+const US_HOLIDAYS = [
+  ...US_HOLIDAYS_2025, ...US_HOLIDAYS_2026, ...US_HOLIDAYS_2027, ...US_HOLIDAYS_2028,
+];
+const US_EARLY_CLOSE = [
+  ...US_EARLY_CLOSE_2025, ...US_EARLY_CLOSE_2026, ...US_EARLY_CLOSE_2027, ...US_EARLY_CLOSE_2028,
+];
+const UK_HOLIDAYS = [
+  ...UK_HOLIDAYS_2025, ...UK_HOLIDAYS_2026, ...UK_HOLIDAYS_2027, ...UK_HOLIDAYS_2028,
+];
+const CME_COMMODITY_HOLIDAYS = [
+  ...CME_COMMODITY_HOLIDAYS_2025, ...CME_COMMODITY_HOLIDAYS_2026,
+  ...CME_COMMODITY_HOLIDAYS_2027, ...CME_COMMODITY_HOLIDAYS_2028,
 ];
 
 
@@ -283,12 +381,12 @@ const getTimeInTimezone = (tz: string, now: Date = new Date()): { hours: number;
 
 export const isUSHoliday = (date: Date): boolean => {
   const dateStr = getETDateString(date);
-  return [...US_HOLIDAYS_2025, ...US_HOLIDAYS_2026].includes(dateStr);
+  return US_HOLIDAYS.includes(dateStr);
 };
 
 export const isUSEarlyClose = (date: Date): boolean => {
   const dateStr = getETDateString(date);
-  return [...US_EARLY_CLOSE_2025, ...US_EARLY_CLOSE_2026].includes(dateStr);
+  return US_EARLY_CLOSE.includes(dateStr);
 };
 
 export const isUKHoliday = (date: Date): boolean => {
@@ -299,9 +397,9 @@ export const isUKHoliday = (date: Date): boolean => {
       year: 'numeric', month: '2-digit', day: '2-digit',
     });
     const dateStr = formatter.format(date);
-    return [...UK_HOLIDAYS_2025, ...UK_HOLIDAYS_2026].includes(dateStr);
+    return UK_HOLIDAYS.includes(dateStr);
   } catch {
-    return [...UK_HOLIDAYS_2025, ...UK_HOLIDAYS_2026].includes(getDateString(date));
+    return UK_HOLIDAYS.includes(getDateString(date));
   }
 };
 
@@ -425,7 +523,7 @@ export const isCommodityMarketOpen = (timestamp?: string | number | Date): boole
 
   // CME commodity holiday check (different from US stock holidays)
   const dateStr = getETDateString(date);
-  const isCMEHoliday = [...CME_COMMODITY_HOLIDAYS_2025, ...CME_COMMODITY_HOLIDAYS_2026].includes(dateStr);
+  const isCMEHoliday = CME_COMMODITY_HOLIDAYS.includes(dateStr);
   if (isCMEHoliday) return false;
 
   const et = getETTime(date);

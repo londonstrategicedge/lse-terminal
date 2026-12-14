@@ -40,12 +40,12 @@ import {
   getHTFTableName,
   getDailyTableName,
   fetchOandaHtf,
-  isLightBackground,
   useSymbolFormatters,
 } from "./hooks/useCandleFetch";
 import { useLiveCandleFromTicks, mergeLiveCandleWithHistory, clearTickCandleStorage, type LiveCandle } from "@/hooks/useLiveCandleFromTicks";
 import { PRICE_TAG_NEUTRAL } from "./core/types";
 import { useChartSettings } from '@/contexts/ChartSettingsContext';
+import { chartInks, inkOn } from './renderers/chartInk';
 
 
 
@@ -2006,33 +2006,43 @@ const ProCandlestickChart = ({
     const interval = setInterval(updateCountdown, 1000);
     return () => clearInterval(interval);
   }, [timeframe, startDate, pair]);
+  // The pane while it loads, or with nothing to show, stands on the chart's own background in the chart's ink, as
+  // the chart will: the app's ground there was a dark pane where a white chart was about to be.
+  const paneGround = customColors?.backgroundColor || savedChartSettings?.chart?.backgroundColor;
+  const paneStyle = paneGround ? { background: paneGround, color: inkOn(paneGround) } : undefined;
   if (loading || !tableMapLoaded) return (
-    <div className="flex flex-col items-center justify-center h-full bg-background gap-3">
+    <div className="flex flex-col items-center justify-center h-full bg-background gap-3" style={paneStyle}>
       <div className="relative">
-        <div className="w-10 h-10 border-2 border-primary/20 rounded-full" />
-        <div className="absolute inset-0 w-10 h-10 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+        <div className="w-10 h-10 border-2 rounded-full" style={{ borderColor: 'currentColor', opacity: 0.2 }} />
+        <div className="absolute inset-0 w-10 h-10 border-2 rounded-full animate-spin" style={{ borderColor: 'currentColor', borderTopColor: 'transparent' }} />
       </div>
-      <div className="text-muted-foreground animate-pulse text-sm">
+      <div className="animate-pulse text-sm" style={{ opacity: 0.8 }}>
         {startDate ? 'Loading historical data...' : 'Loading chart data...'}
       </div>
       {startDate && (
-        <div className="text-xs text-muted-foreground/60">
+        <div className="text-xs" style={{ opacity: 0.55 }}>
           This may take a few seconds for large date ranges
         </div>
       )}
     </div>
   );
-  if (candles.length === 0 && rawCandles.length === 0) return <div className="flex items-center justify-center h-full bg-background"><div className="text-muted-foreground">No data available</div></div>;
+  if (candles.length === 0 && rawCandles.length === 0) return <div className="flex items-center justify-center h-full bg-background" style={paneStyle}><div style={{ opacity: 0.8 }}>No data available</div></div>;
   const isDark = typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true;
 
+  // What the replay's chart writes and rules with is worked out from the background it really has (chartInks, as
+  // the main chart in mount.tsx): the text colour and the quiet ink; the axis label kept while it can be read; and a
+  // wick that cannot be told from the background takes its candle's body colour (the saved wicks and borders are
+  // black by default, so on a black background a candle here was a body with no high or low).
   const proChartColors = (() => {
     // If explicit customColors prop, use those
     if (customColors) {
       const bg = customColors.backgroundColor || (isDark ? '#000000' : '#ffffff');
       // Derive OHLC text color from actual background luminance, not page theme.
       // Prevents invisible white-on-white text when user has a light background in dark mode.
-      const bgIsLight = isLightBackground(bg);
-      return {
+      // (light or dark as the ink reckons it, so that the crosshair and the axis line go with the text colour on
+      // every background of the palette: plain lightness called seven of its mid-tones dark)
+      const bgIsLight = inkOn(bg) === '#000000';
+      return chartInks({
         background: bg,
         backgroundOpacity: customColors.backgroundOpacity ?? 100,
         grid: customColors.gridColor || (isDark ? '#1a1a1a' : '#f0f0f0'),
@@ -2054,7 +2064,7 @@ const ProCandlestickChart = ({
         // background is light, as it would be nearly invisible on white.
         axisLabel: bgIsLight ? '#000000' : '#b2b5be',
         axisLine: bgIsLight ? '#999999' : (customColors.axisLineColor || '#666666'),
-      };
+      });
     }
     // Otherwise, read from ChartSettingsContext (was localStorage, now context-backed)
     if (savedChartSettings) {
@@ -2062,8 +2072,8 @@ const ProCandlestickChart = ({
       const ch = savedChartSettings.chart;
       const savedBg = ch?.backgroundColor || (isDark ? '#000000' : '#ffffff');
       // Derive text color from actual background, same logic as customColors path above
-      const savedBgIsLight = isLightBackground(savedBg);
-      return {
+      const savedBgIsLight = inkOn(savedBg) === '#000000';
+      return chartInks({
         background: savedBg,
         backgroundOpacity: ch?.backgroundOpacity ?? 100,
         grid: ch?.gridColor || (isDark ? '#2a2e39' : '#e0e3eb'),
@@ -2083,7 +2093,7 @@ const ProCandlestickChart = ({
         // Force axis label contrast based on background luminance, same as customColors path
         axisLabel: savedBgIsLight ? '#000000' : '#b2b5be',
         axisLine: savedBgIsLight ? '#e0e3eb' : (ch?.axisLineColor || '#2a2e39'),
-      };
+      });
     }
     return undefined;
   })();
@@ -2107,7 +2117,8 @@ const ProCandlestickChart = ({
         <div style={{
           height: '100%',
           width: '40%',
-          background: 'linear-gradient(90deg, transparent, var(--primary), transparent)',
+          // the chart's ink: the theme's primary is the theme's text colour, not seen on a white chart in the dark app
+          background: `linear-gradient(90deg, transparent, ${proChartColors?.text || 'var(--primary)'}, transparent)`,
           animation: 'lse-progress-sweep 1.4s ease-in-out infinite',
         }} />
         <style>{`

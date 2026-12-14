@@ -51,6 +51,7 @@ from test_broker_terms import (  # noqa: F401 - fixtures
     LICENCE, WIN_GET, WIN_POST, _free_port, add_profile, call, client, connect, home,
     wait_for)
 from test_held_requests import (  # noqa: F401
+    LOGIN,
     LOST, REAL, REFUSED, RATE_LIMITED, _Engine, held, on_disk, record_file, script)
 
 T0 = "2026-11-15T10:00:00Z"
@@ -141,7 +142,7 @@ def test_the_entry_is_on_disk_as_out_before_the_hub_is_called(
     assert seen[0]["disk"] == [{
         "broker": "local", "client_id": body["client_id"], "route": ROUTE[kind],
         "what": WHAT[kind], "request": body, "since": T0, "detail": None, "code": None,
-        "state": "out", "instrument": _instrument(kind), "account": None}], seen
+        "state": "out", "instrument": _instrument(kind), "account": LOGIN}], seen
 
 
 @pytest.mark.parametrize("kind", ["order", "resting", "cancel", "close"])
@@ -193,7 +194,7 @@ def test_each_state_on_each_route(client, home, clock, kind):
     want = {"broker": "local", "client_id": body["client_id"], "route": ROUTE[kind],
             "what": WHAT[kind], "request": body, "since": T0, "detail": lost["detail"],
             "code": "internal", "state": "unknown", "instrument": _instrument(kind),
-            "account": None}
+            "account": LOGIN}
     assert held(client) == [want]
     assert on_disk(home) == [want]
     # asked again a minute later, and answered from the broker's record

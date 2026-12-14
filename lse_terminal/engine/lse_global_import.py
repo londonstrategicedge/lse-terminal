@@ -37,6 +37,10 @@ GLOBAL_PLANS = FREE_PLANS | {
 }
 
 
+TOO_WIDE = re.compile(r"This export would read (\d{1,3}(?:,\d{3}){0,5}) rows; your plan allows at most "
+                      r"(\d{1,3}(?:,\d{3}){0,5}) rows an export\. Choose shorter dates\.")
+
+
 class GlobalProblem(ImportProblem):
     def __init__(self, message, status, code="", detail=None):
         super().__init__(message, status)
@@ -60,6 +64,12 @@ def _error(status, body):
         429: "The LSE request or download allowance was reached. Check Usage and try again later.",
         503: "The LSE archive is busy. Try again shortly.",
     }
+    wide = TOO_WIDE.fullmatch(body.get("message")) if status == 413 and isinstance(body.get("message"), str) else None
+    if wide:
+        # The archive counts what a selection reads and says the plan's limit: with the two figures a person, or
+        # an agent downloading for them, can choose dates that fit. Only the figures are taken from its words.
+        raise GlobalProblem(f"This selection would read {wide[1]} rows and your LSE plan allows {wide[2]} rows in one "
+                            "download. Choose shorter dates.", 413, code, {"code": code} if code else None)
     if status in messages:
         detail = {"code": code} if code else {}
         retry_after = body.get("retry_after")

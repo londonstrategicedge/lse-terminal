@@ -14,6 +14,7 @@ terms_adapter.py --multi-accounts), whose book and idempotent record survive
 a reconnect; a lost answer is scripted. Nothing here reaches the network.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -174,3 +175,39 @@ def test_ask_again_on_another_account_is_refused_then_answered(client, home):
         (body["client_id"], "answered", True)]
     assert on_disk(home) == []
     assert _eurusd_qty(client) == 0.02        # not closed a second time
+
+
+def test_ask_again_after_the_key_changed_is_refused_on_an_account_with_no_id(client, home):
+    """An account with no id of its own (the LSE Demo Account behind a key; here the kit's paper engine with one
+    account, bound to nothing) is kept in the held record as a mark of the login the adapter was started with
+    (order_proposals.account_mark). The close goes out and its answer is lost; the adapter's login changes (another
+    key): the Ask again is refused before the broker, nothing is closed; the login back, it is answered once.
+    The record must identify the account even when the adapter has no account number."""
+    from lse_terminal.engine import order_proposals
+    add_profile("mb", terms=LICENCE, extra=("--resting",))
+    r = client.post("/api/broker/connect", json={"broker": "mb"}, headers=WIN_POST)
+    assert r.status_code == 200 and r.json().get("connected"), r.text
+    assert not client.hub.bound_account("mb")
+    pid = _position(client, 0.03)
+    script(client, "mb", "position.close", LOST, REAL)
+    body = {"broker": "mb", "position_id": pid, "qty": 0.01, "client_id": "lset-close-w8000002"}
+    r = client.post("/api/broker/close", json=body, headers=WIN_POST)
+    assert r.status_code == 400 and r.json()["unknown"] is True, r.text
+    [entry] = held(client)
+    assert entry["state"] == "unknown" and entry["account"].startswith("login-"), entry
+    assert _eurusd_qty(client) == 0.02
+    from lse_terminal.engine import config as cfg
+    assert (Path(cfg.config_dir()) / order_proposals.MARK_FILE).stat().st_mode & 0o777 == 0o600
+
+    conn = client.hub.conns["mb"]
+    was = dict(conn.env or {})
+    conn.env = {**was, "LSE_API_KEY": "another key"}         # another key: another account behind the same name
+    r = client.post("/api/broker/close", json=body, headers=WIN_POST)
+    assert (r.status_code, r.json()["code"]) == (409, "held_other_account"), r.text
+    assert "another key or login" in r.json()["detail"] and "another key\"" not in r.json()["detail"]
+    assert held(client) == [entry] and _eurusd_qty(client) == 0.02
+
+    conn.env = was
+    r = client.post("/api/broker/close", json=body, headers=WIN_POST)
+    assert r.status_code == 200, r.text
+    assert _eurusd_qty(client) == 0.02                        # answered from the broker's record: once in all

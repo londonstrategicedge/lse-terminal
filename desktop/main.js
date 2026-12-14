@@ -38,6 +38,12 @@ const os = require("os");
 const CHANNEL = (() => { try { return require("./package.json").lseChannel || "public"; } catch { return "public"; } })();
 const IS_DEMO = CHANNEL === "demo";
 const APP_TITLE = IS_DEMO ? "LSE Demo Terminal" : "LSE Terminal";
+// Windows shows a notification as a banner only for the app id its Start-menu shortcut carries, which the installer
+// sets to build.appId. Without this the app posts under Electron's default "electron.app.<name>" and rewrites the
+// shortcut's id: a notification reached Windows' history but no banner showed (a clean Windows 11, 2026-12-10).
+if (process.platform === "win32") {
+  app.setAppUserModelId(IS_DEMO ? "com.londonstrategicedge.terminal.demo" : "com.londonstrategicedge.terminal");
+}
 // Same path the engine's config_dir() resolves on every OS; the demo app
 // hands its own folder to the engine through LSE_TERMINAL_CONFIG_DIR.
 const CONFIG_DIR = process.env.LSE_TERMINAL_CONFIG_DIR || path.join(os.homedir(), ".config", IS_DEMO ? "lse-terminal-demo" : "lse-terminal");
@@ -328,7 +334,7 @@ function findFreePort(start, tries) {
 // new release is seen on the very next check, never a stale cached copy.
 // Downloads happen in the background; the user picks restart-now or
 // next-quit (autoInstallOnAppQuit), so an update can never block work.
-let autoUpdater = null;   // null = this build has no updater (dev, mac, no dep)
+let autoUpdater = null;   // null = updates unavailable for this build
 // Mirrored to the page so the header's UPDATE button can BE the restart
 // action instead of the app interrupting with a modal.
 const updateState = { phase: "idle", pct: 0, latest: "", available: false };
@@ -342,6 +348,7 @@ function updateSnapshot() {
 }
 
 function setupAutoUpdate() {
+  if (process.platform !== "win32" && process.platform !== "darwin") return;
   if (!app.isPackaged || require("./package.json").lseStandalonePreview || process.env.LSE_TERMINAL_DISABLE_UPDATES === "1") return;
   // macOS updates run through Squirrel.Mac, which only accepts a signed app
   // and needs latest-mac.yml on the feed; both hold since the Developer ID

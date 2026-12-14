@@ -79,8 +79,10 @@ def download(client, spec, userdata, job):
                     continue
                 for item in page:
                     stamp = _bound(item.get("datetime"))
+                    # The archive writes an event's 64-bit id in quotes ("501912141"); an older one sent a number.
+                    number = item.get("id")
                     if (stamp is None or not cursor <= stamp < finish or (last is not None and stamp < last)
-                            or type(item.get("id")) is not int):
+                            or not (type(number) is int or (type(number) is str and number.isascii() and number.isdigit()))):
                         raise ImportProblem("The calendar returned a missing or out-of-order event.", 502)
                     writer.writerow([_iso(stamp), *(item.get(field) for field in FIELDS)])
                     first, last = first or stamp, stamp

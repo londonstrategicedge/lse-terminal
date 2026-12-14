@@ -1,7 +1,4 @@
-// A data file clicked in the WORKSPACE explorer opens as a tab beside the code
-// (until 2026-12-04 the click only copied a read_csv line and opened nothing).
-// The walk of the real page is in the session's evidence; these hold the parts
-// a later edit could quietly undo.
+// Clicking a data file in the WORKSPACE explorer opens a tab beside the code.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -55,4 +52,23 @@ test("a data tab never becomes the code file RUN and the autosave read", () => {
   // a closed code tab is never left as the open file, also when a data tab ends up on screen
   assert.match(between("async function wsxCloseTab(path, deleted) {", "/* The newest tab left"),
     /if \(wsx\.open === path\) \{[^}]*?wsx\.open = \[\.\.\.wsx\.tabs\]\.reverse\(\)\.find\(\(t\) => !t\.startsWith\("data:"\)\) \|\| null;\s*if \(!wsx\.data\) \{ wsxShowLastTab\(\); return; \}/);
+});
+
+test("the file watcher leaves the first tool edit alone and loads a real external edit", async () => {
+  const path = "tools/change.py";
+  const buf = {disk: "template", content: "first edit", dirty: true};
+  const state = {bufs: {[path]: buf}};
+  let text = "template";
+  const fetch = async () => ({ok: true, json: async () => ({content: text})});
+  const reload = new Function("wsx", "fetch", "wsxRenderTabs",
+    between("async function wsxReloadFromDisk(path)", "async function wsxSave(path)") +
+    "; return wsxReloadFromDisk;")(state, fetch, () => {});
+  await reload(path);
+  assert.equal(buf.content, "first edit");
+  assert.equal(buf.dirty, true);
+  text = "external edit";
+  await reload(path);
+  assert.equal(buf.content, text);
+  assert.equal(buf.disk, text);
+  assert.equal(buf.dirty, false);
 });

@@ -38,6 +38,7 @@ import pandas as pd
 
 from lse_terminal.ml import catalog
 from lse_terminal.ml.env import python_argv
+from lse_terminal.textfiles import read_text as _read_text
 
 # Custom datasets built in the ML section (full frames: ts/OHLCV + any baked
 # feature columns; MY DATA's importer strips non-OHLCV columns, so these get
@@ -55,7 +56,7 @@ def _dataset_manifest_path() -> Path:
 
 def list_datasets() -> List[Dict[str, Any]]:
     try:
-        return list(json.loads(_dataset_manifest_path().read_text()).values())
+        return list(json.loads(_read_text(_dataset_manifest_path())).values())
     except (OSError, ValueError):
         return []
 
@@ -125,11 +126,11 @@ def build_dataset(
              "start": start, "end": end, "features": features or [],
              "file": str(path)}
     try:
-        manifest = json.loads(_dataset_manifest_path().read_text())
+        manifest = json.loads(_read_text(_dataset_manifest_path()))
     except (OSError, ValueError):
         manifest = {}
     manifest[slug] = entry
-    _dataset_manifest_path().write_text(json.dumps(manifest, indent=1))
+    _dataset_manifest_path().write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     return entry
 
 

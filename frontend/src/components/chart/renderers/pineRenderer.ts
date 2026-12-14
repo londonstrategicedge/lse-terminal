@@ -14,6 +14,7 @@
 
 import type { SubplotRenderContext } from './subplotRenderer';
 import type { PineVisuals, PineSeries, PineRef, PineMark, PineLabel, PineTable } from '@/lib/pine/pineClient';
+import { inkOn, readable, scriptText } from './chartInk';
 
 /** What the chart's indicator data carries for a Pine Script indicator. */
 export interface PineDrawn {
@@ -67,6 +68,8 @@ interface Area {
   yOf: (v: number) => number;
   /** A pane of the script's own: "above the bar" has no bar to stand on there. */
   pane: boolean;
+  /** The chart's background, which a script's writing has to be read on. Absent: the writing is as the script gave it. */
+  ground?: string;
 }
 
 interface View {
@@ -85,6 +88,44 @@ interface View {
 }
 
 const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
+// The colour a script's writing is drawn in (chartInk.ts, scriptText): its own, unless it stands on the chart or on
+// a fill the chart shows through and cannot be read there. A script names its colours without knowing the chart: the
+// assistant's "textcolor=color.black" on a label four fifths see-through read on a white chart and not on a black one.
+// Kept by its inputs, since a frame asks again for every label in view.
+const wordsKept = new Map<string, string>();
+function wordsColour(text: string, fill: string | null | undefined, area: Area, under?: string | null, under2?: string | null): string {
+  if (!area.ground || !text) return text;
+  const key = text + '|' + (fill || '') + '|' + (under || '') + '|' + (under2 || '') + '|' + area.ground;
+  let colour = wordsKept.get(key);
+  if (colour === undefined) {
+    if (wordsKept.size > 400) wordsKept.clear();
+    colour = scriptText(text, fill, area.ground, under, under2);
+    wordsKept.set(key, colour);
+  }
+  return colour;
+}
+
+// What a script has itself put under a label at bar `k` and price `price`: the box of its own the point lies in (the
+// last drawn, which is on top) and the background it gave that bar. A label's words are read on those before the chart:
+// white words set in a navy box of the script's stay white on a white chart.
+function underLabel(v: PineVisuals, k: number, price: number): { box: string; bar: string } {
+  let box = '';
+  for (let i = v.boxes.length - 1; i >= 0; i--) {
+    const b = v.boxes[i];
+    if (!b.bgcolor) continue;
+    const left = Math.min(b.left, b.right), right = Math.max(b.left, b.right);
+    if ((b.extend === 'left' || b.extend === 'both' || k >= left) && (b.extend === 'right' || b.extend === 'both' || k <= right)
+      && price <= Math.max(b.top, b.bottom) && price >= Math.min(b.top, b.bottom)) { box = b.bgcolor; break; }
+  }
+  let bar = '';
+  const at = Math.round(k);
+  for (let i = v.backgrounds.length - 1; i >= 0 && !bar; i--) {
+    const index = v.backgrounds[i].index[at];
+    if (index) bar = v.backgrounds[i].palette[index - 1] || '';
+  }
+  return { box, bar };
+}
 const SIZE: Record<string, number> = { tiny: 3, small: 4.5, normal: 6, large: 8, huge: 11, auto: 4.5 };
 const TEXT_SIZE: Record<string, number> = { tiny: 9, small: 10, normal: 12, large: 14, huge: 18, auto: 12 };
 
@@ -457,9 +498,9 @@ function drawMarks(cx: SubplotRenderContext, marks: PineMark[], view: View, area
       if (y !== y) continue;
       area.hit?.objects.rect(x - r - 2, y - r - 2, 2 * r + 4, 2 * r + 4);
       if (glyph === 'label_up' || glyph === 'labelup') {
-        drawBubble(ctx, mark.text, x, y - r, 'below', colour, mark.textcolor || '#FFFFFF', 10, area.hit);
+        drawBubble(ctx, mark.text, x, y - r, 'below', colour, wordsColour(mark.textcolor || '#FFFFFF', colour, area), 10, area.hit);
       } else if (glyph === 'label_down' || glyph === 'labeldown') {
-        drawBubble(ctx, mark.text, x, y + r, 'above', colour, mark.textcolor || '#FFFFFF', 10, area.hit);
+        drawBubble(ctx, mark.text, x, y + r, 'above', colour, wordsColour(mark.textcolor || '#FFFFFF', colour, area), 10, area.hit);
       } else {
         if (glyph === 'char') {
           ctx.fillStyle = colour;
@@ -473,7 +514,7 @@ function drawMarks(cx: SubplotRenderContext, marks: PineMark[], view: View, area
           drawGlyph(ctx, glyph, x, y, r, colour);
         }
         if (mark.text) {
-          ctx.fillStyle = mark.textcolor || colour;
+          ctx.fillStyle = wordsColour(mark.textcolor || colour, '', area);
           ctx.font = `10px ${FONT}`;
           ctx.textAlign = 'center';
           const baseline = over ? y - r - 4 : y + r + 11;
@@ -548,7 +589,7 @@ function drawBoxes(ctx: CanvasRenderingContext2D, v: PineVisuals, view: View, ar
       ctx.setLineDash([]);
     }
     if (box.text) {
-      ctx.fillStyle = box.text_color;
+      ctx.fillStyle = wordsColour(box.text_color, box.bgcolor, area);
       ctx.font = `11px ${FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -559,7 +600,7 @@ function drawBoxes(ctx: CanvasRenderingContext2D, v: PineVisuals, view: View, ar
   }
 }
 
-function drawLabel(cx: SubplotRenderContext, label: PineLabel, view: View, area: Area) {
+function drawLabel(cx: SubplotRenderContext, label: PineLabel, view: View, area: Area, v: PineVisuals) {
   const ctx = cx.ctx;
   const x = xOfK(view, label.x);
   if (x !== x || x < area.left - 200 || x > area.right + 200) return;
@@ -571,8 +612,12 @@ function drawLabel(cx: SubplotRenderContext, label: PineLabel, view: View, area:
   if (y !== y) return;
   const px = TEXT_SIZE[label.size] || 12;
   const style = label.style;
-  const ink = label.textcolor || '#FFFFFF';
-  if (style === 'none' || style === 'label_none') { drawBubble(ctx, label.text, x, y, 'centre', '', ink, px, area.hit); return; }
+  // words with no body stand on the chart itself; every other style has the label's own colour under them
+  const bare = style === 'none' || style === 'label_none';
+  // (only a label set at a price has a point a box can hold; one set above or below its bar stands clear of them)
+  const under = area.ground && label.yloc !== 'above' && label.yloc !== 'below' ? underLabel(v, label.x, label.y) : null;
+  const ink = wordsColour(label.textcolor || '#FFFFFF', bare ? '' : label.color, area, under && under.box, under && under.bar);
+  if (bare) { drawBubble(ctx, label.text, x, y, 'centre', '', ink, px, area.hit); return; }
   if (style === 'label_up') { drawBubble(ctx, label.text, x, y, 'below', label.color, ink, px, area.hit); return; }
   if (style === 'label_left') { drawBubble(ctx, label.text, x, y, 'right', label.color, ink, px, area.hit); return; }
   if (style === 'label_right') { drawBubble(ctx, label.text, x, y, 'left', label.color, ink, px, area.hit); return; }
@@ -587,7 +632,7 @@ function drawLabel(cx: SubplotRenderContext, label: PineLabel, view: View, area:
   area.hit?.objects.rect(x - r - 2, y - r - 2, 2 * r + 4, 2 * r + 4);
   drawGlyph(ctx, style, x, y, r, label.color || '#2962FF');
   if (label.text) {
-    ctx.fillStyle = label.textcolor || label.color || '#2962FF';
+    ctx.fillStyle = wordsColour(label.textcolor || label.color || '#2962FF', '', area, under && under.box, under && under.bar);
     ctx.font = `${px}px ${FONT}`;
     ctx.textAlign = 'center';
     ctx.fillText(label.text, x, y - r - 4);
@@ -641,7 +686,7 @@ function drawTable(ctx: CanvasRenderingContext2D, table: PineTable, area: Area) 
       ctx.lineWidth = table.border_width;
       ctx.strokeRect(cx0, cy0, w, h);
     }
-    ctx.fillStyle = cell.text_color;
+    ctx.fillStyle = wordsColour(cell.text_color, cell.bgcolor, area, table.bgcolor);
     ctx.font = `${TEXT_SIZE[cell.size] || 12}px ${FONT}`;
     ctx.textBaseline = 'middle';
     if (cell.halign === 'left') { ctx.textAlign = 'left'; ctx.fillText(cell.text, cx0 + 6, cy0 + h / 2); }
@@ -674,7 +719,7 @@ function drawAll(cx: SubplotRenderContext, id: string, v: PineVisuals, view: Vie
   for (let s = 0; s < v.series.length; s++) drawSeries(ctx, v.series[s], view, area);
   drawLines(ctx, v, view, area);
   drawMarks(cx, v.marks, view, area);
-  for (let l = 0; l < v.labels.length; l++) drawLabel(cx, v.labels[l], view, area);
+  for (let l = 0; l < v.labels.length; l++) drawLabel(cx, v.labels[l], view, area, v);
   for (let t = 0; t < v.tables.length; t++) drawTable(ctx, v.tables[t], area);
   if (cx.selectedPineId === id && area.hit) {
     ctx.strokeStyle = 'rgba(128,178,255,0.35)';
@@ -725,7 +770,7 @@ export function renderPineIndicator(cx: SubplotRenderContext, ci: PineDrawn, cur
   const view = v ? viewOf(cx, times, v.n) : null;
 
   if (ci.display !== 'subplot') {
-    const area: Area = { left: 0, right: cx.chartWidth, top: 0, bottom: cx.mainChartHeight, yOf: cx.mainPriceToY, pane: false };
+    const area: Area = { left: 0, right: cx.chartWidth, top: 0, bottom: cx.mainChartHeight, yOf: cx.mainPriceToY, pane: false, ground: cx.colors.background };
     if (v && view) drawAll(cx, ci.id, v, view, area);
     if (error) {
       ctx.fillStyle = '#ef4444';
@@ -768,7 +813,7 @@ export function renderPineIndicator(cx: SubplotRenderContext, ci: PineDrawn, cur
   const range = rangeMax - rangeMin || 1;
   const spH = cx.subplotHeight;
   const yOf = (value: number) => spTop + (1 - (value - rangeMin) / range) * spH;
-  const area: Area = { left: 0, right: cx.chartWidth, top: spTop, bottom: spBottom, yOf, pane: true };
+  const area: Area = { left: 0, right: cx.chartWidth, top: spTop, bottom: spBottom, yOf, pane: true, ground: cx.colors.background };
   if (v && view) drawAll(cx, ci.id, v, view, area);
 
   // the scale at the right, and the name with its values at the left
@@ -781,9 +826,12 @@ export function renderPineIndicator(cx: SubplotRenderContext, ci: PineDrawn, cur
     ctx.fillText(mid.toFixed(2), cx.chartWidth + 5, yOf(mid));
     ctx.fillText(rangeMax.toFixed(2), cx.chartWidth + 5, yOf(rangeMax));
   }
-  // the name in the chart theme's own ink, on the theme's own ground so that a level of the script does not run
-  // through the words (the theme is the page's: core/types.ts, getDefaultColors)
-  const light = typeof document !== 'undefined' && !document.documentElement.classList.contains('dark');
+  // the name in the chart's own ink, on a plate of the chart's own ground so that a level of the script does not run
+  // through the words. The ground is the chart's background (the user's, whatever the app's theme: chartInk.ts); a
+  // chart that hands none over is taken by the page's theme, as before.
+  const light = cx.colors.background
+    ? inkOn(cx.colors.background) === '#000000'
+    : typeof document !== 'undefined' && !document.documentElement.classList.contains('dark');
   ctx.font = `bold 12px ${FONT}`;
   const nameW = ctx.measureText(ci.name).width;
   ctx.fillStyle = light ? 'rgba(255,255,255,0.86)' : 'rgba(19,21,32,0.86)';
@@ -804,7 +852,8 @@ export function renderPineIndicator(cx: SubplotRenderContext, ci: PineDrawn, cur
       const series = v.series[s];
       const value = k >= 0 && k < series.values.length ? series.values[k] : NaN;
       const words = value === value ? value.toFixed(2) : '--';
-      ctx.fillStyle = k >= 0 && k < series.values.length ? colourAt(series, k) : series.color;
+      const own = k >= 0 && k < series.values.length ? colourAt(series, k) : series.color;
+      ctx.fillStyle = cx.colors.background ? readable(own, cx.colors.background, light ? '#000000' : '#ffffff') : own;
       ctx.fillText(words, endX, spTop + 15);
       endX += ctx.measureText(words).width + 8;
     }

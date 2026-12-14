@@ -12,64 +12,20 @@
 // colour (a navy line on the dark chart, a yellow one on the light chart); below LEGEND_MIN_CONTRAST the colour is
 // moved towards the chart's text colour until it can be read, so the name keeps the line's hue where it can.
 
-interface Rgb { r: number; g: number; b: number; a: number }
+// The colour reckoning itself (reading a colour, contrast, the walk towards the text colour) is the chart's one ink
+// module, chartInk.ts; the text colour handed in is worked out there from the chart's own background, so a name is
+// moved towards black on a white chart and towards white on a black one, whatever the app's theme.
+import { parseColour, contrast, MIN_CONTRAST, readable } from './chartInk';
 
-/** A colour as the chart and the Pine worker write one: #RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(). Anything else: null. */
-export function parseColour(value: unknown): Rgb | null {
-  if (typeof value !== 'string') return null;
-  const s = value.trim();
-  let m = /^#([0-9a-f]{3})$/i.exec(s);
-  if (m) {
-    const h = m[1];
-    return { r: parseInt(h[0] + h[0], 16), g: parseInt(h[1] + h[1], 16), b: parseInt(h[2] + h[2], 16), a: 1 };
-  }
-  m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(s);
-  if (m) {
-    const h = m[1];
-    return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16),
-      a: m[2] ? parseInt(m[2], 16) / 255 : 1 };
-  }
-  m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/i.exec(s);
-  if (m) {
-    const part = (t: string) => Math.max(0, Math.min(255, Number(t)));
-    const a = m[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(m[4])));
-    const c = { r: part(m[1]), g: part(m[2]), b: part(m[3]), a };
-    return isFinite(c.r + c.g + c.b + c.a) ? c : null;
-  }
-  return null;
-}
+export { parseColour, contrast };
 
-const linear = (v: number) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
-const luminance = (c: Rgb) => 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
-
-/** The contrast of two opaque colours as WCAG reckons it: 1 (the same) to 21 (black on white). */
-export function contrast(a: Rgb, b: Rgb): number {
-  const la = luminance(a), lb = luminance(b);
-  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
-}
-
-/** The least contrast against the chart's background at which a name is left in its plot's own colour. The chart's
- *  default line blue (#2962FF) stands at 3.3 on the dark chart (#212121) and 5.0 on the light one, and stays. */
-export const LEGEND_MIN_CONTRAST = 2.5;
-
-const mix = (from: Rgb, to: Rgb, t: number): Rgb =>
-  ({ r: from.r + (to.r - from.r) * t, g: from.g + (to.g - from.g) * t, b: from.b + (to.b - from.b) * t, a: 1 });
-const hex = (c: Rgb) => '#' + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+/** The least contrast against the chart's background at which a name is left in its plot's own colour. */
+export const LEGEND_MIN_CONTRAST = MIN_CONTRAST;
 
 /** The colour a legend name is written in: `own` as it is while it can be read on `background`, otherwise `own` moved
  *  towards `text` (the chart's text colour) as far as it takes. A colour this cannot read is left as it is. */
 export function legendColour(own: unknown, background: string, text: string): string {
-  if (typeof own !== 'string' || !own.trim()) return text;
-  const c = parseColour(own), bg = parseColour(background), fg = parseColour(text);
-  if (!c || !bg || !fg) return own;
-  const ground = { ...bg, a: 1 };
-  const seen = c.a < 1 ? mix(ground, { ...c, a: 1 }, c.a) : c;   // a see-through colour as it looks on the chart
-  if (contrast(seen, ground) >= LEGEND_MIN_CONTRAST) return own;
-  for (let t = 0.2; t < 0.99; t += 0.2) {
-    const moved = mix(seen, fg, t);
-    if (contrast(moved, ground) >= LEGEND_MIN_CONTRAST) return hex(moved);
-  }
-  return text;
+  return readable(own, background, text);
 }
 
 export interface LegendEntry { id: string; name?: string; display?: string; kind?: string; color?: string; data?: unknown }

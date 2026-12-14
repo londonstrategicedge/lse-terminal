@@ -1,14 +1,14 @@
 {
   "name": "lse-terminal-desktop",
   "productName": "LSE Terminal",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "LSE Terminal desktop app: local backtesting on the Brue engine",
   "main": "main.js",
   "author": "London Strategic Edge",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder"
+    "dist": "electron-builder --publish never"
   },
   "overrides": {
     "app-builder-lib": {
@@ -61,13 +61,6 @@
         "to": "terminal-icon.png"
       }
     ],
-    "linux": {
-      "target": [
-        "AppImage"
-      ],
-      "category": "Finance",
-      "icon": "build/icon.png"
-    },
     "mac": {
       "target": [
         "dmg",
@@ -101,7 +94,8 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
-    }
+    },
+    "beforePack": "./release-platform.js"
   },
   "lseChannel": "public"
 }

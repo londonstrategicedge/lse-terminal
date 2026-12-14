@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from fastapi import HTTPException
 
+from lse_terminal.providers.categories import display_category
+
 ROOT = Path(__file__).resolve().parents[1] / 'lse_terminal'
 
 def extracted(path, names, env):
@@ -37,7 +39,8 @@ class CurrentCatalogTests(unittest.TestCase):
     def provider(self, rows):
         client = CachedClient(rows)
         methods = extracted(ROOT/'providers/lse.py', {'_refresh_catalog','search'},
-            {'time':time, 'stock_listings':SimpleNamespace(market=lambda s:'us_stocks'), 'Instrument':SimpleNamespace, '_CANDLE_DATASETS':{'stocks','fx','crypto','futures'}})
+            {'time':time, 'stock_listings':SimpleNamespace(market=lambda s:'us_stocks'), 'Instrument':SimpleNamespace, '_CANDLE_DATASETS':{'stocks','fx','crypto','futures'},
+             'display_category':display_category})
         provider = SimpleNamespace(name='lse', _CATEGORY_ORDER=['Forex','Stocks','Crypto'],
                                   _lse=lambda:client, _regional_stocks=lambda:[])
         provider._instruments = lambda: provider._catalog
@@ -45,6 +48,19 @@ class CurrentCatalogTests(unittest.TestCase):
         provider.search = lambda query='',limit=50:methods['search'](provider, query, limit)
         provider.refresh()
         return provider, client
+    def test_volatility_indices_filed_as_indices_follow_vix_under_volatility(self):
+        def row(symbol, name, category):
+            return dict(symbol=symbol, name=name, dataset='futures', category=category, current=1)
+        provider, _ = self.provider([row('SPX.IDX', 'US 500', 'Indices'),
+                                     row('VXN.IDX', 'US Tech 100 Volatility', 'Indices'),
+                                     row('VIX.IDX', 'US 500 Volatility', 'Volatility'),
+                                     row('NDX.IDX', 'US Tech 100', 'Indices')])
+        groups = [i.category for i in provider._catalog]
+        self.assertEqual(groups, sorted(groups, key=groups.index))  # each group one run, one folder
+        self.assertEqual([i.symbol for i in provider._catalog if i.category == 'Volatility'], ['VIX.IDX', 'VXN.IDX'])
+        self.assertEqual([i.symbol for i in provider._catalog if i.category == 'Indices'], ['SPX.IDX', 'NDX.IDX'])
+        self.assertEqual(next(i for i in provider._catalog if i.symbol == 'VXN.IDX').meta['dataset'], 'futures')
+
     def test_brent_uses_its_own_name_when_the_old_sdk_label_is_returned(self):
         def row(symbol, name):
             return dict(symbol=symbol, name=name, dataset='futures', category='Futures', current=1)

@@ -16,6 +16,14 @@ test('explicit chart requests, questions and strategy tasks stay distinct',()=>{
  // a strategy or a backtest asked for with its trades shown on the chart is still a backtest (2026-12-04)
  assert.equal(charts.intent('Write a strategy that buys AAPL when the 14 period RSI on 1h bars drops below 30 and sells when it rises above 55, backtest it over the last year, and show me the trades on the chart.','auto'),false);
  assert.equal(charts.intent('Backtest a 20/50 EMA cross on EUR/USD and then plot the entries on the chart','auto'),false);
+ // a tool of the person's to make or run is the assistant's work with its tools, not a chart script
+ assert.equal(charts.intent('Make me a tool called week_change that gives the last close and the change over the last five sessions','auto'),false);
+ assert.equal(charts.intent("Make a tool that lists the week's biggest gaps",'auto'),false);
+ assert.equal(charts.intent('Run my tool movers and show me the volume','auto'),false);
+ // a pack of the person's things, or a tool of theirs named, is the assistant's work too
+ assert.equal(charts.intent('Put my gap_scan tool and my market-brief skill into one pack called Gap kit so I can send it to a friend','auto'),false);
+ assert.equal(charts.intent('Export my tools and my dashboard so I can share them','auto'),false);
+ assert.equal(charts.intent('Show me the biggest gaps on the chart','auto'),true);
  // the same words with nothing of a strategy in them are a chart request
  assert.equal(charts.intent('Mark where the 14 period RSI drops below 30 and show me those bars on the chart','auto'),true);
  assert.equal(charts.intent('Draw the 20 EMA on the chart','chart'),true);

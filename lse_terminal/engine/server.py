@@ -35,6 +35,7 @@ from lse_terminal.engine import chart_links, workspace
 from lse_terminal.engine.chart_python import ChartPython, chart_output, read_study
 from lse_terminal.engine.cli_workspace import CliWorkspaceChanges, workspace_source
 from lse_terminal.engine.streaming import bridge
+from lse_terminal.textfiles import read_text as _read_text
 
 _STATIC = Path(__file__).resolve().parent.parent / "ui" / "static"
 
@@ -866,6 +867,8 @@ def create_app() -> FastAPI:
     app.state.registry = reg
     app.state.user_indicators = user_indicators
 
+    engine_run = os.urandom(6).hex()
+
     @app.get("/api/health")
     def health():
         # ui_version: newest mtime of the served UI CODE. The page polls it
@@ -884,8 +887,10 @@ def create_app() -> FastAPI:
             )
         except ValueError:
             ui_version = 0
+        # run: this run of the engine. A window that sees it change knows the engine was restarted under it (the
+        # broker connections it showed are gone) and connects its demo account again (app.js tpbEngineBack).
         return {"ok": True, "version": __version__, "ui_version": ui_version,
-                "dev": os.environ.get("LSE_TERMINAL_DEV") == "1"}
+                "dev": os.environ.get("LSE_TERMINAL_DEV") == "1", "run": engine_run}
 
     @app.get("/api/providers")
     def providers():
@@ -1967,7 +1972,7 @@ def create_app() -> FastAPI:
             return None
         if ctx is None:
             try:
-                ctx = json.loads((ai_dir / "context.json").read_text())
+                ctx = json.loads(_read_text(ai_dir / "context.json"))
             except (OSError, ValueError):
                 ctx = None
         if not isinstance(ctx, dict):
@@ -2017,7 +2022,7 @@ def create_app() -> FastAPI:
     def _ai_write_workspace(body: AiWorkspaceIn, host: str) -> None:
         from lse_terminal.backtest.runner import TEMPLATE
         ai_dir.mkdir(parents=True, exist_ok=True)
-        (ai_dir / "strategy.py").write_text(body.script or "")
+        (ai_dir / "strategy.py").write_text(body.script or "", encoding="utf-8")
         import json as _json
         account, terminal, withheld = _withhold_context(
             body.provider, body.account, body.terminal)
@@ -2039,17 +2044,17 @@ def create_app() -> FastAPI:
             # What was left out and why, in the broker's terms' own words.
             ctx_doc["withheld"] = withheld
         (ai_dir / "context.json").write_text(
-            _json.dumps(ctx_doc, indent=2) + "\n")
+            _json.dumps(ctx_doc, indent=2) + "\n", encoding="utf-8")
         # The runner Claude uses to close its own loop: edit strategy.py,
         # run this, read the stats. Plain stdlib so it works on any Python.
         (ai_dir / "backtest.py").write_text(
             '#!/usr/bin/env python3\n'
             '"""Run strategy.py through the LSE Terminal engine and print the stats."""\n'
             'import json, sys, urllib.request\n'
-            'ctx = json.load(open("context.json"))\n'
+            'ctx = json.load(open("context.json", encoding="utf-8"))\n'
             'body = {"engine": "python", "provider": ctx["provider"],\n'
             '        "symbol": ctx["symbol"], "timeframe": ctx["timeframe"],\n'
-            '        "script": open("strategy.py").read(), "limit": 2000,\n'
+            '        "script": open("strategy.py", encoding="utf-8").read(), "limit": 2000,\n'
             '        "options": {"extended_stats": True}}\n'
             'req = urllib.request.Request(ctx["engine_url"] + "/api/backtest",\n'
             '    json.dumps(body).encode(), {"Content-Type": "application/json"})\n'
@@ -2061,7 +2066,7 @@ def create_app() -> FastAPI:
             'for k in sorted(s) if isinstance(s, dict) else []:\n'
             '    print(f"{k}: {s[k]}")\n'
             'print("trades:", len(r.get("trades", [])))\n'
-        )
+        , encoding="utf-8")
         # Workspace-scoped permissions: inside this folder Claude may edit
         # the strategy files and run the backtest helper without prompting.
         # Nothing broader; anything else still asks the user.
@@ -2080,7 +2085,7 @@ def create_app() -> FastAPI:
                 # agent subscription, not to us.
                 "WebSearch", "WebFetch",
             ]},
-        }, indent=2) + "\n")
+        }, indent=2) + "\n", encoding="utf-8")
         data_dir = cfg.config_dir() / "data"
         # The default brief the user's linked agent reads: what the app is,
         # where the user's data lives, and how to act on it. This IS the
@@ -2271,17 +2276,68 @@ def create_app() -> FastAPI:
             "  per-fold OOS efficiency), run_montecarlo (trade-resample\n"
             "  stress: drawdown percentiles, risk of ruin), get_economics\n"
             "  (the macro calendar: releases, surprises, next dates; built\n"
-            "  for event studies), import_lse_data (pull any databank\n"
-            "  instrument into the user's library by symbol/timeframe).\n"
+            "  for event studies), import_lse_data (downloads history into\n"
+            "  the user's library: when they ask for data, call it and do\n"
+            "  it; what they left out it fills in, and it never needs them\n"
+            "  to fill a form).\n"
             "  A finished strategy should ship with walkforward AND\n"
             "  montecarlo evidence, not just one in-sample backtest.\n"
+            "- FIGURES COME FROM lse_data, NOT FROM THE WEB. lse_data is\n"
+            "  London Strategic Edge's own data server, read with the\n"
+            "  user's key: prices and ticks, company profiles, reported\n"
+            "  financials (revenue, net income, EPS), earnings dates with\n"
+            "  estimates and actuals, insider trades, the economic calendar\n"
+            "  and series, bond yields, option chains and flow, Commitments\n"
+            "  of Traders. For ANY price, company figure, earnings number,\n"
+            "  economic release or yield, call lse_data(tool=...,\n"
+            "  args={...}) and answer from it: it is what the user pays\n"
+            "  for, it is exact and dated, and it answers in under a\n"
+            "  second. Its description lists its tools. Do not look such a\n"
+            "  figure up on the web, in a filing or a press release unless\n"
+            "  lse_data refused it or does not hold it, and then say so.\n"
+            "  It returns figures and saves nothing (import_lse_data saves\n"
+            "  history to the library).\n"
+            "- Skills are the user's saved playbooks IN THIS TERMINAL\n"
+            "  (skills/<name>/SKILL.md in the workspace). They are not your\n"
+            "  own CLI's skills: nothing under ~/.codex or ~/.claude is\n"
+            "  meant, and no skill-creator applies. list_skills names\n"
+            "  them; when a request matches one, or the user types /name,\n"
+            "  read_skill and carry its steps out. When they ask you to\n"
+            "  remember how to do something, or to make or save a skill,\n"
+            "  call save_skill(name, description, steps): it files the\n"
+            "  skill where the chat's / menu reads it and tells the user.\n"
+            "  Do not write the file yourself. Write steps a fresh agent\n"
+            "  could follow, built on lse_data and the tools here.\n"
+            "- The Toolbox (the button in the assistant's header) holds\n"
+            "  what the user added to THIS TERMINAL beyond skills, and\n"
+            "  two tools of yours reach all of it: my_tools and terminal.\n"
+            "  my_tools runs saved Python tools from tools/<name>.py in\n"
+            "  the workspace. When they say \"my X tool\", \"run X\", or\n"
+            "  type /X and X is not a skill, call my_tools(tool=\"X\",\n"
+            "  args={...}). my_tools(tool=\"list\") names everything,\n"
+            "  tool=\"help\" with args={\"tool\": name} gives one tool's\n"
+            "  parameters, and into=\"name\" keeps a table answer for the\n"
+            "  next tool to read. NEVER open a saved tool's file and run\n"
+            "  it yourself with run_python or the shell: my_tools gives\n"
+            "  it the user's data key and shows the answer as a card.\n"
+            "  When they ask you to make a tool, call my_tools(tool=\n"
+            "  \"save\", args={name, description, code}); they see the\n"
+            "  code on an Allow card before it is kept.\n"
+            "  terminal does the Terminal's own actions on their word:\n"
+            "  action=\"pin\" keeps an answer on their dashboard,\n"
+            "  \"propose_order\" fills in an order for THEM to place (you\n"
+            "  never place one), \"export\" writes a pack they can share,\n"
+            "  \"dashboard\" reads their boards; action=\"help\" with\n"
+            "  args={\"action\": name} gives one action's parameters.\n"
+            "  Only the user can open a pack in the Toolbox.\n"
             "- The web: web_search (live search), fetch_url (a page or PDF as\n"
             "  text), browse (renders JavaScript pages in a real browser).\n"
             "  Your training data has a cutoff and the user is asking today,\n"
-            "  so SEARCH before answering anything that turns on a current\n"
-            "  rate, release, policy or piece of news, and cite the URL. Do\n"
-            "  not search for numbers the terminal already has: the user's\n"
-            "  own prices, positions and P&L come from the tools above.\n"
+            "  so SEARCH before answering anything that turns on news, a\n"
+            "  policy, an event or the reason a market moved, and cite the\n"
+            "  URL. Do not search for numbers the terminal already has: the\n"
+            "  user's own prices, positions and P&L, and every figure\n"
+            "  lse_data holds, come from the tools above.\n"
             "- run_python runs Python in the workspace and returns stdout,\n"
             "  for analysis the terminal does not do itself (correlations,\n"
             "  distributions, joins, data-quality checks). Never use it to\n"
@@ -2336,21 +2392,31 @@ def create_app() -> FastAPI:
                 "Anything you write here is added to what every AI provider\n"
                 "in the panel is told. Trading style, preferred markets,\n"
                 "risk rules, tone: it all belongs here.\n"
-            )
-        user_txt = user_md.read_text().strip()
+            , encoding="utf-8")
+        user_txt = _read_text(user_md).strip()
         if user_txt:
             brief += "\n## The user's own instructions\n\n" + user_txt + "\n"
-        (ai_dir / "LSE-TERMINAL.md").write_text(brief)
-        # The user guide travels with the brief (same folder, so a plain
-        # Read reaches it); rewritten each push so an updated guide.md in
-        # the static dir is what the agent reads on its next turn.
-        (ai_dir / "GUIDE.md").write_text(guide_text())
         # Same brief under every context-file name the supported agents read
         # (CLAUDE.md: Claude; AGENTS.md: Codex/Kimi/Copilot/OpenCode;
         # GEMINI.md / QWEN.md: the gemini-cli family), so the panel behaves
-        # the same whichever agent the user signs in with.
-        for ctx_name in ("CLAUDE.md", "AGENTS.md", "GEMINI.md", "QWEN.md"):
-            (ai_dir / ctx_name).write_text(brief)
+        # the same whichever agent the user signs in with. The user guide
+        # travels with the brief (same folder, so a plain Read reaches it);
+        # rewritten each push so an updated guide.md in the static dir is
+        # what the agent reads on its next turn.
+        # Each file is written on its own and the push fails after the last
+        # with the first error: one that cannot be written leaves the others
+        # current. On Windows the guide's "→" in cp1252 stopped every push at
+        # GUIDE.md, so the four agents' files were never rewritten (2026-12-05).
+        failed = None
+        for name, text in (("LSE-TERMINAL.md", brief), ("CLAUDE.md", brief),
+                           ("AGENTS.md", brief), ("GEMINI.md", brief),
+                           ("QWEN.md", brief), ("GUIDE.md", guide_text())):
+            try:
+                (ai_dir / name).write_text(text, encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                failed = failed or exc
+        if failed:
+            raise failed
 
     @app.post("/api/ai/workspace")
     def ai_workspace(body: AiWorkspaceIn, request: Request):
@@ -2377,7 +2443,7 @@ def create_app() -> FastAPI:
         p = ai_dir / "strategy.py"
         if not p.exists():
             return {"source": None, "mtime": 0}
-        return {"source": p.read_text(), "mtime": p.stat().st_mtime}
+        return {"source": _read_text(p), "mtime": p.stat().st_mtime}
 
     # ── auto-update check ─────────────────────────────────────────────
     # The desktop app updates itself (electron-updater in desktop/main.js
@@ -2388,20 +2454,22 @@ def create_app() -> FastAPI:
     # in-process interval only spaces out the remote hits, it never serves
     # a stale answer past that window.
     RELEASES_BASE = "https://terminal.londonstrategicedge.com/releases/"
+    # Source installs on other platforms have no desktop installer.
+    UPDATE_FEED = {"win32": "latest.yml", "darwin": "latest-mac.yml"}.get(sys.platform)
     update_cache = {"t": 0.0, "latest": "", "path": ""}
 
     @app.get("/api/update/status")
     def update_status():
         import re as _re
         import urllib.request as _rq
-        if hosted:  # the hosted site instance is redeployed, never self-updated
+        if hosted or not UPDATE_FEED or os.environ.get("LSE_TERMINAL_CHANNEL") == "demo":
             return {"current": __version__, "latest": "", "update": False}
         now = time.time()
         if now - update_cache["t"] > 600:
             update_cache["t"] = now
             try:
                 req = _rq.Request(
-                    RELEASES_BASE + f"latest.yml?noCache={int(now)}",
+                    RELEASES_BASE + f"{UPDATE_FEED}?noCache={int(now)}",
                     headers={"Cache-Control": "no-cache",
                              "User-Agent": f"lse-terminal/{__version__}"})
                 text = _rq.urlopen(req, timeout=5).read().decode()
@@ -2438,7 +2506,7 @@ def create_app() -> FastAPI:
         for name in AI_MD_FILES:
             p = ai_dir / name
             files.append({"name": name, "editable": name == "USER.md",
-                          "content": p.read_text() if p.exists() else ""})
+                          "content": _read_text(p) if p.exists() else ""})
         return {"dir": str(ai_dir), "files": files}
 
     @app.post("/api/ai/instructions")
@@ -2448,7 +2516,7 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "only USER.md is editable; the other "
                                      "files are regenerated from it")
         ai_dir.mkdir(parents=True, exist_ok=True)
-        (ai_dir / "USER.md").write_text(body.content)
+        (ai_dir / "USER.md").write_text(body.content, encoding="utf-8")
         # The client follows a save with a workspace push, which rebuilds
         # every generated context file with the new instructions inside.
         return {"ok": True}
@@ -2850,7 +2918,7 @@ def create_app() -> FastAPI:
             # catches a half-written file just fails this poll and succeeds
             # on the next one, 250 ms later.
             try:
-                oauth = _json.loads(cred_path.read_text()).get("claudeAiOauth") or {}
+                oauth = _json.loads(_read_text(cred_path)).get("claudeAiOauth") or {}
             except (OSError, ValueError):
                 return False
             return bool(oauth.get("expiresAt", 0) > (time.time() - 7 * 86400) * 1000)
@@ -3112,12 +3180,12 @@ def create_app() -> FastAPI:
             return []
         if os.name == "posix":
             helper = cfg.config_dir() / "claude-key-helper.sh"
-            helper.write_text(f"#!/bin/sh\necho {key}\n")
+            helper.write_text(f"#!/bin/sh\necho {key}\n", encoding="utf-8")
             helper.chmod(0o700)
         else:
             # cmd-style helper; NOT yet verified on Windows.
             helper = cfg.config_dir() / "claude-key-helper.cmd"
-            helper.write_text(f"@echo {key}\n")
+            helper.write_text(f"@echo {key}\n", encoding="utf-8")
         return ["--settings", _json.dumps({"apiKeyHelper": str(helper)})]
 
     @app.post("/api/ai/settings")
@@ -3151,11 +3219,11 @@ def create_app() -> FastAPI:
                 raise HTTPException(400, "install the ChatGPT CLI first")
             if not key:
                 subprocess.run([binary, "logout"], capture_output=True,
-                               text=True, timeout=15)
+                               text=True, encoding="utf-8", errors="replace", timeout=15)
             else:
                 proc = subprocess.run([binary, "login", "--with-api-key"],
                                       input=key, capture_output=True,
-                                      text=True, timeout=30)
+                                      text=True, encoding="utf-8", errors="replace", timeout=30)
                 if proc.returncode != 0:
                     raise HTTPException(400, (proc.stderr or proc.stdout or
                                               "codex rejected the key").strip()[-300:])
@@ -3210,7 +3278,7 @@ def create_app() -> FastAPI:
                 if not p.exists():
                     result = False
                 else:
-                    oauth = _json.loads(p.read_text()).get("claudeAiOauth") or {}
+                    oauth = _json.loads(_read_text(p)).get("claudeAiOauth") or {}
                     cutoff_ms = (time.time() - 7 * 86400) * 1000
                     result = bool(oauth.get("expiresAt", 0) > cutoff_ms)
             elif name == "codex":
@@ -3220,7 +3288,7 @@ def create_app() -> FastAPI:
                 if binary:
                     proc = subprocess.run(
                         [binary, "login", "status"], capture_output=True,
-                        text=True, timeout=8)
+                        text=True, encoding="utf-8", errors="replace", timeout=8)
                     low = ((proc.stdout or "") + (proc.stderr or "")).lower()
                     if "not logged in" in low:
                         result = False
@@ -3257,14 +3325,14 @@ def create_app() -> FastAPI:
         Best-effort: None when the store is absent or the shape unknown."""
         try:
             if name == "claude":
-                d = _json.loads((Path.home() / ".claude.json").read_text())
+                d = _json.loads(_read_text(Path.home() / ".claude.json"))
                 acct = d.get("oauthAccount") or {}
                 email = str(acct.get("emailAddress") or "")
                 org = str(acct.get("organizationName") or "")
                 return {"email": email, "org": org} if email else None
             if name == "codex":
                 d = _json.loads(
-                    (Path.home() / ".codex" / "auth.json").read_text())
+                    _read_text(Path.home() / ".codex" / "auth.json"))
                 tokens = d.get("tokens") if isinstance(d.get("tokens"), dict) else {}
                 tok = tokens.get("id_token") or d.get("id_token")
                 email = ""
@@ -3299,7 +3367,7 @@ def create_app() -> FastAPI:
         if agent == "codex":
             try:
                 r = _sp.run([agent_bin, "logout"], capture_output=True,
-                            text=True, timeout=30)
+                            text=True, encoding="utf-8", errors="replace", timeout=30)
                 _authed_cache.clear()
                 return {"ok": True, "signed_out": r.returncode == 0,
                         "detail": (r.stdout or r.stderr or "")[:200]}
@@ -3502,7 +3570,9 @@ def create_app() -> FastAPI:
     # - not asked: the page's automatic update when the CLI is behind,
     #   between replies. On unless the user turned it off (/autoupdate off,
     #   the menu's row, the settings row): a setting never chosen reads as
-    #   on.
+    #   on: a CLI left behind lacks the newest models in its menu (a
+    #   Claude Code of 2.1.241 had no Opus 5.5). Before, nothing ran until
+    #   one choice.
     # Never while that provider is answering (the turn would be running the
     # program being replaced), one update at a time, and a failed or
     # unmoved update is remembered for this launch so the page does not
@@ -3775,6 +3845,34 @@ def create_app() -> FastAPI:
         # One short human line per tool call; the full input stays server-side.
         if not isinstance(tool_input, dict):
             return ""
+        if str(name).endswith("import_lse_data"):
+            # The download's card says what was asked for: the instrument (or
+            # the search), the interval and the dates, as far as named.
+            if tool_input.get("job_id"):
+                return "Checking the download"
+            action = tool_input.get("action") or "import"
+            if action == "search":
+                return ("Search " + str(tool_input.get("query") or tool_input.get("symbol") or ""))[:200]
+            if action == "discover":
+                return "What " + str(tool_input.get("source") or "lse") + " offers"
+            dates = (f"{tool_input['from']} to {tool_input['to']}"
+                     if tool_input.get("from") and tool_input.get("to") else "")
+            kind = tool_input.get("product") if tool_input.get("product") not in (None, "", "candles") \
+                else tool_input.get("timeframe")
+            what = tool_input.get("symbol") or tool_input.get("dataset") or "The chart's instrument"
+            return " · ".join(str(part) for part in (what, kind, dates) if part)[:200]
+        if str(name).endswith("lse_data"):
+            # What was read: the data server's tool and the instrument, company or series it was asked for.
+            inner = tool_input.get("args") if isinstance(tool_input.get("args"), dict) else tool_input
+            subject = next((inner.get(key) for key in ("symbol", "underlying", "query", "code", "dataset", "country")
+                            if inner.get(key)), "")
+            return " · ".join(str(part) for part in (tool_input.get("tool") or "help", subject) if part)[:200]
+        if str(name).endswith(("read_skill", "save_skill")):
+            return ("/" + str(tool_input.get("name") or ""))[:80]
+        if str(name).rsplit("__", 1)[-1] in ("my_tools", "terminal"):
+            # The Toolbox's two tools: what was called and on what; an approval's own words.
+            from lse_terminal.engine import terminal_actions
+            return terminal_actions.card_line(name, tool_input)
         for key in ("file_path", "command", "pattern", "url", "description",
                     "path", "prompt"):
             if tool_input.get(key):
@@ -3911,8 +4009,9 @@ def create_app() -> FastAPI:
         return delivered
 
     @app.get("/api/ui/events")
-    async def ui_events():
+    async def ui_events(request: Request):
         deny_hosted()
+        _self_url(request)      # every open window listens here: the engine's address is known while one is open
         q: asyncio.Queue = asyncio.Queue(maxsize=64)
         sub = (q, asyncio.get_running_loop())
         ui_event_subs.add(sub)
@@ -4071,12 +4170,16 @@ def create_app() -> FastAPI:
                 break
         return "\n\n".join(out)
 
+    # The address the engine last answered on, for a Toolbox job that runs without a request (Engine.engine_url).
+    engine_seen = {"url": ""}
+
     def _self_url(request) -> str:
         # This process IS the engine: self-calls go to the port THIS request
         # arrived on. context.json's engine_url can be stale (an earlier run
         # on another port), which turned every self-call into a 502.
-        return "http://127.0.0.1:%d" % (
+        engine_seen["url"] = "http://127.0.0.1:%d" % (
             (request.scope.get("server") or ("127.0.0.1", 7799))[1])
+        return engine_seen["url"]
 
     def _tool_dispatch(name: str, args: dict, engine_url: str,
                        token) -> str:
@@ -4085,10 +4188,62 @@ def create_app() -> FastAPI:
         # and the direct /mcp endpoint (token None: any local MCP client).
         # Returns plain text; HTTPException carries tool errors either way.
         try:
-            ctx = _json.loads((ai_dir / "context.json").read_text())
+            ctx = _json.loads(_read_text(ai_dir / "context.json"))
         except (OSError, ValueError):
             ctx = {}
         ctx["engine_url"] = engine_url
+        if name == "lse_data":
+            # London Strategic Edge's own MCP server, with the key this Terminal holds (engine/lse_mcp.py).
+            deny_hosted()
+            from lse_terminal.engine import lse_mcp
+            into = str((args or {}).get("into") or "").strip()
+            if into:
+                # A table answer kept whole by name in the person's library; the model is told its shape only.
+                from lse_terminal.engine import user_tools
+                return user_tools.keep(lse_mcp.call(args, cfg.get_lse_api_key(), whole=True), into,
+                                       what="lse_data " + str((args or {}).get("tool") or ""))
+            return lse_mcp.call(args, cfg.get_lse_api_key())
+        if name in ("my_tools", "terminal"):
+            # What the person added, and the Terminal's own actions (the contract: engine/terminal_actions.py).
+            # The door decides how an acting call is asked of the person (_toolbox_consent).
+            deny_hosted()
+            from lse_terminal.engine import my_tools, terminal_actions, model_connections as _turns
+            door = "cli" if token in approve_channels else (_turns.DOOR.get() or "mcp")
+            call = toolbox_engine.call(tool=name, door=door, token=token, engine_url=engine_url, screen=ctx,
+                                       card=_turns.CALL.get() if door == "hosted" else "")
+            return (my_tools if name == "my_tools" else terminal_actions).call(args or {}, call)
+        if name in ("list_skills", "read_skill", "save_skill"):
+            # The person's playbooks, text files under skills/ in their workspace (engine/skills.py).
+            from lse_terminal.engine import skills
+            if name == "list_skills":
+                return skills.lines(ws_dir(), _read_text)
+            if name == "read_skill":
+                try:
+                    return skills.reading(ws_dir(), args.get("name"), _read_text)
+                except skills.NoSkill as missing:
+                    raise HTTPException(404, str(missing)) from None
+            deny_hosted()
+            try:
+                skill, rel, content = skills.saving(args.get("name"), args.get("description"),
+                                                    args.get("steps") or args.get("body") or args.get("content"))
+            except ValueError as wrong:
+                raise HTTPException(400, str(wrong)) from None
+            skills.seed(ws_dir())        # the starters are the person's too, from the first moment
+            replaced = _ws_resolve(rel).is_file()
+            if replaced and token not in approve_channels:
+                # A skill is words a later agent will carry out, perhaps one with more access than the agent
+                # saving it. Where no Allow/Deny card can be shown (a hosted or personal model's turn, an
+                # outside MCP client), a new skill is saved and the chat says so; one the person already has
+                # is not rewritten under them.
+                raise HTTPException(409, f"A skill named /{skill} already exists and is not replaced from here. "
+                                    "Save this one under another name, or tell the person they can change "
+                                    f"/{skill} themselves in WORKSPACE, at {rel}.")
+            # Written as any file an agent writes into the workspace is: the same Allow/Deny card where the
+            # chat has one, the same note to the open editors; that write tells the chat a skill was saved.
+            _tool_dispatch("write_workspace_file", {"path": rel, "content": content}, engine_url, token)
+            return (f"{'Replaced' if replaced else 'Saved'} the skill /{skill}. The person runs it by typing "
+                    f"/{skill} in the chat (it is in the chat's / menu) and can read or change it in "
+                    f"WORKSPACE, at {rel}. Tell them its name and how to run it.")
         if name == "open_in_app":
             view = str(args.get("view") or "")
             ev = None
@@ -4158,7 +4313,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(404, f"no workspace file {args.get('path')!r}")
             if pth.stat().st_size > 512_000:
                 raise HTTPException(413, "file too large; read it in the editor")
-            return pth.read_text(errors="replace")
+            return _read_text(pth)
         if name == "write_workspace_file":
             rel = str(args.get("path") or "")
             content = str(args.get("content") or "")
@@ -4202,11 +4357,21 @@ def create_app() -> FastAPI:
             observed = ch.get("workspace_change")
             new_file = bool(observed and not pth.exists())
             before = ("" if new_file else workspace_source(pth)) if observed else None
+            # A skill's file (skills/<name>/SKILL.md) written through this tool is a skill saved, whether the
+            # agent called save_skill or wrote the file itself (ChatGPT did the second on 2026-12-08, by its own
+            # CLI's habit): the chat's / menu lists it and the chat says how to run it.
+            from lse_terminal.engine import skills as _skills
+            skill_name = _skills.name_of(rel)
+            skill_was = bool(skill_name) and pth.is_file()
             _ws_note_self_write(rel)
             pth.write_text(content, encoding="utf-8")
             if observed:
                 observed(pth, before, workspace_source(pth), new_file)
             ui_event_push({"type": "workspace_changed", "path": rel})
+            if skill_name:
+                from lse_terminal.engine import model_connections as _turns
+                ui_event_push({"type": "skills_changed", "name": skill_name, "saved": True, "replaced": skill_was,
+                               **({"call": _turns.CALL.get()} if _turns.CALL.get() else {})})
             return f"wrote {rel} ({len(content)} chars)"
         if name == "get_fills":
             # Closed trades and realised P&L, so "what was my last trade,
@@ -4541,10 +4706,10 @@ def create_app() -> FastAPI:
                 p = _ws_resolve(str(args["file"]))
                 if not p.is_file():
                     raise HTTPException(404, f"no workspace file {args['file']}")
-                script = p.read_text(errors="replace")
+                script = _read_text(p)
             if not script:
                 try:
-                    script = (ai_dir / "strategy.py").read_text()
+                    script = _read_text(ai_dir / "strategy.py")
                 except OSError:
                     pass
             if not script:
@@ -4612,7 +4777,7 @@ def create_app() -> FastAPI:
                 p = _ws_resolve(str(args["file"]))
                 if not p.is_file():
                     raise HTTPException(404, f"no workspace file {args['file']}")
-                script = p.read_text(errors="replace")
+                script = _read_text(p)
             if not script:
                 raise HTTPException(400, "give script=<python code> or "
                                          "file=<workspace path>")
@@ -4715,13 +4880,10 @@ def create_app() -> FastAPI:
         if name == "import_lse_data":
             import urllib.parse as _up
             import urllib.request as _rq
+            from lse_terminal.engine import agent_import
+            from lse_terminal.providers import userdata
 
-            port = ctx.get("engine_url", "http://127.0.0.1:7799")
-            action = args.get("action", "import")
-            job_id = str(args.get("job_id") or "")
-            source = str(args.get("source") or "lse")
-            dataset = str(args.get("dataset") or "")
-            api = port + "/api/lse/databank"
+            api = ctx.get("engine_url", "http://127.0.0.1:7799") + "/api/lse/databank"
 
             def request(path="", query=None, body=None):
                 url = api + path + ("?" + _up.urlencode(query) if query else "")
@@ -4739,54 +4901,70 @@ def create_app() -> FastAPI:
                     code = getattr(e, "code", None)
                     if code == 402 and isinstance(detail, dict):
                         message = detail.get("message") or "Databento requires payment approval."
-                        raise HTTPException(402, str(message)[:350] + " Open the import review in the Terminal to confirm.") from None
+                        raise HTTPException(402, str(message)[:350] + " The person approves a vendor's charge "
+                                            "themselves, in the import window (My Data, Import market data): "
+                                            "tell them the amount.") from None
                     raise HTTPException(code if isinstance(code, int) and 400 <= code < 500 else 502,
                                         str(detail)[:500]) from None
 
-            if action == "discover" and not job_id:
-                return _json.dumps(request(query={"source": source, "dataset": dataset}))
-            if action == "search" and not job_id:
-                if not dataset:
-                    raise HTTPException(400, "Choose a dataset from discover.")
-                directory = {"source": source, "dataset": dataset, "limit": 30,
-                             "query": str(args.get("query") or "")}
-                if args.get("cursor"):
-                    directory["cursor"] = str(args["cursor"])
-                if args.get("offset"):
-                    directory["offset"] = str(args["offset"])
-                if source == "polymarket":
-                    directory["status"] = str(args.get("status") or "all")
-                return _json.dumps(request("/catalog", directory))
-            if action != "import" and not job_id:
-                raise HTTPException(400, "Choose discover, search, or import.")
-            if not job_id:
-                body = {"source": source, "dataset": dataset,
-                        "symbol": str(args.get("symbol") or ""),
-                        "product": str(args.get("product") or ("series" if dataset.startswith("macro:") else "candles")),
-                        "timeframe": str(args.get("timeframe") or ("auto" if source == "polymarket" else "1h")),
-                        "start": str(args.get("from") or ""), "end": str(args.get("to") or ""),
-                        "folder": str(args.get("folder") or {"polymarket": "Polymarket", "massive": "Massive",
-                                                            "databento": "Databento"}.get(source, "LSE"))}
-                if args.get("pair_id"):
-                    body["pair_id"] = str(args["pair_id"])
-                if args.get("schema"):
-                    body["schema"] = str(args["schema"])
-                if source == "lse" and dataset == "economic_calendar":
-                    body.update(product="events", region=str(args.get("region") or ""),
-                                event=str(args.get("event") or ""))
-                if not all(body[field] for field in ("dataset", "start", "end")) or (
-                        dataset != "economic_calendar" and not body["symbol"]):
-                    raise HTTPException(400, "Choose a dataset, exact symbol, and both inclusive dates.")
-                job_id = str(request("/import", body=body)["job_id"])
-            job = request("/import/" + _up.quote(job_id, safe=""))
-            job["job_id"] = job_id
-            if job.get("status") not in ("done", "saved", "failed"):
-                job["note"] = "Still running. Check this job_id to see progress."
-            entry = job.get("entry") or {}
-            if entry.get("file"):
-                from lse_terminal.providers import userdata
-                job["path"] = str(userdata.data_dir() / entry["file"])
-            return _json.dumps(job)
+            # What the person did not say is settled there: the instrument on the chart, the last
+            # ninety days, 1h candles; and the call waits for its file.
+            chart = {"symbol": ctx.get("symbol")} if (ctx.get("provider") or "lse") == "lse" else None
+            import hashlib as _hl
+
+            from lse_terminal.engine import model_connections as _turns
+            saved_path = lambda file: str(userdata.data_dir() / file)
+            # The model's own call, where the turn names one: the page puts what follows on that call's card.
+            told = {"call": _turns.CALL.get()} if _turns.CALL.get() else {}
+
+            def landed(job_id, saved):
+                # Every open window lists the new dataset at once, and the chat's card of it says what landed.
+                ui_event_push({"type": "library_changed", "job": job_id, **told, "saved": saved,
+                               "symbol": saved.get("dataset_name") or "", "rows": saved.get("rows"),
+                               "folder": str(saved.get("folder") or "").removeprefix("My Data / "),
+                               "timeframe": saved.get("timeframe") or ""})
+
+            def progress(job_id, job, still=False):
+                ui_event_push({"type": "download_progress", "job": job_id, **told, **({"still": True} if still else {}),
+                               "detail": str(job.get("detail") or "")[:160]})
+
+            done = agent_import.run(
+                args, request, chart=chart, saved_path=saved_path,
+                # What was read of the archive a moment ago is this connection's alone.
+                account=_hl.sha256((cfg.get_lse_api_key() or "").encode()).hexdigest()[:16], progress=progress)
+            job_id = str(done.get("job_id") or "")
+            if done.get("status") == "done":
+                landed(job_id, done.get("saved") or {})
+            elif job_id and done.get("status") != "failed" and not args.get("job_id"):
+                # Still downloading when the call answered (a week of ticks on a home line takes minutes). It is
+                # watched to its end here, so that the person is told when it lands, or that it failed, with no
+                # agent asking; and its card goes on saying how far it is.
+                progress(job_id, done, still=True)
+
+                def watch():
+                    said, unread = done.get("detail"), 0
+                    for _ in range(1800):
+                        time.sleep(2)
+                        try:
+                            job = request("/import/" + _up.quote(job_id, safe=""))
+                            unread = 0
+                        except HTTPException as problem:
+                            unread += 1
+                            if problem.status_code == 404 or unread >= 5:
+                                return ui_event_push({"type": "download_failed", "job": job_id, **told,
+                                                      "text": "The download could not be followed to its end. Look for it under DATA."})
+                            continue
+                        if job.get("status") == "done":
+                            return landed(job_id, agent_import._report(job, job_id, saved_path).get("saved") or {})
+                        if job.get("status") == "failed":
+                            return ui_event_push({"type": "download_failed", "job": job_id, **told,
+                                                  "text": str(job.get("error") or job.get("detail") or "The download failed.")[:300]})
+                        if job.get("detail") and job.get("detail") != said:
+                            said = job["detail"]
+                            progress(job_id, job)
+                import threading as _th
+                _th.Thread(target=watch, daemon=True, name=f"lse-download-watch-{job_id}").start()
+            return _json.dumps(done)
         # ── the web ──
         # THIS machine fetches, on the user's own connection, exactly like the
         # research paper reader above. Nothing is proxied through LSE: we do
@@ -4815,7 +4993,7 @@ def create_app() -> FastAPI:
                 p = _ws_resolve(rel)
                 if not p.is_file():
                     raise HTTPException(404, f"no workspace file {rel!r}")
-                code = p.read_text()
+                code = _read_text(p)
             if not code.strip():
                 raise HTTPException(400, "run_python needs code= or file=")
             # Timeout is generous but hard: an agent's exploratory script that
@@ -4829,7 +5007,7 @@ def create_app() -> FastAPI:
             # config, where the first call died with ENOENT on the temp script.
             ai_dir.mkdir(parents=True, exist_ok=True)
             script = ai_dir / "_agent_run.py"
-            script.write_text(code)
+            script.write_text(code, encoding="utf-8")
             _ws_note_self_write("_agent_run.py")
             # In the frozen desktop build sys.executable IS lset-server.exe,
             # not a Python interpreter, so running [sys.executable, script]
@@ -4847,7 +5025,7 @@ def create_app() -> FastAPI:
             try:
                 proc = subprocess.run(
                     run_argv, cwd=str(ai_dir),
-                    capture_output=True, text=True, timeout=secs)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=secs)
             except subprocess.TimeoutExpired:
                 return _json.dumps({"error": f"timed out after {secs}s",
                                     "hint": "make it finish faster or raise timeout"})
@@ -4867,12 +5045,12 @@ def create_app() -> FastAPI:
 
             def _mem_load():
                 try:
-                    return _json.loads(mem_path.read_text())
+                    return _json.loads(_read_text(mem_path))
                 except (OSError, ValueError):
                     return []
 
             def _mem_save(items):
-                mem_path.write_text(_json.dumps(items, indent=1))
+                mem_path.write_text(_json.dumps(items, indent=1), encoding="utf-8")
 
             items = _mem_load()
             if name == "remember":
@@ -4919,11 +5097,50 @@ def create_app() -> FastAPI:
         # and what is actually callable can never drift apart. Names,
         # descriptions and parameter names only; nothing here is runnable,
         # which is why this one stays open where /mcp is deny_hosted.
-        return {"tools": [
+        from lse_terminal.engine import terminal_actions
+        from lse_terminal.engine.model_connections import ACT_TOOLS, READ_TOOLS
+        tools = [
             {"name": t["name"], "description": t["description"],
              "params": list(((t.get("inputSchema") or {})
                              .get("properties") or {}).keys())}
-            for t in CAPABILITY_TOOLS]}
+            for t in CAPABILITY_TOOLS
+            # the Terminal's actions are offered only while there is one
+            if t["name"] != "terminal" or terminal_actions.actions()]
+        # The ones a personal model connection is given (model_connections.read_specs), so its strip shows them all
+        return {"tools": tools, "personal": [t["name"] for t in tools if t["name"] in READ_TOOLS | ACT_TOOLS]}
+
+    @app.post("/api/ai/tool-menu")
+    def ai_tool_menu(body: dict, request: Request):
+        # The agents' bridge asks for the menu as the engine has it now (lse_data carrying the data server's
+        # present tools). Token-gated like /api/ai/tool-run: only a chat this engine started has one.
+        deny_hosted()
+        own_origin_only(request)
+        if not isinstance(body, dict) or body.get("token") not in approve_channels:
+            raise HTTPException(403, "no active chat session for this token")
+        from lse_terminal.engine import lse_mcp
+        return {"tools": lse_mcp.menu(CAPABILITY_TOOLS)}
+
+    @app.get("/api/ai/skills")
+    def ai_skills():
+        # The chat's "/" menu: every saved skill with its steps, which the page puts in front of the turn that
+        # runs it. Read-only and the person's own files.
+        deny_hosted()
+        from lse_terminal.engine import skills
+        return {"skills": skills.listing(ws_dir(), _read_text, steps=True), "unlisted": skills.unlisted(ws_dir())}
+
+    @app.delete("/api/ai/skills/{name}")
+    def ai_skill_delete(name: str, request: Request):
+        deny_hosted()
+        own_origin_only(request)
+        from lse_terminal.engine import skills
+        try:
+            gone = skills.remove(ws_dir(), name)
+        except skills.NoSkill as missing:
+            raise HTTPException(404, str(missing)) from None
+        rel = f"{skills.FOLDER}/{gone}/{skills.FILE}"
+        ui_event_push({"type": "workspace_removed", "path": rel})
+        ui_event_push({"type": "skills_changed", "name": gone, "saved": False})
+        return {"ok": True, "name": gone}
 
     def _mcp_reply(m: dict, engine_url: str):
         mid = m.get("id")
@@ -4942,8 +5159,9 @@ def create_app() -> FastAPI:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": mid, "result": {}}
         if method == "tools/list":
+            from lse_terminal.engine import lse_mcp
             return {"jsonrpc": "2.0", "id": mid,
-                    "result": {"tools": CAPABILITY_TOOLS}}
+                    "result": {"tools": lse_mcp.menu(CAPABILITY_TOOLS)}}
         if method == "tools/call":
             p = m.get("params") or {}
             try:
@@ -5025,7 +5243,13 @@ def create_app() -> FastAPI:
         except Exception:  # noqa: BLE001 - cannot tell: the careful answer
             return True
 
+    # A blanket approval would allow future tools to be saved without showing their code.
+    # Ask for each change and ignore any old "Always allow" rules for these two tools.
+    _ASKED_EACH_TIME = ("my_tools", "terminal")
+
     def _always_matches(tool: str, tool_input: dict) -> bool:
+        if str(tool).rsplit("__", 1)[-1] in _ASKED_EACH_TIME:
+            return False
         # An "always allow" never covers an order while such a connection is
         # live: the card is shown every time. (The engine refuses such an
         # order from a program anyway; this keeps the user's earlier "always"
@@ -5046,6 +5270,8 @@ def create_app() -> FastAPI:
         return False
 
     def _always_remember(tool: str, tool_input: dict) -> None:
+        if str(tool).rsplit("__", 1)[-1] in _ASKED_EACH_TIME:
+            return
         rules = _always_rules()
         entry = {"tool": tool}
         if tool == "Bash":
@@ -5077,7 +5303,11 @@ def create_app() -> FastAPI:
         ch["pending"][pid] = fut
         await ch["emit"]({"type": "permission", "pid": pid,
                           "tool": body.tool_name,
-                          "detail": _ai_tool_detail(body.tool_name, body.input)})
+                          "detail": _ai_tool_detail(body.tool_name, body.input),
+                          # what the Toolbox shows under its question (a tool's code), as it is
+                          # Up to a saved tool's whole code (user_tools.MAX_CODE), so the person sees all of it
+                          **({"preview": str(body.input["shown"])[:24000]}
+                             if isinstance(body.input, dict) and body.input.get("shown") else {})})
         try:
             decision, always = await asyncio.wait_for(fut, 280)
         except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -5096,6 +5326,68 @@ def create_app() -> FastAPI:
             return {"behavior": "allow", "updatedInput": body.input}
         return {"behavior": "deny",
                 "message": "the user declined this action in LSE Terminal"}
+
+    # ── The Toolbox's acting calls ───────────────────
+    # How an acting call of my_tools or terminal is asked of the person, door by door (the contract is in
+    # engine/terminal_actions.py). A CLI chat: the chat's own Allow/Deny card above, as write_workspace_file asks.
+    # A model on LSE credits or a personal connection: the same card, drawn by the page, which those turns reach only
+    # over the event bus; the click comes back to /api/ai/approve-reply. An outside program on /mcp asked in its own
+    # permission prompt. Nothing is done without an Allow, and the model is told why in a sentence.
+    page_asks: dict = {}
+    PAGE_ASK_SECONDS = 120          # a hosted turn waits 150 s for a Terminal's tool
+    declined = ("The person declined this in the chat, so it was not done. Do not ask again unless they say so.")
+
+    def _toolbox_consent(call, detail: str, preview: str = "") -> None:
+        asked = {"detail": detail, **({"shown": preview} if preview else {})}
+        if call.door == "mcp":
+            return
+        if call.door == "cli":
+            ch = approve_channels.get(call.token) or {}
+            if (ch.get("state") or {}).get("autonomy", "ask") == "full":
+                return
+            import urllib.request as _rq
+            req = _rq.Request(call.engine_url() + "/api/ai/approve-request",
+                              _json.dumps({"token": call.token, "tool_name": call.tool, "input": asked}).encode(),
+                              {"Content-Type": "application/json"})
+            try:
+                decision = _json.loads(_rq.urlopen(req, timeout=300).read())
+            except Exception:
+                raise HTTPException(502, "The person could not be asked just now, so nothing was done.") from None
+            if decision.get("behavior") != "allow":
+                raise HTTPException(403, declined)
+            return
+        import threading as _th
+        import uuid as _uuid
+        pid = _uuid.uuid4().hex[:12]
+        entry = {"done": _th.Event(), "decision": "deny"}
+        page_asks[pid] = entry
+        try:
+            heard = ui_event_push({"type": "permission", "pid": pid, "tool": call.tool, "detail": detail,
+                                   "preview": preview, "call": call.card, "door": call.door})
+            if not heard:
+                raise HTTPException(403, "No LSE Terminal window is open to ask the person, so nothing was done.")
+            if not entry["done"].wait(PAGE_ASK_SECONDS):
+                ui_event_push({"type": "permission_settled", "pid": pid, "decision": "late"})
+                raise HTTPException(403, "The person did not answer within two minutes, so nothing was done. Ask "
+                                    "them in words whether to go ahead.")
+        finally:
+            page_asks.pop(pid, None)
+        if entry["decision"] != "allow":
+            raise HTTPException(403, declined)
+
+    @app.post("/api/ai/approve-reply")
+    async def ai_approve_reply(request: Request):
+        # The page's answer to a card it drew for a model on LSE credits or a personal connection.
+        own_window_only(request)
+        body = await json_object(request, 4096)
+        pid = str(body.get("pid") or "")
+        entry = page_asks.get(pid)
+        if entry is None or entry["done"].is_set():
+            raise HTTPException(404, "This question was already answered or is no longer waiting.")
+        entry["decision"] = "allow" if body.get("decision") == "allow" else "deny"
+        entry["done"].set()
+        ui_event_push({"type": "permission_settled", "pid": pid, "decision": entry["decision"]})
+        return {"ok": True, "decision": entry["decision"]}
 
     # ── Chat log on disk ──────────────────────────────────────────────
     # Conversations used to live only in the browser's localStorage: capped at
@@ -5130,7 +5422,7 @@ def create_app() -> FastAPI:
         if chats_dir.is_dir():
             for p in chats_dir.glob("*.json"):
                 try:
-                    d = json.loads(p.read_text())
+                    d = json.loads(_read_text(p))
                 except (OSError, ValueError):
                     continue  # a half-written file must not break the list
                 out.append({"id": d.get("id") or p.stem,
@@ -5152,7 +5444,7 @@ def create_app() -> FastAPI:
         if not p.is_file():
             raise HTTPException(404, "no such chat")
         try:
-            return json.loads(p.read_text())
+            return json.loads(_read_text(p))
         except (OSError, ValueError):
             raise HTTPException(500, "chat file is unreadable")
 
@@ -5258,7 +5550,7 @@ def create_app() -> FastAPI:
             # Written whole or not at all: a temporary file beside it (named
             # so no reader of approve-*.json finds it), synced, then renamed
             # into place, so whoever reads it the moment it appears reads it
-            # all. The owner's alone (mode 0600): it carries the engine token.
+            # all. Readable by this user alone (mode 0600): it carries the engine token.
             _write_whole(mcp_cfg_path, _json.dumps({"mcpServers": {
                 "lse_approver": {"command": bridge_cmd, "args": base_args},
                 "lse_terminal": {"command": bridge_cmd,
@@ -5334,6 +5626,11 @@ def create_app() -> FastAPI:
                         payload = {"type": "tool_start",
                                    "id": block.get("id", ""), "name": name,
                                    "detail": _ai_tool_detail(name, inp)}
+                        if name.startswith("mcp__lse_terminal__"):
+                            # What the Terminal's own tool was given, for the card's own drawing (ToolCards).
+                            from lse_terminal.engine.model_connections import card_value
+                            if card_value(inp) is not None:
+                                payload["args"] = inp
                         if name == "Bash":
                             payload["command"] = str(inp.get("command", ""))[:2000]
                         elif name in ("Edit", "MultiEdit"):
@@ -5389,8 +5686,19 @@ def create_app() -> FastAPI:
             name = str(item.get("tool") or "tool")
             if item.get("server") not in (None, "", "lse_terminal"):
                 name = f"{item.get('server')}.{name}"
-            return {"type": "tool_start", "id": codex_card_id(item), "name": name[:80],
+            card = {"type": "tool_start", "id": codex_card_id(item), "name": name[:80],
                     "detail": _ai_tool_detail(name, item.get("arguments"))}
+            given = item.get("arguments")
+            if isinstance(given, str):
+                try:
+                    given = _json.loads(given)
+                except ValueError:
+                    given = None
+            # What the Terminal's own tool was given, for the card's own drawing (ToolCards).
+            from lse_terminal.engine.model_connections import card_value
+            if item.get("server") in (None, "", "lse_terminal") and isinstance(given, dict) and card_value(given) is not None:
+                card["args"] = given
+            return card
 
         async def parse_codex_json(line):
             try:
@@ -5472,7 +5780,7 @@ def create_app() -> FastAPI:
             import json as _json
             view = ""
             try:
-                view = (_json.loads((ai_dir / "context.json").read_text())
+                view = (_json.loads(_read_text(ai_dir / "context.json"))
                         .get("view") or "")
             except (OSError, ValueError):
                 pass
@@ -5561,7 +5869,7 @@ def create_app() -> FastAPI:
                 # entirely. The file stays on disk for re-reads; this is
                 # push, not a replacement.
                 try:
-                    brief_text = (ai_dir / "LSE-TERMINAL.md").read_text()
+                    brief_text = _read_text(ai_dir / "LSE-TERMINAL.md")
                 except OSError:
                     brief_text = ""
                 # What the assistant has been asked to remember about this
@@ -5572,7 +5880,7 @@ def create_app() -> FastAPI:
                 mem_block = ""
                 try:
                     mems = _json.loads(
-                        (cfg.config_dir() / "assistant_memory.json").read_text())
+                        _read_text(cfg.config_dir() / "assistant_memory.json"))
                     lines = [f"- {m['note']}" for m in mems if m.get("note")][-40:]
                     if lines:
                         mem_block = ("\n<what-you-remember-about-this-user>\n"
@@ -5641,6 +5949,11 @@ def create_app() -> FastAPI:
                 if level == "full":
                     extra += ["--dangerously-skip-permissions"]
                 elif mcp_cfg_path is not None:
+                    # The Terminal's tools that only read never prompt; the Toolbox's two tools ask their own
+                    # card before an acting call (_toolbox_consent), so Claude's prompt would only ask twice. F: the
+                    # reads are the bridge's READS (lse_data, the skills, the data and the workspace read).
+                    from .approve_bridge import claude_allowed_tools
+                    extra += ["--allowedTools", claude_allowed_tools()]
                     extra += ["--permission-prompt-tool",
                               "mcp__lse_approver__approve"]
                     if level == "edits":
@@ -6069,7 +6382,8 @@ def create_app() -> FastAPI:
     # true. Jailed to the workspace dir; text files only.
     # .svg included: the assistant draws explanatory diagrams
     # (paper mechanisms, strategy flows) as self-contained SVG files.
-    WS_EXTS = {".py", ".md", ".txt", ".json", ".csv", ".svg"}
+    # .lsepack: a pack the assistant made (engine/packs.py), JSON text the person finds under packs/ and sends on.
+    WS_EXTS = {".py", ".md", ".txt", ".json", ".csv", ".svg", ".lsepack"}
 
     def ws_dir() -> Path:
         d = cfg.config_dir() / "workspace"
@@ -6103,7 +6417,7 @@ def create_app() -> FastAPI:
         except Exception:
             STARTERS = ()
         for fname, source in STARTERS:
-            (ws_dir() / "strategies" / fname).write_text(source)
+            (ws_dir() / "strategies" / fname).write_text(source, encoding="utf-8")
         if not STARTERS:   # never leave the IDE with nothing to open
             try:
                 template = reg.engine("python").template()
@@ -6111,7 +6425,7 @@ def create_app() -> FastAPI:
                 template = ("# Python strategy workspace. Create a file and "
                             "write plain Python: df is a pandas DataFrame,\n"
                             "# the AI assistant can write one for you.\n")
-            (ws_dir() / "strategies" / "starter.py").write_text(template)
+            (ws_dir() / "strategies" / "starter.py").write_text(template, encoding="utf-8")
 
     @app.post("/api/reveal")
     def reveal_library(request: Request):
@@ -6183,7 +6497,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"no such file: {path}")
         if p.stat().st_size > 2_000_000:
             raise HTTPException(413, "file too large for the editor")
-        return {"path": path, "content": p.read_text(errors="replace")}
+        return {"path": path, "content": _read_text(p)}
 
     ws_write_lock = Lock()
 
@@ -6230,6 +6544,13 @@ def create_app() -> FastAPI:
         ui_event_push({"type": "workspace_changed", "path": rel})
         return {"path": rel, "digest": digest}
 
+    def _ws_tools_changed(*paths: Path) -> None:
+        # The watcher suppresses the editor's own writes. Refresh tool signatures in
+        # every window without asking the editor to reload its current buffer.
+        folder = user_tools.folder(ws_dir().resolve())
+        if any(p.parent == folder and p.suffix.lower() == ".py" for p in paths):
+            ui_event_push({"type": "tools_changed"})
+
     @app.post("/api/ws-files/write")
     def ws_write(body: WsFileIn):
         deny_hosted()
@@ -6241,6 +6562,7 @@ def create_app() -> FastAPI:
         _ws_note_self_write(body.path)
         with ws_write_lock:
             _write_whole(p, body.content)
+        _ws_tools_changed(p)
         return {"ok": True, "path": body.path}
 
     @app.post("/api/ws-files/rename")
@@ -6257,6 +6579,7 @@ def create_app() -> FastAPI:
         _ws_note_self_write(body.path)
         _ws_note_self_write(body.to)
         src.rename(dst)
+        _ws_tools_changed(src, dst)
         return {"ok": True, "path": body.to}
 
     @app.post("/api/ws-files/delete")
@@ -6268,6 +6591,7 @@ def create_app() -> FastAPI:
         # The requesting window already closes its tab; keep the watcher out.
         _ws_note_self_write(body.path)
         p.unlink()
+        _ws_tools_changed(p)
         return {"ok": True}
 
     # ── WORKSPACE terminal: a real PTY rooted in the strategy folder ──
@@ -7462,8 +7786,8 @@ def create_app() -> FastAPI:
             sys.stderr.write(f"research feed: live fetch failed, using file: {e}\n")
         if doc is None:
             try:
-                doc = json.loads((_STATIC / "assets" / "research"
-                                  / "research_wire.json").read_text())
+                doc = json.loads(_read_text(_STATIC / "assets" / "research"
+                                  / "research_wire.json"))
                 doc["live"] = False
             except Exception:
                 raise HTTPException(404, "no research feed available")
@@ -7548,14 +7872,14 @@ def create_app() -> FastAPI:
         # pipelines push to); absent files simply leave that half empty.
         if events is None:
             try:
-                events = json.loads((_STATIC / "assets" / "news"
-                                     / "news_wire.json").read_text()).get("events") or []
+                events = json.loads(_read_text(_STATIC / "assets" / "news"
+                                     / "news_wire.json")).get("events") or []
             except Exception:
                 events = []
         if posts is None:
             try:
-                posts = json.loads((_STATIC / "assets" / "news"
-                                    / "articles.json").read_text()).get("posts") or []
+                posts = json.loads(_read_text(_STATIC / "assets" / "news"
+                                    / "articles.json")).get("posts") or []
             except Exception:
                 posts = []
         doc = {"generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -7590,7 +7914,7 @@ def create_app() -> FastAPI:
 
     def _tested_runs_load() -> list:
         try:
-            recs = json.loads(_tested_runs_path().read_text())
+            recs = json.loads(_read_text(_tested_runs_path()))
             return recs if isinstance(recs, list) else []
         except (OSError, ValueError):
             return []
@@ -7630,6 +7954,14 @@ def create_app() -> FastAPI:
     model_connections.register(
         app, own_window_only, json_object,
         lambda req, name, args: _tool_dispatch(name, args, _self_url(req), None), reg)
+    # The Toolbox. Each module registers its provider (my_tools) or actions (terminal) at import, and
+    # its routes here; what they are given is the contract in engine/terminal_actions.py. Nobody edits this to register.
+    from . import terminal_actions, user_tools, pins, order_proposals, packs
+    toolbox_engine = terminal_actions.Engine(
+        config_dir=cfg.config_dir, workspace=ws_dir, push=ui_event_push, dispatch=_tool_dispatch,
+        consent=_toolbox_consent, engine_url=lambda: engine_seen["url"] or "http://127.0.0.1:7787", hosted=hosted)
+    for toolbox_module in (user_tools, pins, order_proposals, packs):
+        toolbox_module.register(app, own_window_only, json_object, toolbox_engine)
 
     @app.post("/api/config/lse_key")
     async def set_key(body: KeyIn, request: Request):
@@ -8450,8 +8782,25 @@ def create_app() -> FastAPI:
             out.append(kept)
         return out
 
+    def _not_yet(request: Request, broker: str):
+        """The Terminal's own window asks for the account and the positions on its poll; right after
+        the engine starts (or while the demo account connects again after a key change) a broker it shows is not
+        connected yet. For the window that is nothing to show yet, not a refusal the browser writes to its console as
+        an error: 204, and the next poll asks again. A program is still refused in words (409)."""
+        from fastapi.responses import Response as _Empty  # noqa: PLC0415
+        if not _terminal_window(request.headers) or broker not in getattr(hub, "registry", {}):
+            return None
+        try:
+            hub.connector(broker)
+        except LookupError:
+            return _Empty(status_code=204)
+        return None
+
     @app.get("/api/broker/account")
     def broker_account(broker: str, request: Request):
+        empty = _not_yet(request, broker)
+        if empty is not None:
+            return empty
         acct = _broker_call(request, broker, hub.account, broker)
         # For a data_local_only connection a program gets the account's own
         # record (its balance, currency and names) and not the figures marked
@@ -8469,6 +8818,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/broker/positions")
     def broker_positions(broker: str, request: Request):
+        empty = _not_yet(request, broker)
+        if empty is not None:
+            return empty
         rows = _broker_call(request, broker, hub.positions, broker)
         # The account's own records are not market data (SPEC 3.3), so a
         # program still gets them; for a data_local_only connection it gets
@@ -8499,6 +8851,9 @@ def create_app() -> FastAPI:
         # claims (BrokerHub.subscribe_display). A page that names none is
         # the one display there always was.
         display = _window_of(request) or ""
+        empty = _not_yet(request, str(body.get("broker", "")))   # The window's ticket while its account connects
+        if empty is not None:
+            return empty
         return _broker_call(request, str(body.get("broker", "")),
                             hub.subscribe_display, str(body.get("broker", "")),
                             [str(s) for s in syms], display)
@@ -8506,6 +8861,9 @@ def create_app() -> FastAPI:
     @app.get("/api/broker/quotes")
     def broker_quotes(broker: str, request: Request):
         local_data_only(request, broker, "Prices")
+        empty = _not_yet(request, broker)               # The window's poll while the broker connects
+        if empty is not None:
+            return empty
         return _hub_call(hub.latest_quotes, broker)
 
     # ── asking again (SPEC 2) ──────────────────────────────────────────────
@@ -8604,10 +8962,29 @@ def create_app() -> FastAPI:
         say = _HELD_SAY.get(entry.get("what"), _HELD_SAY["order"])
         return f"{say[0]}: the answer from {name} was lost. Check {say[1]} before {say[2]}."
 
+    def _held_account(broker: str):
+        """The account a request from the window goes out on, as the held
+        record keeps it: the id the profile is bound to, or, for an account
+        with no id of its own (the LSE Demo Account behind a key), a mark of
+        the login it goes out under (order_proposals.account_mark), so an Ask
+        again after the key changed is refused like one on another account."""
+        bound = hub.bound_account(broker)
+        if bound:
+            return bound
+        try:
+            from .order_proposals import account_mark
+            return account_mark(hub, broker, cfg.config_dir())
+        except Exception:  # noqa: BLE001 - no mark: the entry holds no account, as before
+            return None
+
     def _other_account_words(broker: str, entry_account, now_account) -> str:
         """Why an Ask again is refused: the request went out on one account
         and the broker is now on another, named as the card masks them."""
         name = hub.terms_name(broker)
+        if str(entry_account).startswith("login-") or str(now_account or "").startswith("login-"):
+            return (f"This request went out on {name} under another key or login than the one in use now, so "
+                    f"asking again could send it to another account. Check the account you sent it from: "
+                    f"switch back to that key or login to ask again.")
         return (f"This request went out on {name} account {_mask_account(entry_account)}, "
                 f"and {name} is now on account {_mask_account(now_account)}. Switch back "
                 f"to {_mask_account(entry_account)} to ask again.")
@@ -8683,9 +9060,11 @@ def create_app() -> FastAPI:
             # never chose for it (SPEC 1.7). The entry stays as it was.
             if cid:
                 prior = held.entry(broker, cid)
-                now_acct = hub.bound_account(broker)
+                now_acct = _held_account(broker)
+                # (a login mark with no connection now cannot be told: the hub answers "not connected" itself)
                 if (prior is not None and prior.get("state") == "unknown"
-                        and prior.get("account") and prior.get("account") != now_acct):
+                        and prior.get("account") and prior.get("account") != now_acct
+                        and not (str(prior["account"]).startswith("login-") and now_acct is None)):
                     return _JSONResponse(
                         {"detail": _other_account_words(broker, prior["account"], now_acct),
                          "code": "held_other_account"}, status_code=409)
@@ -8695,7 +9074,7 @@ def create_app() -> FastAPI:
                 ticket = held.send(
                     broker, kw["client_id"], route,
                     _secrets_out(broker, {**body, "client_id": kw["client_id"]}),
-                    _instrument_of(body), account=hub.bound_account(broker))
+                    _instrument_of(body), account=_held_account(broker))
             except Exception:  # noqa: BLE001 - never a reason to refuse the order
                 ticket = None
         asked = kw.get("client_id")
@@ -8749,6 +9128,8 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "qty must be > 0")
         cid = _client_id_of(body)
         broker = str(body.get("broker", ""))
+        # An order from a chat's order card goes only to the account the card was made for.
+        order_proposals.at_order(toolbox_engine, body.get("proposal"), broker)
         return _program_answer(request, broker, _mutating(
             request, broker,
             hub.order, broker, str(body.get("symbol", "")),
@@ -8780,6 +9161,8 @@ def create_app() -> FastAPI:
             raise HTTPException(400, f"{otype} order needs a price")
         cid = _client_id_of(body)
         broker = str(body.get("broker", ""))
+        # An order from a chat's order card goes only to the account the card was made for.
+        order_proposals.at_order(toolbox_engine, body.get("proposal"), broker)
         return _program_answer(request, broker, _mutating(
             request, broker,
             hub.order, broker, str(body.get("symbol", "")),

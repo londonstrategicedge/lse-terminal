@@ -283,6 +283,9 @@ const TERMS_FNS = ['isBrokerSource', 'brokerTermsOf', 'termsWithheld', 'termsByH
   assert.equal(c.aiTradeDoor(ROWS, 'demo', more), more, 'paper: as before');
   assert.equal(c.aiTradeDoor(ROWS, 'plain', more), more);
   assert.equal(c.aiTradeDoor(ROWS, 'lse-hosted', more), more);
+  // F: an order the assistant proposes is placed by the person's own press, so it is still offered after the sentence
+  const proposal = 'terminal action propose_order {symbol, side, quantity}: fills in the ticket as a card';
+  assert.deepEqual([...c.aiTradeDoor(ROWS, 'live', [...more, proposal])], [BY_HAND, proposal]);
 
   // ── 4. the page's own screenshot ──
   assert.equal(c.aiCaptureWithheld(ROWS, 'broker:local', 'lse-hosted'), WITHHELD);
@@ -436,6 +439,27 @@ const TERMS_FNS = ['isBrokerSource', 'brokerTermsOf', 'termsWithheld', 'termsByH
   // the chart menu's form hands its own size on (tests/test_chart_menu_units.mjs)
   assert.match(src, /quickOrder: \(side, otype, price, units\) => tpxQuickOrder\(side, otype, price, units\),/);
   assert.match(src, /onPositionModify: canModify \? acdModifyFromChart : undefined,/);
+}
+
+// ── 6. the engine restarted under a window: its demo account is connected again ─────────
+// The window kept showing "not connected" and the balance of before until a reload. A demo or paper account the
+// ticket is on is connected again by the ticket's own road; a real-money one, or one that cannot connect, is not.
+{
+  const switched = [];
+  const back = async (row, broker = 'lse-sim') => {
+    switched.length = 0;
+    const ctx = load(['tpbEngineBack'], { tpb: { broker }, tpbViaConnector: () => broker !== 'lse-hosted',
+      fetch: async () => ({ json: async () => [row] }), tpbSwitch: async (b) => { switched.push(b); } });
+    await ctx.tpbEngineBack();
+    return [...switched];
+  };
+  assert.deepEqual(await back({ broker: 'lse-sim', connected: false, mode: 'paper', ready: true }), ['lse-sim']);
+  assert.deepEqual(await back({ broker: 'lse-sim', connected: true, mode: 'paper', ready: true }), []);
+  assert.deepEqual(await back({ broker: 'atlas', connected: false, mode: 'live', ready: true }, 'atlas'), []);
+  assert.deepEqual(await back({ broker: 'lse-sim', connected: false, mode: 'paper', ready: false }), []);
+  assert.deepEqual(await back({ broker: 'lse-hosted', connected: false, mode: 'paper', ready: true }, 'lse-hosted'), []);
+  // the health poll calls it when the engine's run changed under the window, and only then
+  assert.match(fn('watchForUpdates'), /if \(run && h\.run && h\.run !== run\) tpbEngineBack\(\);/);
 }
 
 console.log('test_broker_terms.mjs: ok');

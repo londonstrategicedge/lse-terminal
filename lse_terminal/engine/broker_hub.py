@@ -27,6 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from lse_terminal.textfiles import read_text as _read_text
 
 # The data-provider contract, for offering a connected broker as a source the
 # markets page can read (BrokerProvider, at the foot of this file).
@@ -62,11 +63,11 @@ def fetch_directory(cache_path: Path) -> dict | None:
         if not isinstance(d, dict) or "brokers" not in d:
             raise ValueError("malformed directory")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(d))
+        cache_path.write_text(json.dumps(d), encoding="utf-8")
         return d
     except Exception:
         try:
-            return json.loads(cache_path.read_text())
+            return json.loads(_read_text(cache_path))
         except Exception:
             return None
 
@@ -112,7 +113,7 @@ def _python_version_ok(path: str) -> bool:
     try:
         out = subprocess.run(
             [path, "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
     except Exception:
         return False  # not executable, not there, or it hung
     if out.returncode != 0:
@@ -300,7 +301,7 @@ def _interpreter_version(path: str):
     try:
         out = subprocess.run(
             [path, "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         if out.returncode != 0:
             return None
         return tuple(int(x) for x in out.stdout.strip().split(".")[:3])
@@ -1645,7 +1646,7 @@ class BrokerHub:
         if self._identity_cache is None:
             return {}
         try:
-            d = json.loads(self._identity_cache.read_text())
+            d = json.loads(_read_text(self._identity_cache))
         except Exception:
             return {}
         if not isinstance(d, dict) or d.get("v") != self.CACHE_VERSION:
@@ -1728,7 +1729,7 @@ class BrokerHub:
                 tmp = self._identity_cache.with_suffix(".tmp")
                 tmp.write_text(json.dumps(
                     {"v": self.CACHE_VERSION, "brokers": self._remembered},
-                    indent=1))
+                    indent=1), encoding="utf-8")
                 tmp.replace(self._identity_cache)
             except OSError:
                 pass  # a picker that forgets a name is not worth an error
@@ -2472,9 +2473,9 @@ class BrokerHub:
                 # over the stored file ourselves and write the whole set.
                 held = {}
                 try:
-                    held = json.loads(Path(
+                    held = json.loads(_read_text(Path(
                         registry.state_dir(broker),
-                        "platform_credentials.json").read_text())
+                        "platform_credentials.json")))
                 except Exception:  # noqa: BLE001 - nothing stored yet
                     pass
                 if not isinstance(held, dict):

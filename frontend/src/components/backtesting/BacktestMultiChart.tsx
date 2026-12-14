@@ -1,6 +1,7 @@
 import { useState, useMemo, useCallback, useRef, useEffect, MutableRefObject } from "react";
 // Backtester-isolated chart: changes here never affect live trading charts
 import ProCandlestickChart from "@/components/chart/BTCandlestickChart";
+import { controlsOn } from "@/components/chart/renderers/chartInk";
 import { IndicatorConfig } from "@/components/chart/IndicatorSettings";
 import TradeOverlay from "./TradeOverlay";
 import { Trade } from "./BacktestTradingPanel";
@@ -203,12 +204,13 @@ export const BacktestMultiChart = ({
             onClick={() => handlePanelClick(panel.id, panel.timeframe)}
           >
             {/* Timeframe Badge - positioned bottom right to not block OHLC */}
+            {/* It stands on the chart, so it is written in the chart's ink (renderers/chartInk.ts): the selected
+                pane's is the ink itself with the background's colour on it, the others' the ink on a ground of the
+                chart's colour. The theme's pair wrote the selected one in the text colour on the text colour, and
+                the others in the theme's dim grey straight onto the chart. */}
             <div className="absolute bottom-1 right-1 z-10 flex items-center gap-1">
-              <span className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors ${
-                isSelected 
-                  ? 'bg-primary text-primary-foreground' 
-                  : 'bg-muted/80 text-muted-foreground backdrop-blur-sm'
-              }`}>
+              <span className="px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors"
+                style={isSelected ? controlsOn(customColors?.backgroundColor).solid : controlsOn(customColors?.backgroundColor).bare}>
                 {panel.timeframe}
               </span>
             </div>

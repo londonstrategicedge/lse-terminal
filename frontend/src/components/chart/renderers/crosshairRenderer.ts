@@ -12,7 +12,7 @@
 
 import { type Candle, CANDLE_GAP_RATIO } from '../core/types';
 import { fitLegendRow, LEGEND_CONTROLS_GAP, LEGEND_CONTROLS_WIDTH } from './legendFit';
-import { customOverlayLabels } from './legendLabel';
+import { customOverlayLabels, legendColour } from './legendLabel';
 
 // Relative-luminance based contrast picker: given a hex bg color, returns
 // '#000000' or '#ffffff' so label text stays legible over any user choice.
@@ -700,8 +700,14 @@ function renderInfoLegend(
   // Compact mode for mobile
   const isMobileScreen = dimensions.width < 500;
 
+  // Every colour the legend writes in goes through the legend's one rule (legendLabel.ts): kept while it can be read
+  // on this chart's background, otherwise moved towards the chart's text colour. A candle colour, a built-in
+  // indicator's default and a colour a user picked were all written as they were: a pale green Close on a white
+  // chart, a pale yellow average.
+  const ink = (colour: string) => legendColour(colour, colors.background, colors.text);
+
   const isBullish = candle.close >= candle.open;
-  const changeColor = isBullish ? colors.bullish : colors.bearish;
+  const changeColor = ink(isBullish ? colors.bullish : colors.bearish);
 
   // Monospace font for quantitative terminal look
   const ohlcFont = isMobileScreen
@@ -857,24 +863,24 @@ function renderInfoLegend(
       let bbX = ohlcX;
 
       // BB label
-      ctx.fillStyle = '#9ca3af';
+      ctx.fillStyle = ink('#9ca3af');
       ctx.fillText(`BB(${indicators.bollinger.period},${indicators.bollinger.stdDev}):`, bbX, bbY);
       bbX += ctx.measureText(`BB(${indicators.bollinger.period},${indicators.bollinger.stdDev}):`).width + 4;
 
       // Upper value
-      ctx.fillStyle = indicators.bollinger.upperColor || '#9B59B6';
+      ctx.fillStyle = ink(indicators.bollinger.upperColor || '#9B59B6');
       const upperText = !isNaN(bbUpper) && isFinite(bbUpper) ? formatPrice(bbUpper) : '--';
       ctx.fillText(upperText, bbX, bbY);
       bbX += ctx.measureText(upperText).width + 12;
 
       // Middle value
-      ctx.fillStyle = indicators.bollinger.middleColor || '#9B59B6';
+      ctx.fillStyle = ink(indicators.bollinger.middleColor || '#9B59B6');
       const middleText = !isNaN(bbMiddle) && isFinite(bbMiddle) ? formatPrice(bbMiddle) : '--';
       ctx.fillText(middleText, bbX, bbY);
       bbX += ctx.measureText(middleText).width + 12;
 
       // Lower value
-      ctx.fillStyle = indicators.bollinger.lowerColor || '#9B59B6';
+      ctx.fillStyle = ink(indicators.bollinger.lowerColor || '#9B59B6');
       const lowerText = !isNaN(bbLower) && isFinite(bbLower) ? formatPrice(bbLower) : '--';
       ctx.fillText(lowerText, bbX, bbY);
       bbX += ctx.measureText(lowerText).width + 8;
@@ -897,17 +903,14 @@ function renderInfoLegend(
     if (maIdx >= 0) {
       let maxMaEndX = ohlcX;
       ctx.font = indicatorFont;
-      // Detect dark mode once for the MA label loop below
-      const _isDarkForMA = document.documentElement.classList.contains('dark');
       indicatorData.movingAverages.forEach((ma: { data: number[]; color: string; name: string }, idx: number) => {
         if (maIdx < ma.data.length) {
           const maValue = ma.data[maIdx];
           const maText = !isNaN(maValue) && isFinite(maValue) ? formatPrice(maValue) : '--';
           // TradingView-style format: "EMA 20 close 66,627.18"
           const fullText = `${ma.name} close ${maText}`;
-          // Use the MA line color directly for the crosshair label text.
-          // #2962FF (blue) is the default and works on both themes.
-          const maLabelColor = ma.color;
+          // The MA line's own colour, while it can be read on this chart's background.
+          const maLabelColor = ink(ma.color);
           ctx.fillStyle = maLabelColor;
           ctx.fillText(fullText, ohlcX, maY);
           const endX = ohlcX + ctx.measureText(fullText).width + 8;
@@ -943,7 +946,7 @@ function renderInfoLegend(
 
       let vwapX = ohlcX;
       ctx.font = indicatorFont;
-      ctx.fillStyle = vwapColor;
+      ctx.fillStyle = ink(vwapColor);
       ctx.fillText(`VWAP: ${vwapText}`, vwapX, currentIndicatorY);
       vwapX += ctx.measureText(`VWAP: ${vwapText}`).width + 8;
 
@@ -968,21 +971,21 @@ function renderInfoLegend(
       // Tenkan-sen
       const tenkanValue = indicatorData.ichimoku.tenkan[ichIdx];
       const tenkanText = !isNaN(tenkanValue) && isFinite(tenkanValue) ? formatPrice(tenkanValue) : '--';
-      ctx.fillStyle = indicators.ichimoku.tenkanColor || '#0496ff';
+      ctx.fillStyle = ink(indicators.ichimoku.tenkanColor || '#0496ff');
       ctx.fillText(`Tenkan: ${tenkanText}`, ichX, currentIndicatorY);
       ichX += ctx.measureText(`Tenkan: ${tenkanText}`).width + 10;
 
       // Kijun-sen
       const kijunValue = indicatorData.ichimoku.kijun[ichIdx];
       const kijunText = !isNaN(kijunValue) && isFinite(kijunValue) ? formatPrice(kijunValue) : '--';
-      ctx.fillStyle = indicators.ichimoku.kijunColor || '#991515';
+      ctx.fillStyle = ink(indicators.ichimoku.kijunColor || '#991515');
       ctx.fillText(`Kijun: ${kijunText}`, ichX, currentIndicatorY);
       ichX += ctx.measureText(`Kijun: ${kijunText}`).width + 10;
 
       // Chikou Span
       const chikouValue = indicatorData.ichimoku.chikou[ichIdx];
       const chikouText = !isNaN(chikouValue) && isFinite(chikouValue) ? formatPrice(chikouValue) : '--';
-      ctx.fillStyle = indicators.ichimoku.chikouColor || '#76b041';
+      ctx.fillStyle = ink(indicators.ichimoku.chikouColor || '#76b041');
       ctx.fillText(`Chikou: ${chikouText}`, ichX, currentIndicatorY);
       _ichimokuEndX = ichX + ctx.measureText(`Chikou: ${chikouText}`).width + 6;
 
@@ -999,19 +1002,19 @@ function renderInfoLegend(
 
       const upperValue = indicatorData.keltner.upper[keltIdx];
       const upperText = !isNaN(upperValue) && isFinite(upperValue) ? formatPrice(upperValue) : '--';
-      ctx.fillStyle = indicators.keltner.upperColor || '#FF9800';
+      ctx.fillStyle = ink(indicators.keltner.upperColor || '#FF9800');
       ctx.fillText(`Kelt U: ${upperText}`, keltX, currentIndicatorY);
       keltX += ctx.measureText(`Kelt U: ${upperText}`).width + 10;
 
       const middleValue = indicatorData.keltner.middle[keltIdx];
       const middleText = !isNaN(middleValue) && isFinite(middleValue) ? formatPrice(middleValue) : '--';
-      ctx.fillStyle = indicators.keltner.middleColor || '#FF9800';
+      ctx.fillStyle = ink(indicators.keltner.middleColor || '#FF9800');
       ctx.fillText(`Mid: ${middleText}`, keltX, currentIndicatorY);
       keltX += ctx.measureText(`Mid: ${middleText}`).width + 10;
 
       const lowerValue = indicatorData.keltner.lower[keltIdx];
       const lowerText = !isNaN(lowerValue) && isFinite(lowerValue) ? formatPrice(lowerValue) : '--';
-      ctx.fillStyle = indicators.keltner.lowerColor || '#FF9800';
+      ctx.fillStyle = ink(indicators.keltner.lowerColor || '#FF9800');
       ctx.fillText(`Kelt L: ${lowerText}`, keltX, currentIndicatorY);
       currentIndicatorY += indicatorLineH;
     }
@@ -1021,7 +1024,7 @@ function renderInfoLegend(
   if (indicators?.volumeProfile?.enabled) {
     ctx.font = indicatorFont;
     const numRows = indicators.volumeProfile.numberOfRows ?? 48;
-    ctx.fillStyle = '#D97706'; // Amber color matching bullish bars
+    ctx.fillStyle = ink('#D97706'); // Amber color matching bullish bars
     const vpText = `Vol Profile (${numRows} rows)`;
     ctx.fillText(vpText, ohlcX, currentIndicatorY);
     const vpX = ohlcX + ctx.measureText(vpText).width + 8;
@@ -1051,11 +1054,11 @@ function renderInfoLegend(
       const volDownCol = indicators?.volume?.downColor || '#ef5350';
 
       ctx.font = indicatorFont;
-      ctx.fillStyle = '#9ca3af';
+      ctx.fillStyle = ink('#9ca3af');
       const volStartX = isMobileScreen ? 8 : 12;
       ctx.fillText(volLabel + ' ', volStartX, currentIndicatorY);
       const volLabelW = ctx.measureText(volLabel + ' ').width;
-      ctx.fillStyle = isBullVol ? volUpCol : volDownCol;
+      ctx.fillStyle = ink(isBullVol ? volUpCol : volDownCol);
       ctx.fillText(formatVolume(volValue), volStartX + volLabelW, currentIndicatorY);
       const volEndX = volStartX + volLabelW + ctx.measureText(formatVolume(volValue)).width + 8;
 
@@ -1293,7 +1296,7 @@ function renderInfoLegend(
     const segs = cfg.segments();
     let x = ohlcX;
     for (const seg of segs) {
-      ctx.fillStyle = seg.color;
+      ctx.fillStyle = ink(seg.color);
       ctx.fillText(seg.text, x, currentIndicatorY);
       x += ctx.measureText(seg.text).width + (seg.gap ?? 10);
     }

@@ -59,7 +59,7 @@ from pathlib import Path
 import lse
 
 desktop = Path(sys.argv[1]).resolve()
-contract = json.loads((desktop / "release/0.1.13/build-contract.json").read_text())
+contract = json.loads((desktop / "release/0.1.14/build-contract.json").read_text())
 sdk = Path(lse.__file__).resolve().parent
 if sdk != desktop / "vendor/lse_data_0_14/lse" or lse.__version__ != contract["sdk_version"]:
     sys.exit("The Mac build must use the release's retained LSE Data SDK.")

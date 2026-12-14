@@ -8,12 +8,27 @@ from pathlib import Path
 
 import httpx
 
+from lse_terminal.providers.categories import display_category
+
 
 @lru_cache(maxsize=1)
 def _listings():
     path = Path(__file__).resolve().parents[1] / "ui/static/assets/markets/directory.json.gz"
     with gzip.open(path, "rt", encoding="utf-8") as file:
-        return json.load(file)
+        rows = json.load(file)
+    # A visitor's list is grouped as a signed-in user's is (providers/categories.py). The page draws a folder from
+    # each run of one group, so the rows stay in the file's group order with a moved row after its new group's own.
+    order, moved = {}, set()
+    for row in rows:
+        order.setdefault(row.get("category") or "", len(order))
+    for row in rows:
+        group = display_category(row.get("category") or "", row.get("name") or "")
+        if group != (row.get("category") or ""):
+            moved.add(row["symbol"])
+        row["category"] = group
+        order.setdefault(group, len(order))
+    rows.sort(key=lambda row: (order[row["category"]], row["symbol"] in moved))
+    return rows
 
 
 def search(query, limit):
@@ -32,14 +47,15 @@ GUEST_WIDTHS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400}
 
 
 @lru_cache(maxsize=1)
-def _global_symbols():
+def _guest_symbols():
     return frozenset(row["symbol"] for row in _listings()
-                     if ":" not in row["symbol"] and not row["symbol"].endswith(".NQ"))
+                     if row["category"] != "Futures" and ":" not in row["symbol"]
+                     and not row["symbol"].endswith((".NQ", ".F")))
 
 
 def guest_candles(symbol, interval, count):
-    if symbol not in _global_symbols() or interval not in GUEST_WIDTHS or not 1 <= count <= 180:
-        raise ValueError("Choose a Global Markets symbol and a supported interval.")
+    if symbol not in _guest_symbols() or interval not in GUEST_WIDTHS or not 1 <= count <= 180:
+        raise ValueError("Choose a symbol and interval available in the free preview.")
     response = httpx.get(PUBLIC_CANDLES, params={"sym": symbol, "width_seconds": GUEST_WIDTHS[interval], "n": count},
                          headers={"x-api-key": PUBLIC_READER}, timeout=6)
     response.raise_for_status()

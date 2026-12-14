@@ -47,8 +47,9 @@ import type { Drawing } from './ChartDrawingOverlay';
 import { type Candle, type ChartType, type ProChartProps, getDefaultColors, CANDLE_GAP_RATIO } from './core/types';
 import { findPineStudy, type PineHitLayer } from "./renderers/pineRenderer";
 import { renderGenericSubplots, renderPhase2Overlays, renderSubplotSelectionDots, type SubplotRenderContext } from "./renderers/subplotRenderer";
-import { renderOptionsPdfHeatmap, renderOrderBookHeatmap, renderL2DepthOverlay, type HeatmapRenderContext } from "./renderers/heatmapRenderer";
+import { renderOrderBookHeatmap, renderL2DepthOverlay, type HeatmapRenderContext } from "./renderers/heatmapRenderer";
 import { renderDepthMap, isDarkColour } from "./renderers/depthMapRenderer";
+import { inkOn, readable } from "./renderers/chartInk";
 import { DepthMapSource, noteDepthMapDrawn, timeframeSeconds, type DepthMapStatus } from "./depthMapSource";
 import { renderPositionLines, renderSelectedPositionSLTP, type PositionRenderContext } from "./renderers/positionRenderer";
 import { renderCrosshair, type CrosshairContext } from "./renderers/crosshairRenderer";
@@ -124,7 +125,6 @@ const ProChart: React.FC<ProChartProps> = ({
   onScrollingChange,
   onScrollSync,
   scrollOffsetRef,
-  optionsPdfEnabled = false,
   heatmapEnabled = false,
   depthMapSymbol = null,
   onDepthMapStatus,
@@ -461,19 +461,6 @@ const ProChart: React.FC<ProChartProps> = ({
   const subplotLabelEndXRef = useRef<Record<string, number>>({});
   const [subplotLabelEndX, setSubplotLabelEndX] = useState<Record<string, number>>({});
 
-  // Options predicted price heatmap data (for all 55 tracked stocks)
-  const [optionsPdfData, setOptionsPdfData] = useState<{
-    currentPrice: number;
-    predictedPrice: number;
-    modePrice: number;
-    direction: string;
-    distancePct: number;
-    probAbove: number;
-    probBelow: number;
-    confidence: number;
-    densityCurve: { p: number; d: number }[];
-  } | null>(null);
-
   // Selected indicator panel for settings
   const [selectedIndicator, setSelectedIndicator] = useState<{
     type: IndicatorType;
@@ -544,8 +531,14 @@ const ProChart: React.FC<ProChartProps> = ({
   }, [chartSettingsCtx.chart?.scrollSensitivity]);
 
   const colors = { ...getDefaultColors(), ...customColors };
-  // Detect dark mode for conditional rendering (session labels, etc.)
-  const isDark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+  // Dark or light for what is drawn ON the chart (the session labels, the averages' default colours) is the chart's
+  // own background, which is the user's and need not match the app's theme: a white chart in the dark app.
+  const isDark = inkOn(colors.background) === '#ffffff';
+  // What the chart writes straight onto its background in a colour of its own (a pane's name, a pane's values in
+  // their lines' colours, a level's label) is held to the legend's rule: kept while it can be read on this
+  // background, otherwise moved towards the chart's text colour. The pane names' light grey and a pivot's yellow were
+  // written as they were on a white chart.
+  const onChart = (colour: string) => readable(colour, colors.background, colors.text);
 
   // Sync scrollStateRef when viewState changes (from non-wheel interactions)
   useEffect(() => {
@@ -572,110 +565,6 @@ const ProChart: React.FC<ProChartProps> = ({
     }, 150); // Reduced frequency further
     return () => clearInterval(interval);
   }, [viewState.autoFollowLatest]);
-
-  // Fetch predicted price data for heatmap overlay (all 55 tracked US stocks)
-  useEffect(() => {
-    // Map chart symbols to options underlying (handle forex/crypto/index -> stock proxies).
-    // etfDragPerYear: when the optionable underlying is an ETF but the chart shows the
-    // SPOT/CFD instrument it tracks (e.g. GLD options used to price the XAU/USD CFD), the
-    // ETF's holding cost makes its options-implied forward sit BELOW true spot. GLD accrues
-    // a 0.40%/yr expense ratio, so GLD's risk-neutral drift understates spot gold by that
-    // amount. We add it back, scaled by time to expiry, so the cone tracks the gold price
-    // the chart actually shows rather than the ETF's slightly-lagging forward. Direct stock
-    // matches carry no drag (the option and the chart are the same instrument).
-    const getUnderlying = (sym: string): { ticker: string; etfDragPerYear: number } | null => {
-      const upper = sym.toUpperCase().replace('_', '').replace('/', '');
-      // Direct stock matches
-      const stocks = ['SPY', 'QQQ', 'IWM', 'DIA', 'XLF', 'XLE', 'GLD', 'EEM', 'TLT', 'ARKK',
-        'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'NFLX', 'CRM', 'ORCL',
-        'ADBE', 'AVGO', 'AMD', 'INTC', 'MU', 'QCOM', 'MRVL', 'ARM',
-        'JPM', 'GS', 'BAC', 'C', 'V', 'MA', 'COIN', 'SOFI',
-        'COST', 'WMT', 'NKE', 'SBUX', 'DIS', 'BA', 'CAT', 'XOM', 'CVX',
-        'UNH', 'JNJ', 'PFE', 'LLY', 'ABBV', 'PLTR', 'SNAP', 'UBER', 'SQ', 'SHOP', 'RIOT', 'MARA'];
-      for (const s of stocks) {
-        if (upper === s || upper.startsWith(s)) return { ticker: s, etfDragPerYear: 0 };
-      }
-      // Proxy mappings for non-stock chart symbols. XAU/USD is spot gold; GLD is the
-      // optionable proxy, so it carries the gold-ETF expense-ratio basis.
-      if (upper.includes('XAU') || upper.includes('GOLD')) return { ticker: 'GLD', etfDragPerYear: 0.0040 };
-      if (upper.includes('SPX500') || upper.includes('SPX')) return { ticker: 'SPY', etfDragPerYear: 0 };
-      if (upper.includes('NAS100') || upper.includes('NDX')) return { ticker: 'QQQ', etfDragPerYear: 0 };
-      if (upper.includes('US30') || upper.includes('DJI')) return { ticker: 'DIA', etfDragPerYear: 0 };
-      return null;
-    };
-
-    const underlying = getUnderlying(symbol);
-    if (!underlying || !optionsPdfEnabled) {
-      setOptionsPdfData(null);
-      return;
-    }
-
-    const fetchPrediction = async () => {
-      try {
-        // The options-density cone is sourced from an options-analytics feed
-        // that the local engine does not provide, so it stays disabled here
-        // rather than reaching out to a remote service. The rendering code
-        // below is kept intact (and the overlay toggle still works) so that
-        // wiring a local options provider later is a data change, not a
-        // rewrite of the render path.
-        const data: any[] = [];
-        if (!data || data.length === 0) { setOptionsPdfData(null); return; }
-
-        const pred = data[0];
-        const chartPrice = candles[candles.length - 1]?.close || parseFloat(pred.current_price);
-        // Re-anchor the density curve so its center sits on current spot.
-        // Two reasons this is universal (not just GLD anymore):
-        //   1. Proxy symbols (GLD->XAU/USD) live in different price bands and need rescaling.
-        //   2. The PDF row's current_price is the snapshot at calculation time (last
-        //      cron run, up to ~24h ago). Live spot has moved since. Without rescaling
-        //      the cone hangs off-axis once price drifts >1%.
-        // Multiplicative scaling preserves percentage skew (mode-distance, prob_above, etc.)
-        // while keeping the cone visually anchored on whatever the chart is showing now.
-        const predCurrent = parseFloat(pred.current_price);
-        const baseScale = (predCurrent > 0) ? chartPrice / predCurrent : 1;
-
-        // ETF-vs-spot basis: when the option proxy is an ETF (GLD) but the chart is the
-        // spot/CFD it tracks (XAU/USD), the ETF's expense ratio makes its options-implied
-        // forward sit below true spot by ~drag * (DTE/365). Add it back so far-dated cones
-        // align with the gold price the chart shows. Effect is ~0.001% intraday, ~0.40% at
-        // one year; negligible near-term, correct long-term. Stocks have drag 0 (no-op).
-        let dteYears = 0;
-        if (pred.expiration) {
-          const expMs = new Date(pred.expiration).getTime();
-          if (!Number.isNaN(expMs)) {
-            dteYears = Math.max(0, (expMs - Date.now()) / (365 * 24 * 3600 * 1000));
-          }
-        }
-        const basisUplift = Math.exp(underlying.etfDragPerYear * dteYears);
-        const scaleFactor = baseScale * basisUplift;
-
-        let densityCurve: { p: number; d: number }[] = [];
-        if (pred.density_curve && Array.isArray(pred.density_curve)) {
-          densityCurve = pred.density_curve.map((pt: { p: number; d: number }) => ({
-            p: pt.p * scaleFactor, d: pt.d,
-          }));
-        }
-
-        setOptionsPdfData({
-          currentPrice: parseFloat(pred.current_price) * baseScale,
-          predictedPrice: parseFloat(pred.predicted_price) * scaleFactor,
-          modePrice: pred.mode_price ? parseFloat(pred.mode_price) * scaleFactor : parseFloat(pred.predicted_price) * scaleFactor,
-          direction: pred.direction,
-          distancePct: parseFloat(pred.distance_pct),
-          probAbove: parseFloat(pred.prob_above || '0.5'),
-          probBelow: parseFloat(pred.prob_below || '0.5'),
-          confidence: parseFloat(pred.confidence || '0.5'),
-          densityCurve,
-        });
-      } catch (err) {
-        console.error('Failed to fetch predicted price:', err);
-      }
-    };
-
-    fetchPrediction();
-    const interval = setInterval(fetchPrediction, 60000);
-    return () => clearInterval(interval);
-  }, [symbol, optionsPdfEnabled]);
 
   // The depth map's source lives as long as the layer is on for this instrument.
   useEffect(() => {
@@ -1807,18 +1696,13 @@ const ProChart: React.FC<ProChartProps> = ({
     ctx.clip();
 
     // ── Heatmap visualizations (extracted to renderers/heatmapRenderer.ts) ──
-    // Three layers rendered behind candles: probability cloud, order book
-    // history, and live L2 depth bars. All are pure functions receiving
+    // Order book history and live L2 depth bars sit behind the candles.
+    // The renderers are pure functions receiving
     // canvas context and data via the HeatmapRenderContext interface.
     const heatmapCtx: HeatmapRenderContext = {
       ctx, chartWidth, mainChartHeight, candles, visible, indexToX,
       mainPriceToY, currentCandleWidth,
     };
-
-    // Options probability density cloud (SVI-derived or Gaussian fallback)
-    if (optionsPdfEnabled && optionsPdfData) {
-      renderOptionsPdfHeatmap(heatmapCtx, optionsPdfData);
-    }
 
     // Historical order book liquidity heatmap (Bookmap-style)
     if (heatmapEnabled && heatmapData.length > 0) {
@@ -2489,7 +2373,7 @@ const ProChart: React.FC<ProChartProps> = ({
             ctx.stroke();
 
             // Draw label
-            ctx.fillStyle = color;
+            ctx.fillStyle = onChart(color);
             ctx.font = SUBPLOT_LABEL_FONT;
             ctx.textAlign = 'left';
             ctx.fillText(label, 5, y - 3);
@@ -2678,7 +2562,7 @@ const ProChart: React.FC<ProChartProps> = ({
           ctx.moveTo(0, y);
           ctx.lineTo(chartWidth, y);
           ctx.stroke();
-          ctx.fillStyle = fibColor;
+          ctx.fillStyle = onChart(fibColor);
           ctx.font = SUBPLOT_LABEL_FONT;
           ctx.textAlign = 'left';
           ctx.fillText(`${(ratios[idx] * 100).toFixed(1)}% (${level.toFixed(2)})`, 5, y - 3);
@@ -2707,7 +2591,7 @@ const ProChart: React.FC<ProChartProps> = ({
             ctx.moveTo(0, y);
             ctx.lineTo(chartWidth, y);
             ctx.stroke();
-            ctx.fillStyle = color;
+            ctx.fillStyle = onChart(color);
             ctx.font = SUBPLOT_LABEL_FONT;
             ctx.textAlign = 'left';
             ctx.fillText(label, 5, y - 3);
@@ -2742,7 +2626,7 @@ const ProChart: React.FC<ProChartProps> = ({
             ctx.moveTo(0, y);
             ctx.lineTo(chartWidth, y);
             ctx.stroke();
-            ctx.fillStyle = color;
+            ctx.fillStyle = onChart(color);
             ctx.font = SUBPLOT_LABEL_FONT;
             ctx.textAlign = 'left';
             ctx.fillText(label, 5, y - 3);
@@ -3520,6 +3404,7 @@ const ProChart: React.FC<ProChartProps> = ({
           slOpacity: (colors as any).slOpacity,
           tpColor: (colors as any).tpColor,
           tpOpacity: (colors as any).tpOpacity,
+          background: colors.background,
         },
         selectedPositionId: selectedPositionRef.current,
         slDraft: slDraftRef.current,
@@ -3717,7 +3602,7 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw RSI axis labels - use medium gray for visibility
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       ctx.textAlign = 'left';
       [0, rsiOversold, 50, rsiOverbought, 100].forEach(level => {
@@ -3741,13 +3626,13 @@ const ProChart: React.FC<ProChartProps> = ({
 
       // Draw label with customizable color
       const rsiLabelColor = indicators?.rsi?.style?.labelColor || '#d1d5db';
-      ctx.fillStyle = rsiLabelColor;
+      ctx.fillStyle = onChart(rsiLabelColor);
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'left';
       ctx.fillText(rsiLabel, 5, rsiTop + 15);
 
       // Draw value in bright indicator color
-      ctx.fillStyle = rsiColor;
+      ctx.fillStyle = onChart(rsiColor);
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       const labelWidth = ctx.measureText(rsiLabel).width;
       ctx.fillText(rsiValueText, 13 + labelWidth, rsiTop + 15);
@@ -3884,7 +3769,7 @@ const ProChart: React.FC<ProChartProps> = ({
       const macdLabel = indicators?.macd?.style?.customLabel || defaultMacdLabel;
 
       const macdLabelColor = indicators?.macd?.style?.labelColor || colors.textDim;
-      ctx.fillStyle = macdLabelColor;
+      ctx.fillStyle = onChart(macdLabelColor);
       ctx.font = `bold ${SUBPLOT_LABEL_FONT}`;
       ctx.textAlign = 'left';
       const macdIdx = hoveredCandleIndexRef.current !== null
@@ -3895,19 +3780,19 @@ const ProChart: React.FC<ProChartProps> = ({
       const currentHist = indicatorData.macd.histogram[macdIdx];
       ctx.fillText(macdLabel, 5, macdTop + 12);
       // MACD value - position after the label
-      ctx.fillStyle = macdLineColor;
+      ctx.fillStyle = onChart(macdLineColor);
       ctx.font = SUBPLOT_LABEL_FONT;
       const macdLabelWidth = ctx.measureText(macdLabel).width;
       const macdValText = !isNaN(currentMacd) && isFinite(currentMacd) ? currentMacd.toFixed(4) : '--';
       ctx.fillText(macdValText, 10 + macdLabelWidth, macdTop + 12);
       // Signal value
-      ctx.fillStyle = signalLineColor;
+      ctx.fillStyle = onChart(signalLineColor);
       const signalValText = !isNaN(currentSignal) && isFinite(currentSignal) ? currentSignal.toFixed(4) : '--';
       const macdTextWidth = ctx.measureText(macdValText).width;
       ctx.fillText(signalValText, 16 + macdLabelWidth + macdTextWidth, macdTop + 12);
       // Histogram value
       const histValText = !isNaN(currentHist) && isFinite(currentHist) ? currentHist.toFixed(4) : '--';
-      ctx.fillStyle = currentHist >= 0 ? '#00ff88' : '#ff0080';
+      ctx.fillStyle = onChart(currentHist >= 0 ? '#00ff88' : '#ff0080');
       const signalTextWidth = ctx.measureText(signalValText).width;
       ctx.fillText(histValText, 22 + macdLabelWidth + macdTextWidth + signalTextWidth, macdTop + 12);
       subplotLabelEndXRef.current.macd = 22 + macdLabelWidth + macdTextWidth + signalTextWidth + ctx.measureText(histValText).width + 8;
@@ -3982,7 +3867,7 @@ const ProChart: React.FC<ProChartProps> = ({
       const atrLabel = indicators?.atr?.style?.customLabel || defaultAtrLabel;
 
       const atrLabelColor = indicators?.atr?.style?.labelColor || colors.textDim;
-      ctx.fillStyle = atrLabelColor;
+      ctx.fillStyle = onChart(atrLabelColor);
       ctx.font = `bold ${SUBPLOT_LABEL_FONT}`;
       ctx.textAlign = 'left';
       const atrIdx = hoveredCandleIndexRef.current !== null
@@ -3991,7 +3876,7 @@ const ProChart: React.FC<ProChartProps> = ({
       const currentAtr = indicatorData.atr[atrIdx];
       const atrValueText = !isNaN(currentAtr) && isFinite(currentAtr) ? currentAtr.toFixed(5) : '--';
       ctx.fillText(atrLabel, 5, atrTop + 12);
-      ctx.fillStyle = atrColor;
+      ctx.fillStyle = onChart(atrColor);
       ctx.font = SUBPLOT_LABEL_FONT;
       const atrLabelWidth = ctx.measureText(atrLabel).width;
       ctx.fillText(atrValueText, 10 + atrLabelWidth, atrTop + 12);
@@ -4091,7 +3976,7 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw Stochastic axis labels
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       ctx.textAlign = 'left';
       [0, oversold, 50, overbought, 100].forEach(level => {
@@ -4107,7 +3992,7 @@ const ProChart: React.FC<ProChartProps> = ({
       const stochLabel = indicators?.stochastic?.style?.customLabel || defaultStochLabel;
 
       const stochLabelColor = indicators?.stochastic?.style?.labelColor || colors.textDim;
-      ctx.fillStyle = stochLabelColor;
+      ctx.fillStyle = onChart(stochLabelColor);
       ctx.font = `bold ${SUBPLOT_LABEL_FONT}`;
       ctx.textAlign = 'left';
       const stochIdx = hoveredCandleIndexRef.current !== null
@@ -4117,13 +4002,13 @@ const ProChart: React.FC<ProChartProps> = ({
       const currentD = indicatorData.stochastic.d[stochIdx];
       ctx.fillText(stochLabel, 5, stochTop + 12);
       // %K value
-      ctx.fillStyle = kColor;
+      ctx.fillStyle = onChart(kColor);
       ctx.font = SUBPLOT_LABEL_FONT;
       const stochLabelWidth = ctx.measureText(stochLabel).width;
       const kValText = !isNaN(currentK) && isFinite(currentK) ? `%K ${currentK.toFixed(2)}` : '%K --';
       ctx.fillText(kValText, 10 + stochLabelWidth, stochTop + 12);
       // %D value
-      ctx.fillStyle = dColor;
+      ctx.fillStyle = onChart(dColor);
       const kTextWidth = ctx.measureText(kValText).width;
       const dValText = !isNaN(currentD) && isFinite(currentD) ? `%D ${currentD.toFixed(2)}` : '%D --';
       ctx.fillText(dValText, 16 + stochLabelWidth + kTextWidth, stochTop + 12);
@@ -4196,7 +4081,7 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw axis labels
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       ctx.textAlign = 'left';
       [-100, wrOversold, -50, wrOverbought, 0].forEach(level => {
@@ -4212,14 +4097,14 @@ const ProChart: React.FC<ProChartProps> = ({
       const wrLabel = indicators?.williamsR?.style?.customLabel || defaultWrLabel;
 
       const wrLabelColor = indicators?.williamsR?.style?.labelColor || '#d1d5db';
-      ctx.fillStyle = wrLabelColor;
+      ctx.fillStyle = onChart(wrLabelColor);
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'left';
       const wrIdx = hoveredCandleIndexRef.current !== null ? hoveredCandleIndexRef.current : visible.startIndex + visible.candles.length - 1;
       const currentWR = indicatorData.williamsR[wrIdx];
       const wrValueText = !isNaN(currentWR) && isFinite(currentWR) ? currentWR.toFixed(2) : '--';
       ctx.fillText(wrLabel, 5, wrTop + 15);
-      ctx.fillStyle = wrColor;
+      ctx.fillStyle = onChart(wrColor);
       const wrLabelWidth = ctx.measureText(wrLabel).width;
       ctx.fillText(wrValueText, 13 + wrLabelWidth, wrTop + 15);
       subplotLabelEndXRef.current.williamsR = 13 + wrLabelWidth + ctx.measureText(wrValueText).width + 8;
@@ -4292,7 +4177,7 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw axis labels
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       ctx.textAlign = 'left';
       [Math.round(-cciMax), cciOversold, 0, cciOverbought, Math.round(cciMax)].forEach(level => {
@@ -4308,14 +4193,14 @@ const ProChart: React.FC<ProChartProps> = ({
       const cciLabelStr = indicators?.cci?.style?.customLabel || defaultCciLabel;
 
       const cciLabelColor = indicators?.cci?.style?.labelColor || '#d1d5db';
-      ctx.fillStyle = cciLabelColor;
+      ctx.fillStyle = onChart(cciLabelColor);
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'left';
       const cciIdx = hoveredCandleIndexRef.current !== null ? hoveredCandleIndexRef.current : visible.startIndex + visible.candles.length - 1;
       const currentCCI = indicatorData.cci[cciIdx];
       const cciValueText = !isNaN(currentCCI) && isFinite(currentCCI) ? currentCCI.toFixed(2) : '--';
       ctx.fillText(cciLabelStr, 5, cciTop + 15);
-      ctx.fillStyle = cciColor;
+      ctx.fillStyle = onChart(cciColor);
       const cciLabelWidth = ctx.measureText(cciLabelStr).width;
       ctx.fillText(cciValueText, 13 + cciLabelWidth, cciTop + 15);
       subplotLabelEndXRef.current.cci = 13 + cciLabelWidth + ctx.measureText(cciValueText).width + 8;
@@ -4405,7 +4290,7 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw axis labels
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       [0, 25, 50, 75, 100].forEach(level => {
         ctx.fillText(level.toString(), chartWidth + 5, adxToY(level));
@@ -4414,14 +4299,14 @@ const ProChart: React.FC<ProChartProps> = ({
       // Draw label
       const adxIdx = hoveredCandleIndexRef.current !== null ? hoveredCandleIndexRef.current : visible.startIndex + visible.candles.length - 1;
       const currentADX = indicatorData.adx.adx[adxIdx];
-      ctx.fillStyle = '#d1d5db';
+      ctx.fillStyle = onChart('#d1d5db');
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.fillText(`ADX ${indicators?.adx?.period || 14}`, 5, adxTop + 15);
-      ctx.fillStyle = adxColor;
+      ctx.fillStyle = onChart(adxColor);
       ctx.fillText(!isNaN(currentADX) && isFinite(currentADX) ? currentADX.toFixed(2) : '--', 73, adxTop + 15);
-      ctx.fillStyle = plusDIColor;
+      ctx.fillStyle = onChart(plusDIColor);
       ctx.fillText('+DI', 118, adxTop + 15);
-      ctx.fillStyle = minusDIColor;
+      ctx.fillStyle = onChart(minusDIColor);
       ctx.fillText('-DI', 148, adxTop + 15);
       subplotLabelEndXRef.current.adx = 148 + ctx.measureText('-DI').width + 8;
 
@@ -4481,20 +4366,20 @@ const ProChart: React.FC<ProChartProps> = ({
       ctx.stroke();
 
       // Draw axis labels
-      ctx.fillStyle = '#6b7280';
+      ctx.fillStyle = onChart('#6b7280');
       ctx.font = SUBPLOT_LABEL_FONT;
       [-rocMax, 0, rocMax].forEach(level => {
         ctx.fillText(level.toFixed(1) + '%', chartWidth + 5, rocToY(level));
       });
 
       // Draw label
-      ctx.fillStyle = '#d1d5db';
+      ctx.fillStyle = onChart('#d1d5db');
       ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
       const rocIdx = hoveredCandleIndexRef.current !== null ? hoveredCandleIndexRef.current : visible.startIndex + visible.candles.length - 1;
       const currentROC = indicatorData.roc[rocIdx];
       const rocValueText = !isNaN(currentROC) && isFinite(currentROC) ? currentROC.toFixed(2) + '%' : '--';
       ctx.fillText(`ROC ${indicators?.roc?.period || 12}`, 5, rocTop + 15);
-      ctx.fillStyle = rocColor;
+      ctx.fillStyle = onChart(rocColor);
       const rocLabelWidth = ctx.measureText(`ROC ${indicators?.roc?.period || 12}`).width;
       ctx.fillText(rocValueText, 13 + rocLabelWidth, rocTop + 15);
       subplotLabelEndXRef.current.roc = 13 + rocLabelWidth + ctx.measureText(rocValueText).width + 8;
@@ -4514,7 +4399,7 @@ const ProChart: React.FC<ProChartProps> = ({
       pineLayers: onSelectPine ? pineLayers.current : undefined, selectedPineId,
       subplotLabelFont: SUBPLOT_LABEL_FONT,
       hoveredCandleIndex: hoveredCandleIndexRef.current,
-      colors: { textDim: colors.textDim, grid: colors.grid },
+      colors: { textDim: colors.textDim, grid: colors.grid, background: colors.background, text: colors.text },
       indicators, indicatorData,
       indicatorBounds: indicatorBoundsRef.current as any,
       subplotLabelEndX: subplotLabelEndXRef.current,
@@ -9393,47 +9278,51 @@ const ProChart: React.FC<ProChartProps> = ({
         title="Drag to stretch/compress, Scroll to pan up/down"
       />
 
-      {/* TradingView-style navigation buttons - positioned above x-axis */}
+      {/* TradingView-style navigation buttons - positioned above x-axis.
+          They stand on the chart's own background (the pill's fill is not drawn), so their glyphs are the chart's
+          ink (colors.text), not the app theme's: the theme's dim grey was faint on a white chart in the dark app
+          and its hover colour was white on white. The whole pill is at 60% and comes to full strength when pointed at. */}
       <div
         className="absolute z-10 flex items-center gap-1 opacity-60 hover:opacity-100 transition-opacity duration-200"
         style={{
           bottom: TIME_AXIS_HEIGHT + 8,
           left: `calc(50% - ${PRICE_AXIS_WIDTH / 2}px)`,
           transform: 'translateX(-50%)',
+          color: colors.text,
         }}
       >
         <div className="flex items-center bg-card/90 backdrop-blur-sm rounded-lg border border-border/40 shadow-lg overflow-hidden">
           <button
             onClick={handleZoomOut}
-            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 text-muted-foreground hover:text-foreground transition-all text-lg lg:text-xl font-light border-r border-border/30"
+            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 transition-all text-lg lg:text-xl font-light border-r border-border/30"
             title="Zoom out (show more candles)"
           >
             −
           </button>
           <button
             onClick={handleZoomIn}
-            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 text-muted-foreground hover:text-foreground transition-all text-lg lg:text-xl font-light border-r border-border/30"
+            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 transition-all text-lg lg:text-xl font-light border-r border-border/30"
             title="Zoom in (show fewer candles)"
           >
             +
           </button>
           <button
             onClick={handleMoveLeft}
-            className="w-7 h-7 lg:w-9 lg:h-9 flex items-center justify-center hover:bg-primary/10 text-muted-foreground hover:text-foreground transition-all text-base lg:text-lg border-r border-border/30"
+            className="w-7 h-7 lg:w-9 lg:h-9 flex items-center justify-center hover:bg-primary/10 transition-all text-base lg:text-lg border-r border-border/30"
             title="Move left (older)"
           >
             ‹
           </button>
           <button
             onClick={handleMoveRight}
-            className="w-7 h-7 lg:w-9 lg:h-9 flex items-center justify-center hover:bg-primary/10 text-muted-foreground hover:text-foreground transition-all text-base lg:text-lg border-r border-border/30"
+            className="w-7 h-7 lg:w-9 lg:h-9 flex items-center justify-center hover:bg-primary/10 transition-all text-base lg:text-lg border-r border-border/30"
             title="Move right (newer)"
           >
             ›
           </button>
           <button
             onClick={handleResetView}
-            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 text-muted-foreground hover:text-foreground transition-all"
+            className="w-8 h-7 lg:w-10 lg:h-9 flex items-center justify-center hover:bg-primary/10 transition-all"
             title="Reset view"
           >
             <svg viewBox="0 0 14 14" className="w-3.5 h-3.5 lg:w-4 lg:h-4" fill="currentColor">
@@ -9458,7 +9347,9 @@ const ProChart: React.FC<ProChartProps> = ({
         >
           <button
             onClick={handleResetYAxis}
-            className="flex items-center gap-1 px-1.5 py-0.5 bg-primary/20 hover:bg-primary/30 text-primary text-[10px] rounded border border-primary/30 transition-all"
+            className="flex items-center gap-1 px-1.5 py-0.5 bg-primary/20 hover:bg-primary/30 text-[10px] rounded border border-primary/30 transition-all"
+            // the chart's ink, as the zoom pill: its fill is not drawn, so the word stands on the chart's background
+            style={{ color: colors.text }}
             title="Reset price scale to auto"
           >
             <svg viewBox="0 0 14 14" className="w-2.5 h-2.5" fill="currentColor">

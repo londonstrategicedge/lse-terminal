@@ -32,6 +32,7 @@ import pandas as pd
 
 from lse_terminal.contracts import CANDLE_COLUMNS, Instrument, NotSupported, Provider
 from lse_terminal.engine import config as cfg
+from lse_terminal.textfiles import read_text as _read_text
 
 _TF_SECONDS = {
     # No "tick" here: imported files are OHLC bars and there is no honest
@@ -80,7 +81,7 @@ def _manifest_path() -> Path:
 @_store_locked
 def load_manifest() -> dict:
     try:
-        return json.loads(_manifest_path().read_text())
+        return json.loads(_read_text(_manifest_path()))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
@@ -848,7 +849,7 @@ def _folders_path() -> Path:
 def load_folders() -> list[str]:
     """Explicitly created folders plus every folder datasets live in."""
     try:
-        explicit = set(json.loads(_folders_path().read_text()))
+        explicit = set(json.loads(_read_text(_folders_path())))
     except (FileNotFoundError, json.JSONDecodeError):
         explicit = set()
     # every ancestor exists implicitly: a/b/c implies a and a/b, whether the
@@ -865,7 +866,7 @@ def load_folders() -> list[str]:
 @_store_locked
 def _save_folders(folders: set[str]) -> None:
     data_dir().mkdir(parents=True, exist_ok=True)
-    _folders_path().write_text(json.dumps(sorted(folders)) + "\n")
+    _folders_path().write_text(json.dumps(sorted(folders)) + "\n", encoding="utf-8")
 
 
 @_store_locked
@@ -876,7 +877,7 @@ def create_folder(path: str) -> list[str]:
     if any(seg == "" for seg in path.split("/")):
         raise ImportError_("bad folder path")
     try:
-        explicit = set(json.loads(_folders_path().read_text()))
+        explicit = set(json.loads(_read_text(_folders_path())))
     except (FileNotFoundError, json.JSONDecodeError):
         explicit = set()
     explicit.add(path)
@@ -897,7 +898,7 @@ def rename_folder(path: str, new_path: str) -> list[str]:
             e["folder"] = new_path + f[len(path):]
     _save_manifest(manifest)
     try:
-        explicit = set(json.loads(_folders_path().read_text()))
+        explicit = set(json.loads(_read_text(_folders_path())))
     except (FileNotFoundError, json.JSONDecodeError):
         explicit = set()
     renamed = set()
@@ -927,7 +928,7 @@ def delete_folder(path: str) -> list[str]:
             e["folder"] = "/".join(x for x in (parent, tail) if x)
     _save_manifest(manifest)
     try:
-        explicit = set(json.loads(_folders_path().read_text()))
+        explicit = set(json.loads(_read_text(_folders_path())))
     except (FileNotFoundError, json.JSONDecodeError):
         explicit = set()
     explicit = {f for f in explicit if not (f == path or f.startswith(path + "/"))}

@@ -70,8 +70,11 @@ function Panel({
         // fetchLocalCandles(tableName, options): the explicit symbol/timeframe
         // overrides bypass table-name resolution entirely; rows arrive as
         // {timestamp: ISO, o,h,l,c,v} and ProChart wants {time: ms, ...}.
+        // The pane asks the source it is handed, not the mount layer's context. A child's effect runs before its
+        // parent's, so a pane's first request went out before TerminalChart had set that context: it asked the
+        // engine's "demo" source, was refused, and the pane stood empty until the timer's next try ten seconds on.
         const rows = await fetchLocalCandles('multi_panel', {
-          symbol, timeframe, limit: 500,
+          symbol, timeframe, limit: 500, provider: priceSource || undefined,
         });
         if (!cancelled && rows?.length) {
           setCandles(rows.map((r: any) => ({
@@ -85,13 +88,17 @@ function Panel({
     load();
     const t = setInterval(load, 10_000);   // live-ish tail refresh
     return () => { cancelled = true; clearInterval(t); };
-  }, [symbol, timeframe]);
+  }, [symbol, timeframe, priceSource]);
 
   return (
     <div
       onMouseDown={onActivate}
       style={{
         position: 'relative', minWidth: 0, minHeight: 0, overflow: 'hidden',
+        // The pane's own ground is the chart's background, which the chart paints over it the moment it has bars.
+        // A pane with none yet (still loading, or a fetch that failed until the next try) drew nothing, so the
+        // app's ground showed there: a dark pane beside white charts.
+        background: colors?.background,
         // Selected pane: the shell's own selected-element color (--accent-bar:
         // charcoal on light, light gray on dark), same as active tabs and rows.
         // The old var(--accent) fallback resolved to a blue no shell rule allows.

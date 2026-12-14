@@ -21,7 +21,8 @@ const DASH_GAP_PX = 12;
 const DASH_MIN_W = 3, DASH_MIN_H = 3, DASH_MAX_H = 14;
 const DASH_CODE_MAX = 60000;   // characters of one widget's code
 const DASH_EVERY = [[0, "Off"], [5, "5 seconds"], [15, "15 seconds"], [30, "30 seconds"],
-                    [60, "1 minute"], [300, "5 minutes"], [900, "15 minutes"]];
+                    [60, "1 minute"], [300, "5 minutes"], [900, "15 minutes"],
+                    [3600, "1 hour"]];      // A pin may refresh every hour (dash-pins.js)
 // What one widget, and the whole board, may ask of the data in a minute. A
 // loop written by mistake must not spend the key's allowance.
 const DASH_CALLS_PER_WIDGET = 40;
@@ -250,6 +251,9 @@ function dashClean(value) {
         h: dashClamp(w.h, DASH_MIN_H, DASH_MAX_H, 6),
         every: DASH_EVERY.some(([s]) => s === Number(w.every)) ? Number(w.every) : 0,
       });
+      // A pinned answer keeps its question (dash-pins.js); its rows are never stored.
+      const pin = w.pin && typeof dashPinClean === "function" ? dashPinClean(w.pin) : null;
+      if (pin) widgets[widgets.length - 1].pin = pin;
     }
     doc.boards.push({ id, name: String(b.name == null ? "Board" : b.name).slice(0, 40) || "Board", widgets });
   }
@@ -350,9 +354,14 @@ body{background:${t.bg};color:${t.text};font:14px/1.45 ${t.font};overflow:hidden
 .w-chart canvas{position:absolute;inset:0;display:block}
 .w-table{flex:1 1 auto;min-height:0;overflow:auto}
 table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
-th{position:sticky;top:0;background:${t.bg};color:${t.dim};font-size:12px;font-weight:600;text-align:left;padding:6px 10px 6px 0;border-bottom:1px solid ${t.edge};white-space:nowrap}
-td{padding:6px 10px 6px 0;border-bottom:1px solid ${t.edge};white-space:nowrap}
-th.r,td.r{text-align:right;padding:6px 0 6px 10px}
+th{position:sticky;top:0;background:${t.bg};color:${t.dim};font-size:12px;font-weight:600;text-align:left;padding:6px 8px;border-bottom:1px solid ${t.edge};white-space:nowrap}
+td{padding:6px 8px;border-bottom:1px solid ${t.edge};white-space:nowrap}
+th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}
+th.r,td.r{text-align:right}
+th.w,td.w{white-space:normal;min-width:9em}
+table.narrow th,table.narrow td{padding:5px 5px}table.narrow th{white-space:normal}table.narrow th.w,table.narrow td.w{min-width:7em}
+table.narrow th:first-child,table.narrow td:first-child{padding-left:0}table.narrow th:last-child,table.narrow td:last-child{padding-right:0}
+.w-table-note{flex:none;font-size:12px;color:${t.dim}}.w-table-note[hidden]{display:none}
 .w-hbars{display:flex;flex-direction:column;gap:6px}
 .w-hbar{display:grid;grid-template-columns:minmax(60px,30%) 1fr auto;gap:10px;align-items:center;font-size:13px}
 .w-hbar-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -603,6 +612,8 @@ function dashBind() {
   if (dash.bound) return;
   dash.bound = true;
   window.addEventListener("message", dashOnMessage);
+  // A frame is drawn in the theme's colours when it starts; a new theme draws the board again (it kept the old).
+  window.addEventListener("theme-change", () => { if (dashVisible() && !dash.edit) dashRender(); });
   // Refresh what is due, only while the board is on screen.
   dash.tickT = setInterval(() => {
     if (document.hidden || !dashVisible()) return;
@@ -756,7 +767,9 @@ function dashEmpty() {
   box.appendChild(dashEl("p", null,
     "A widget is a few lines of JavaScript that reads the terminal's data and draws it: prices, " +
     "bars, option chains, economic series, the calendar, your own files. Add an example and change " +
-    "it, or write one from nothing."));
+    "it, or write one from nothing." +
+    // The other way in (dash-pins.js)
+    " Or keep an answer of the assistant here: press Pin to dashboard under it in the chat."));
   box.appendChild(dashExampleRows(dashAddExample));
   const blank = dashEl("div", "dash-example");
   const words = dashEl("div", "dash-example-words");
@@ -807,16 +820,22 @@ function dashCard(w) {
     else if (status === "ok") { state_.textContent = "Updated " + dashTimeNow(); state_.title = ""; }
     else if (status === "running") { state_.textContent = "Updating…"; }
   };
-  head.appendChild(dashButton("↻", "dash-icon", () => { if (rec) dashFrameRun(rec); }, "Run again now"));
-  head.appendChild(dashButton("Edit", "dash-card-btn", () => dashEdit(w), "Edit this widget's code"));
-  head.appendChild(dashButton("×", "dash-icon", () => {
-    if (!window.confirm("Remove the widget \"" + w.title + "\"?")) return;
-    const b = dashBoard();
-    b.widgets = b.widgets.filter((x) => x.id !== w.id);
-    dashSave(); dashRender();
-  }, "Remove"));
   card.appendChild(head);
   card.appendChild(frameHost);
+  // A pinned answer (dash-pins.js) brings its own head controls, and its frame draws what the engine answers.
+  const pinned = w.pin && typeof dashPinCard === "function"
+    ? dashPinCard(w, { card, head, title, state: state_, body: frameHost, rerun: () => { if (rec) dashFrameRun(rec); } })
+    : null;
+  if (!pinned) {
+    head.appendChild(dashButton("↻", "dash-icon", () => { if (rec) dashFrameRun(rec); }, "Run again now"));
+    head.appendChild(dashButton("Edit", "dash-card-btn", () => dashEdit(w), "Edit this widget's code"));
+    head.appendChild(dashButton("×", "dash-icon", () => {
+      if (!window.confirm("Remove the widget \"" + w.title + "\"?")) return;
+      const b = dashBoard();
+      b.widgets = b.widgets.filter((x) => x.id !== w.id);
+      dashSave(); dashRender();
+    }, "Remove"));
+  }
 
   // Reorder: drag a title onto another widget to take its place.
   head.ondragstart = (e) => { e.dataTransfer.setData("text/lse-dash", w.id); e.dataTransfer.effectAllowed = "move"; };
@@ -870,7 +889,7 @@ function dashCard(w) {
   };
   card.appendChild(grip);
 
-  rec = dashFrameStart(frameHost, w, onStatus);
+  rec = pinned ? dashFrameStart(frameHost, pinned.widget, pinned.onStatus) : dashFrameStart(frameHost, w, onStatus);
   return card;
 }
 

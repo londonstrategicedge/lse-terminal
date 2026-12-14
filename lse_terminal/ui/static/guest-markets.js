@@ -11,22 +11,19 @@ const guestMarkets = (() => {
     GOLD: ["XAU/USD", "Gold spot · 1h", 2], SILVER: ["XAG/USD", "Silver spot · 1D", 3],
     BRENT: ["BCO/USD", "Brent crude · 1D", 2], BTCUSD: ["BTC/USD", "Bitcoin / USD · 1h", 2],
     AAPL: ["AAPL", "Apple · 1D", 2], SPX500: ["SPX.IDX", "S&P 500 · 1h", 2],
-    NAS100: ["NDX.IDX", "Nasdaq 100 · 1D", 2], USYIELDS: ["US10Y.F", "US 10-year yield (%) · 1D", 2],
+    NAS100: ["NDX.IDX", "Nasdaq 100 · 1D", 2],
   };
   const equivalents = new Map(Object.entries(samples).map(([key, [symbol]]) => [symbol, key]));
   const nearby = new Map([
-    ["GOLD.F", "GOLD"], ["SILVER.F", "SILVER"], ["BRENT.F", "BRENT"], ["CRUDEOIL.F", "BRENT"],
-    ["NASDAQ100.F", "NAS100"], ["MICRONASDAQ100.F", "NAS100"], ["SP500.F", "SPX500"],
-    ["MICROSP500.F", "SPX500"], ["US2Y.F", "USYIELDS"], ["US5Y.F", "USYIELDS"], ["US30Y.F", "USYIELDS"],
-    ["USD-RATES", "USYIELDS"], ["ETH/USD", "BTCUSD"], ["WTICO/USD", "BRENT"], ["EURUSD.F","EURUSD"], ["JPYUSD.F","USDJPY"],
+    ["ETH/USD", "BTCUSD"], ["WTICO/USD", "BRENT"],
   ]);
   const byCategory = {Stocks: "AAPL", Nasdaq: "AAPL", ETFs: "SPX500", Forex: "EURUSD",
-    Crypto: "BTCUSD", Commodities: "GOLD", Indices: "SPX500", Volatility: "SPX500", Futures: "SPX500"};
+    Crypto: "BTCUSD", Commodities: "GOLD", Indices: "SPX500", Volatility: "SPX500"};
   let selection = "", savedListing = null, keyVenue = "";
 
   function sampleFor(symbol, listing) {
     if (!symbol) return "EURUSD";
-    const underlying = cmeUnderlying(symbol) || symbol.replace(/^NASDAQ:/, "");
+    const underlying = symbol.replace(/^NASDAQ:/, "");
     return equivalents.get(underlying) || nearby.get(underlying) || byCategory[listing?.category]
       || (symbol.startsWith("NASDAQ:") ? "AAPL" : "SPX500");
   }
@@ -57,17 +54,16 @@ const guestMarkets = (() => {
     const match = exchangeBooks.split(picked);
     const market = match ? match[1].toLowerCase() : "";
     const listing = exchangeBooks.lookup(picked) || state.instruments.find(i => i.symbol === picked) || savedListing;
-    const candidate = market === "cme" ? cmeUnderlying(picked) : market === "nasdaq" ? match[2] : picked;
+    const candidate = market === "nasdaq" ? match[2] : picked;
     const global = state.instruments.find(i => i.symbol === candidate);
-    // Exchange symbols never go to a guest reader. An ordinary Global Markets
-    // listing may chart a related instrument, with its own identity on screen.
-    const symbol = candidate && (global || equivalents.has(candidate)) && !candidate.includes(":") && !candidate.endsWith(".NQ") ? candidate : "";
-    const example = symbol ? equivalents.get(symbol) : sampleFor(picked, listing);
+    const locked = guestChart.requiresKey(picked, listing?.category);
+    const symbol = !locked && (global || equivalents.has(candidate)) && !candidate.includes(":") && !candidate.endsWith(".NQ") ? candidate : "";
+    const example = locked ? null : symbol ? equivalents.get(symbol) : sampleFor(picked, listing);
     const sample = example ? {key:example, title:samples[example][1]} : null;
     const heading = match ? match[2] + " · " + venues[market] : selection || "LSE API key";
     state.symbol = picked;
-    setPicture("guest-chart-logo", global || state.instruments.find(i => i.symbol === samples[example]?.[0]));
-    const picker = $("guest-sample"), shown = symbol || samples[example][0];
+    setPicture("guest-chart-logo", locked ? listing : global || state.instruments.find(i => i.symbol === samples[example]?.[0]));
+    const picker = $("guest-sample"), shown = locked ? picked : symbol || samples[example][0];
     let option = Array.from(picker.options).find(o => o.value === shown);
     if (!option) {
       option = new Option(shown, shown);
@@ -77,12 +73,17 @@ const guestMarkets = (() => {
     for (const other of Array.from(picker.options)) if (other.dataset.current && other !== option) other.remove();
     picker.value = shown;
     for (const other of Array.from(picker.options)) if (other !== option) other.textContent = other.value;
-    if (market && symbol) option.textContent = symbol + " · Global Markets";
+    if (locked) option.textContent = heading;
+    else if (market && symbol) option.textContent = symbol + " · Global Markets";
     else option.textContent = symbol || samples[example][1];
     const interval = $("guest-interval").value;
-    const precision = global?.category === "Forex" ? (symbol.endsWith("/JPY") ? 3 : 5)
-      : symbol === "EUR/USD" ? 5 : symbol === "USD/JPY" ? 3 : undefined;
-    guestChart.open({symbol, interval, sample, precision}, force === true);
+    if (locked) {
+      guestChart.open({symbol:picked, category:listing?.category, interval});
+    } else {
+      const precision = global?.category === "Forex" ? (symbol.endsWith("/JPY") ? 3 : 5)
+        : symbol === "EUR/USD" ? 5 : symbol === "USD/JPY" ? 3 : undefined;
+      guestChart.open({symbol, interval, sample, precision}, force === true);
+    }
     document.title = (selection ? heading : picked) + " · LSE Terminal";
   }
 
@@ -145,7 +146,7 @@ const guestMarkets = (() => {
     let target = selection || "EUR/USD";
     if (market !== pickedMarket) {
       target = market ? $("watchlist").querySelector('.wrow[data-symbol^="' + market.toUpperCase() + ':"]')?.dataset.symbol
-        : $("guest-sample").value;
+        : pickedMarket === "cme" ? "EUR/USD" : $("guest-sample").value;
     }
     if (target) {
       sessionStorage.removeItem(selectionKey);
@@ -158,7 +159,8 @@ const guestMarkets = (() => {
   }
 
   function folder(market, expanded) {
-    showKeyFor(expanded ? market : exchangeBooks.split(selection)?.[1]?.toLowerCase() || "");
+    const selected = exchangeBooks.split(selection)?.[1]?.toLowerCase() || "";
+    showKeyFor(expanded && selected !== "cme" ? market : selected);
   }
   return {setup, sync, select, folder, prepareConnection, selected: () => selection || "EUR/USD"};
 })();

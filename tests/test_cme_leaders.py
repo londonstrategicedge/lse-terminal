@@ -118,3 +118,12 @@ def test_release_seed_expires_and_a_failed_refresh_never_relabels_it(monkeypatch
     with pytest.raises(HTTPException) as err:
         asyncio.run(reference.CmeLeaders().snapshot())
     assert err.value.status_code == 503
+
+
+def test_every_channel_reads_the_public_shelf(monkeypatch):
+    import importlib
+    from lse_terminal.engine import cme_leaders
+    monkeypatch.setenv("LSE_TERMINAL_CHANNEL", "demo")
+    importlib.reload(cme_leaders)
+    assert cme_leaders.REFERENCE == "https://terminal.londonstrategicedge.com/releases/reference/cme-leaders.json"
+    assert "lsedemo" not in cme_leaders.REFERENCE

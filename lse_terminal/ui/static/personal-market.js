@@ -1,4 +1,47 @@
 "use strict";
+/* A connected source's lists in words (the engine's source_listing.py adds the fields read here: a market's `kind`
+   and `exchange`, a row's `photo` and `title`). None of these touches the page, so the tests run them as written. */
+function sourceMarketLabel(m) { return m.name && m.name !== m.id ? m.name : m.id; }
+/* The selector's groups, in the order the engine sent the markets: [[kind, [market, ...]], ...]; one group with
+   an empty kind where the source says no kinds (Massive, Rithmic). */
+function sourceMarketGroups(markets) {
+  const groups = [];
+  for (const m of markets) {
+    const kind = m.kind || "";
+    let group = groups.find(g => g[0] === kind);
+    if (!group) groups.push(group = [kind, []]);
+    group[1].push(m);
+  }
+  return groups;
+}
+/* The line under the selector: where the instruments trade, what they are, how many, and the vendor's own code
+   for the people who know it ("NYSE Arca · US stocks and ETFs · 13,360 instruments · ARCX.PILLAR"). */
+function sourceMarketWords(m, total) {
+  if (!m) return "";
+  if (!m.exchange && !m.kind) return (m.venues || []).join(", ");
+  const count = Number.isFinite(total) && total > 0 ? Number(total).toLocaleString("en-US") + " instruments" : "";
+  return [m.exchange, m.kind, count, m.name && m.name !== m.id ? m.id : ""].filter(Boolean).join(" · ");
+}
+function sourceSearchHint(m) {
+  if (m?.kind === "US stocks and ETFs") return "Search ticker or company";
+  if (m?.kind === "Futures") return "Search product or contract, e.g. ES";
+  if (m?.kind === "US options") return "Search an underlying, e.g. AAPL.OPT";
+  return "Search instruments";
+}
+/* A row's picture: our archive's photo of the company; for a CME contract its underlying's artwork, the same the
+   LSE list shows (cmeArt is app.js's instrumentLogo, handed in so this stays testable); else none, and the
+   monogram under the tile shows. */
+function sourceRowLogo(row, m, dark, cmeArt) {
+  const photo = row.photo?.[dark ? "dark" : "light"] || row.photo?.light || row.photo?.dark;
+  if (photo) return String(photo);
+  // (a spread or an option on a contract shows its first contract's underlying: "ESZ6-ESH7", "ESZ9 C2400")
+  if (cmeArt && (m?.venues || []).includes("GLBX")) return cmeArt({symbol:"CME:" + String(row.symbol).split(/[-\s]/)[0]}, null, dark) || "";
+  return "";
+}
+function sourceRowInitial(row) {
+  const letter = /[A-Za-z0-9]/.exec(String(row.symbol || "").replace(/^[A-Z]:/, ""));
+  return letter ? letter[0].toUpperCase() : "";
+}
 const personalMarkets = (() => {
   const byId = id => document.getElementById(id);
   const titles = {databento:"Databento", massive:"Massive", rithmic:"Rithmic"};
@@ -104,6 +147,35 @@ const personalMarkets = (() => {
   }
   const sidebarGroups = new Map();
   let sidebarReading = false, sidebarQuote = null;
+  function fillMarkets(select, markets) {
+    const option = m => { const o = new Option(sourceMarketLabel(m), m.id); o.title = sourceMarketWords(m) || m.id; return o; };
+    const groups = sourceMarketGroups(markets);
+    if (groups.length < 2 && !groups[0]?.[0]) { select.replaceChildren(...markets.map(option)); return; }
+    select.replaceChildren(...groups.map(([kind, rows]) => {
+      const group = document.createElement("optgroup");
+      group.label = kind || "Other";
+      group.append(...rows.map(option));
+      return group;
+    }));
+  }
+  function logoTile(row, m) {
+    const tile = node("span", null, "wlogo");
+    const dark = document.documentElement.classList.contains("dark");
+    const src = sourceRowLogo(row, m, dark, typeof instrumentLogo === "function" ? instrumentLogo : null);
+    if (src) {
+      const image = node("img");
+      image.alt = ""; image.loading = "lazy"; image.onerror = () => image.remove(); image.src = src;
+      tile.append(image);
+    }
+    tile.append(node("span", sourceRowInitial(row), "winit"));
+    return tile;
+  }
+  function rowName(row) {
+    if (!row.name || row.name === row.symbol) return null;
+    const name = node("small", row.name);
+    name.title = row.title || row.name;
+    return name;
+  }
 
   function sidebarPrice(provider, symbol, last) {
     const previous = sidebarQuote;
@@ -182,12 +254,24 @@ const personalMarkets = (() => {
       connScreen.brokerPinned = true;
       openConnScreen();
     });
-    controls.append(market, accounts, refresh);
-    content.prepend(controls, query, info);
+    // The exchange has its own labelled row at the list's full width: beside the buttons its name was cut to
+    // "NYSE Arca Integrated · AR…", and nothing said the box was where the exchange is chosen.
+    const exchangeLabel = node("label", "Exchange", "pm-sidebar-label");
+    market.id = "pm-sidebar-exchange-" + id.replace(/[^a-z0-9]/gi, "-");
+    exchangeLabel.htmlFor = market.id;
+    market.className = "pm-sidebar-exchange";
+    controls.append(exchangeLabel, accounts, refresh);
+    content.prepend(controls, market, info, query);
     content.append(list, more); root.append(head, content);
     let expanded = false, timer, request = 0, selected = new Set(), cursor = null;
-    let markets = [], brokerRows = [], initialized = false, busy = false;
+    let markets = [], brokerRows = [], initialized = false, busy = false, total = null;
     const results = new Map();
+    const chosen = () => markets.find(m => m.id === market.value);
+    function words() {
+      if (source.broker) { info.textContent = source.account || ""; return; }
+      info.textContent = sourceMarketWords(chosen(), total);
+      query.placeholder = sourceSearchHint(chosen());
+    }
     const pageSize = 40;
 
     function price(symbol) {
@@ -221,7 +305,7 @@ const personalMarkets = (() => {
       head.classList.toggle("pm-source-active", current);
       query.setAttribute("aria-label", "Search " + source.title + " instruments");
       market.setAttribute("aria-label", source.title + " exchange or dataset");
-      market.hidden = !!source.broker;
+      market.hidden = exchangeLabel.hidden = !!source.broker;
       accounts.hidden = !source.broker;
       if (source.broker) info.textContent = source.account || "";
       for (const result of list.children) mark(result);
@@ -265,11 +349,7 @@ const personalMarkets = (() => {
           if (request !== token || !expanded) return;
           markets = data.items;
           const previous = market.value;
-          market.replaceChildren(...markets.map(m => {
-            const option = new Option(m.name === m.id ? m.id : m.name + " · " + m.id, m.id);
-            option.title = (m.venues || []).join(", ");
-            return option;
-          }));
+          fillMarkets(market, markets);
           const active = state.provider === id ? datasetOf(activeGridSymbol() || state.symbol) : "";
           const preferred = [previous, active, getPreference("lse.sidebar-dataset." + id)]
             .find(candidate => candidate && markets.some(m => m.id === candidate));
@@ -293,8 +373,8 @@ const personalMarkets = (() => {
       cursor = null;
       more.hidden = true;
       if (!source.broker && !chosenMarket) { status.textContent = "No markets available."; return; }
-      const venues = markets.find(m => m.id === chosenMarket)?.venues || [];
-      info.textContent = source.broker ? source.account || "" : venues.join(", ");
+      if (!append) total = null;
+      words();
       status.textContent = "Loading instruments…";
       busy = true;
       try {
@@ -309,6 +389,8 @@ const personalMarkets = (() => {
           data = await api("market-data/" + id + "/symbols?" + params);
         }
         if (request !== token || !expanded) return;
+        if (Number.isFinite(data.total)) { total = data.total; words(); }
+        const shown = chosen();
         for (const row of data.items) {
           const identity = JSON.stringify([chosenMarket, row.symbol]);
           if (selected.has(identity)) continue;
@@ -319,8 +401,10 @@ const personalMarkets = (() => {
           result.dataset.market = chosenMarket;
           result.dataset.chartSymbol = source.broker ? row.symbol : chosenMarket + ":" + row.symbol;
           result.setAttribute("aria-label", actionName + " · " + row.symbol + " · " + (chosenMarket || source.title));
+          if (!source.broker) result.append(logoTile(row, shown));
           result.append(node("strong",row.symbol));
-          if (row.name && row.name !== row.symbol) result.append(node("small",row.name));
+          const named = rowName(row);
+          if (named) result.append(named);
           if (!source.broker) {
             result.append(node("span",null,"pm-sidebar-price"), node("time"));
             results.set(result.dataset.chartSymbol, result);
@@ -513,7 +597,7 @@ const personalMarkets = (() => {
         const d=lse?{items:[{id:venue,name:venue==="cme"?"CME":"Nasdaq"}]}:await api("market-data/"+id+"/markets?refresh="+update);
         if(t!==dirReq||!body.isConnected)return;
         catalogue=d.items;const current=market.value;market.replaceChildren();
-        for(const m of d.items){const label=m.name===m.id?m.id:m.name+" · "+m.id;const option=new Option(label,m.id);option.title=(m.venues||[]).join(", ");market.add(option);}
+        fillMarkets(market,d.items);
         if(d.items.some(m=>m.id===current))market.value=current;
         await page(false,update);
       }catch(e){if(t===dirReq&&body.isConnected)status.textContent=e.message;}
@@ -521,8 +605,8 @@ const personalMarkets = (() => {
     }
     async function page(append=false,update=false) {
       const token=++req, selected=market.value, q=query.value.trim();
-      const publishers=catalogue.find(m=>m.id===selected)?.venues||[];
-      venues.hidden=!publishers.length;venues.textContent=publishers.length?"Exchange venues · "+publishers.join(", "):"";clearTimeout(timer);
+      const picked=catalogue.find(m=>m.id===selected), where=sourceMarketWords(picked);
+      venues.hidden=!where;venues.textContent=where?(picked.exchange?"Exchange · ":"Exchange venues · ")+where:"";clearTimeout(timer);
       if(!append){list.replaceChildren();next="";}more.hidden=true;status.textContent="Loading instruments…";
       const params=new URLSearchParams({market:selected,q,cursor:append?next:"",refresh:String(update)});
       try{
@@ -541,7 +625,8 @@ const personalMarkets = (() => {
         if(token!==req||!body.isConnected)return;
         if(data.loading){status.textContent="Indexing this dataset’s symbols…";timer=setTimeout(()=>page(false),900);return;}
         for(const r of data.items){const b=button("",()=>pick(r,selected),"pm-result");b.dataset.symbol=r.symbol;
-          const label=node("span");label.append(node("strong",r.symbol));if(r.name!==r.symbol)label.append(node("small",r.name));
+          const label=node("span");label.append(node("strong",r.symbol));const named=rowName(r);if(named)label.append(named);
+          if(!lse)b.append(logoTile(r,picked));
           b.append(label,node("span",mode==="book"?"Open book":"Open chart","pm-use"));list.append(b);}
         next=data.next==null?"":String(data.next);more.hidden=!next;
         status.textContent=data.message||(!list.children.length?"No matching instruments.":"");

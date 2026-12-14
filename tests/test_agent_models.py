@@ -319,6 +319,9 @@ case "$line" in
 esac
 """)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    # A home of its own: the engine also looks in ~/.local/bin, where a real Claude Code or Codex may be installed.
+    (tmp_path / "home").mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("BRUE_CONNECT_HOME", str(tmp_path / "brue-connect"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
@@ -479,6 +482,9 @@ tr -d '\\n' < "{DATA / 'claude_code_2.1.326_initialize.json'}"; echo
 """)
     _fake_cli(bin_dir, "npm", 'echo "added 2 packages in 4s"; exit 0\n')
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    # A home of its own: the engine also looks in ~/.local/bin, where a real Claude Code or Codex may be installed.
+    (tmp_path / "home").mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("BRUE_CONNECT_HOME", str(tmp_path / "brue-connect"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))

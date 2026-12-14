@@ -182,6 +182,9 @@ nav#timeframes button.active { color: var(--text); background: var(--edge); }
    but not clickable, since the engine cannot serve those bars. */
 nav#timeframes button:disabled { opacity: .35; cursor: default; }
 #status { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+/* The status takes only the room the top bar has free (it never pushes MY DATA or the walkthrough onto a
+   second line) and keeps to one line, the rest in its title, so the header never changes height. */
+#status { flex: 1 1 0; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* #status carries the auto margin that pins the top-right cluster (MY DATA +
    theme toggle), but syncChartToolbar display:none's it on every non-chart tab
    (MY DATA / ECONOMIC / WORKSPACE), and display:none takes the auto margin
@@ -399,6 +402,8 @@ aside#side.collapsed #side-fold { display: none; }
 }
 .wgroup:hover { color: var(--text); }
 .wcaret { width: 9px; }
+/* Keep folder counts clear of the 15px collapse button as the list scrolls. */
+#watchlist .wl-folder .wcount { margin-right: 10px; }
 .wcount { margin-left: auto; font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; }
 .wname {
   display: block; color: var(--dim); font-size: 11.5px; font-weight: 400;
@@ -1340,8 +1345,8 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
    backtest, my data, calendar) shrinks to make room and the rail always
    spans the full content height. Width is user-set via the drag handle. */
 #ai-rail {
-  /* About a quarter of the window: the assistant is one of the Terminal's main features (the owner,
-     2026-12-04: "about 20, 25% of the screen"). A width the user drags is kept (app.js, lset-air-width). */
+  /* About a quarter of the window: the assistant is one of the Terminal's main features.
+     A width the user drags is kept (app.js, lset-air-width). */
   position: relative; flex: 0 0 auto; width: clamp(380px, 24vw, 70vw); min-width: 320px;
   max-width: 70vw; display: flex; flex-direction: column;
   border-left: 1px solid var(--edge); background: var(--bg); min-height: 0;
@@ -1363,8 +1368,8 @@ section#charts { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #ai-rail.collapsed #air-resize { display: none; }
 /* Fold choreography: content fades out fast as the rail narrows, and on
    reopen waits a beat so it fades into a rail that is already mostly open. */
-#air-head, #air-tools, #air-chat, #air-term, #air-md, #air-hint, #trade-panel, #rw-stack { transition: opacity .14s ease .08s; }
-#ai-rail.collapsed :is(#air-head, #air-tools, #air-chat, #air-term, #air-md, #air-hint, #trade-panel, #rw-stack) {
+#air-head, #air-tools, #air-chat, #air-term, #air-md, #air-hint, #trade-panel, #tpx-size, #rw-stack { transition: opacity .14s ease .08s; }
+#ai-rail.collapsed :is(#air-head, #air-tools, #air-chat, #air-term, #air-md, #air-hint, #trade-panel, #tpx-size, #rw-stack) {
   opacity: 0; pointer-events: none; transition: opacity .08s ease;
 }
 /* Reopen strip: absolute over the folded content, so nothing under it can
@@ -3133,41 +3138,38 @@ html:not(.dark) .hl-v { color: #001080; }
    the chat looked like part of the ticket. */
 #trade-panel { background: var(--panel); border-bottom: 1px solid var(--edge);
   padding: 10px 12px 12px; flex: 0 0 auto; }
-/* The ticket/assistant resize sash and the .sized pinned-height mode are
-   gone: the ticket is content-sized, never resizable. */
+/* The ticket's size (app.js, tpxSize*): the handle under the ticket folds it
+   in steps and the assistant takes the room. The ticket stays content-sized
+   at every step: the old sash's pinned height (.sized), which left a dead
+   band under the margin block, is gone and stays gone.
+   Step 1: no margin figures. Step 2: also no list, search or Follow chart.
+   Step 3: also no account line, the Buy/Sell bar on one line, and no place
+   kept for an empty message. */
+#trade-panel:is([data-size="1"], [data-size="2"], [data-size="3"]) #tpx-margin { display: none; }
+#trade-panel:is([data-size="2"], [data-size="3"]) #tpx-brokerrow { display: none; }
+#trade-panel[data-size="3"] #tpx-acct { display: none; }
+#trade-panel[data-size="3"] #tpx-btns button { flex-direction: row; align-items: baseline;
+  justify-content: space-between; gap: 8px; padding: 5px 10px; }
+#trade-panel[data-size="3"] #tpx-btns button#tpx-buy { flex-direction: row-reverse; }
+#trade-panel[data-size="3"] { padding-bottom: 10px; }
+/* The message line keeps its place while it is empty, so that a message does
+   not move the ticket; in the smallest step that empty line is given up too.
+   A message always shows: the line is only gone while it holds nothing. */
+#trade-panel[data-size="3"] #tpx-msg:empty { display: none; }
+/* The handle: a strip across the ticket's lower edge with a short grip in its
+   middle, so that it is found without pointing at it. It lies over the
+   ticket's own bottom padding and the hairline, never over a control. */
+#tpx-size { flex: 0 0 auto; position: relative; z-index: 3; height: 9px; margin: -7px 0 -2px;
+  cursor: row-resize; touch-action: none; }
+#tpx-size::after { content: ""; position: absolute; left: 50%; top: 5px; width: 30px; height: 3px;
+  margin-left: -15px; border-radius: 2px; background: var(--line-strong); }
+#tpx-size:hover::after, #tpx-size.dragging::after { background: var(--dim); }
+#tpx-size:focus-visible { outline: none; }
+#tpx-size:focus-visible::after { background: var(--text); }
+/* In the folded rail the ticket is not seen, so its handle is not a stop for
+   the keyboard either: arrow keys there would fold a ticket nobody sees. */
+#ai-rail.collapsed #tpx-size { visibility: hidden; }
 
-/* ---- STRATEGY BRIEF: the pre-configured backtest request,
-   top of the rail on BACKTEST > ALGO DEVELOPMENT. Same neutral chrome as
-   the ticket: panel fill, hairline, mono labels, chips that fill on
-   select, one primary BUILD button. ---- */
-#bt-brief { background: var(--panel); border-bottom: 1px solid var(--edge);
-  padding: 8px 12px 10px; flex: 0 0 auto; }
-#bt-brief .bb-head { display: flex; align-items: center; gap: 8px; }
-#bt-brief .bb-title { font-family: var(--mono); font-size: 10.5px; letter-spacing: .12em; color: var(--title); }
-#bt-brief .bb-sum { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-#bt-brief .bb-fold { background: none; border: none; color: var(--dim); cursor: pointer; font-size: 12px; padding: 0 2px; }
-#bt-brief .bb-fold:hover { color: var(--text); }
-#bt-brief.folded .bb-body { display: none; }
-#bt-brief .bb-row { display: grid; grid-template-columns: 62px 1fr; gap: 6px 8px; align-items: center; margin-top: 7px; }
-#bt-brief .bb-lab { font-family: var(--mono); font-size: 10px; letter-spacing: .08em; color: var(--dim); text-transform: uppercase; }
-#bt-brief .bb-chips { display: flex; flex-wrap: wrap; gap: 3px; }
-#bt-brief .bb-chip { padding: 2px 7px; font-size: 11px; color: var(--dim); background: none;
-  border: 1px solid var(--edge); border-radius: 2px; cursor: pointer; font-family: inherit; }
-#bt-brief .bb-chip:hover { color: var(--text); }
-#bt-brief .bb-chip.sel { color: var(--text); background: var(--item); border-color: var(--line-strong); }
-#bt-brief select, #bt-brief input[type=text] { width: 100%; background: var(--bg2); border: 1px solid var(--edge);
-  border-radius: 2px; color: var(--text); font: inherit; font-size: 11.5px; padding: 3px 6px; outline: none; }
-#bt-brief select:focus, #bt-brief input[type=text]:focus { border-color: var(--line-strong); }
-#bt-brief .bb-actions { display: flex; gap: 6px; margin-top: 10px; align-items: center; }
-#bt-brief .bb-build { background: var(--raise); color: var(--text); border: 1px solid var(--line-strong);
-  border-radius: 2px; padding: 6px 14px; font: inherit; font-size: 11px; text-transform: uppercase;
-  letter-spacing: .08em; cursor: pointer; }
-#bt-brief .bb-build:hover { background: var(--raise-h); }
-#bt-brief .bb-build:disabled { opacity: .5; cursor: default; }
-#bt-brief .bb-alt { background: none; color: var(--dim); border: 1px solid var(--edge); border-radius: 2px;
-  padding: 5px 10px; font: inherit; font-size: 11px; cursor: pointer; }
-#bt-brief .bb-alt:hover { color: var(--text); }
-#bt-brief .bb-note { font-size: 10.5px; color: var(--dim); margin-left: auto; white-space: nowrap; }
 /* The account line is the ticket's door to the connection screen (the broker
    select above it is hidden, one account door only), so it takes the pointer
    and a hover lift; no border or accent, it stays a line of text. */
@@ -4359,22 +4361,55 @@ html:not(.dark) #gd-side {
 .pm-sidebar-title { margin: 14px 8px 5px; font-size: 12px; font-weight: 600; color: var(--text); }
 .pm-sidebar-head.pm-source-active { font-weight: 700; }
 .pm-sidebar-body { padding: 4px 8px 8px; }
-.pm-sidebar-controls { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; }
-.pm-sidebar-controls select { flex: 1; min-width: 100px; }
-.pm-sidebar-body input, .pm-sidebar-controls select, .pm-sidebar-controls button {
+.pm-sidebar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 5px; }
+/* The exchange's label takes the row's free width, so the buttons sit at its right and the selector below has
+   the list's whole width for the exchange's name. */
+.pm-sidebar-label { flex: 1; min-width: 0; font-size: 11px; font-weight: 600; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--dim); }
+.pm-sidebar-label[hidden] { display: none; }
+.pm-sidebar-controls:has(.pm-sidebar-label[hidden]) { justify-content: flex-end; }
+.pm-sidebar-body input, .pm-sidebar-body select, .pm-sidebar-controls button {
   color: var(--text); background: var(--panel); border: 1px solid var(--edge); padding: 5px 6px;
   font: inherit; min-height: 28px;
 }
-.pm-sidebar-body input { width: 100%; box-sizing: border-box; }
-.pm-sidebar-detail { display: block; padding-top: 4px; overflow-wrap: anywhere; }
+.pm-sidebar-body input, .pm-sidebar-exchange { width: 100%; box-sizing: border-box; }
+.pm-sidebar-exchange { display: block; text-overflow: ellipsis; }
+.pm-sidebar-exchange[hidden] { display: none; }
+.pm-sidebar-detail { display: block; padding: 4px 0 6px; overflow-wrap: anywhere; color: var(--dim); }
 .pm-sidebar-detail:empty, .pm-sidebar-body .pm-status:empty { display: none; }
-.pm-sidebar-result { display: flex; gap: 5px; align-items: baseline; width: 100%; min-width: 0;
+.pm-sidebar-result { display: flex; gap: 6px; align-items: center; width: 100%; min-width: 0;
   text-align: left; color: var(--text); background: transparent; border: 0; padding: 5px;
   cursor: pointer; }
 .pm-sidebar-result:hover, .pm-sidebar-result[aria-current="true"] { background: var(--hover); }
-.pm-sidebar-result strong { font-size: 12px; overflow-wrap: anywhere; }
-.pm-sidebar-result small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-sidebar-result strong { flex: none; font-size: 12px; white-space: nowrap; }
+.pm-sidebar-result small { flex: 1 1 0; min-width: 0; font-size: 11px; color: var(--dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* In the chooser dialog the tile is a flex item of .pm-result (exchange-book.css), a step larger to sit beside its
+   two lines. */
+.pm-result > .wlogo { flex: 0 0 22px; width: 22px; height: 22px; }
 
 .pm-sidebar-price { margin-inline-start: auto; font-weight: 600; font-variant-numeric: tabular-nums; }
 .pm-sidebar-result time { font-size: 10px; color: var(--text); white-space: nowrap; }
 .pm-sidebar-price:empty, .pm-sidebar-result time:empty { display: none; }
+
+/* The top bar keeps one line at every width a person uses. At 1500 px and wider it is as it
+   was; under that GitHub and New window keep their icons (their words in their titles), the bar's items never wrap;
+   under 1200 px the walkthrough is called WALKTHROUGH and the tabs sit closer; under 1000 px the connection's two
+   lines are narrower and the rail's tabs closer still, so nothing runs off the window's right edge. */
+#topline > .rail-btn, #rail > .rail-btn { white-space: nowrap; }
+#rail-guide > .rail-word-long { white-space: pre; }   /* (its space, kept inside a flex button) */
+@media (max-width: 1499px) {
+  #github-btn > span, #win-new > span { display: none; }
+}
+@media (max-width: 1199px) {
+  #rail-guide > .rail-word-long { display: none; }
+  header #topline { gap: 10px; }
+  header #topline .rail-btn { padding-left: 9px; padding-right: 9px; }
+}
+/* (theme-picker.css narrows the bar under 1160 px too, and loads after this file: these say "header #topline") */
+@media (max-width: 999px) {
+  header #topline #conn-bar { min-width: 0; max-width: 136px; }
+  header #topline { gap: 3px; padding-left: 6px; padding-right: 6px; }
+  header #topline #rail { gap: 0; }
+  header #topline .rail-btn { padding-left: 5px; padding-right: 5px; letter-spacing: .02em; }
+}

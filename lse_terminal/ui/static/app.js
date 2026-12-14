@@ -131,7 +131,7 @@ function csSecretBox(inp) {
   return inp;
 }
 let statusMessage = "", pricePollError = "";
-function paintStatus() { $("status").textContent = [statusMessage, pricePollError].filter(Boolean).join(" · "); }
+function paintStatus() { const el = $("status"), said = [statusMessage, pricePollError].filter(Boolean).join(" · "); el.textContent = said; el.title = said; }
 const status = (msg) => { statusMessage = msg; paintStatus(); };
 function setPricePollError(message) { pricePollError = message; paintStatus(); }
 const fmt = (p, by = p) => by >= 1000 ? p.toFixed(1) : by >= 10 ? p.toFixed(2) : p.toFixed(4);
@@ -2547,10 +2547,12 @@ function aiWithholdChart(data, why) {
 }
 
 /* What the screen map's trade ticket tells an assistant about placing an
-   order: its usual doors, or, on a live by-hand connection, the sentence. */
+   order: its usual doors, or, on a live by-hand connection, the sentence.
+   F: a proposal (terminal action propose_order) is placed by the person's own
+   press, so it is still offered there, after the sentence. */
 function aiTradeDoor(rows, broker, more) {
   const why = termsByHand(rows, broker);
-  return why ? [why] : more;
+  return why ? [why].concat((more || []).filter((m) => /propose_order/.test(m))) : more;
 }
 
 /* Why no screenshot may go to an agent now, or "": the chart's source or the
@@ -6704,9 +6706,11 @@ const AIR_HELP =
   "by itself, /terminal open the agent's terminal, /help this text.\n\n" +
   "Modes (a standing stance for every turn until /mode off): " +
   AIR_MODES.map((m) => "/" + m.id + " " + m.desc).join("; ") +
-  ". Add text after the command to run one turn in that stance without switching.";
+  ". Add text after the command to run one turn in that stance without switching.\n\n" +
+  "Skills: /skills lists your saved playbooks; type a skill's name (/market-brief EUR/USD) to run it. Ask the " +
+  "assistant to save what it did as a skill and it is there to run again.";
 
-const LSE_HELP = "DeepSeek and GLM use your LSE credits. Open the model menu to connect your own API key or your own model and chat without LSE credits. /new starts a new conversation. /usage shows your balance and next reset.";
+const LSE_HELP = "DeepSeek and GLM use your LSE credits. Open the model menu to connect your own API key or your own model and chat without LSE credits. /new starts a new conversation. /usage shows your balance and next reset. /skills lists your saved playbooks: type a skill's name to run it, or ask the assistant to save what it did as a skill.";
 
 /* ── More than one window ────────────────────────────────────────────────
    The terminal can be open in several windows at once: MARKETS on one
@@ -6989,12 +6993,21 @@ let aiPanelNotify = null;
 // the transcript is still empty must redraw it; a transcript with messages
 // is left alone (no-op).
 let aiPanelRefreshEmpty = () => {};
-// Send one message through the assistant's own composer path (assigned by
-// setupAiPanel): the STRATEGY BRIEF's BUILD button and anything else
-// outside the panel that wants to ask something. No-op on the hosted build.
-let aiPanelSend = () => false;
+// A download an agent started, as the engine tells of it (assigned by setupAiPanel): what it says of itself while it
+// runs goes on its card, and one that lands or fails after the agent's turn has ended is said in the chat.
+let aiPanelDownload = () => {};
+// An Allow / Deny card the engine asks for a model on LSE credits or a personal connection (assigned by setupAiPanel;
+// the Toolbox's acting calls, engine/terminal_actions.py).
+let aiPanelPermission = () => {};
+// A tool's card is named in a word where its own name is not one (ChatGPT's and Claude's carry a prefix before it).
+const AIR_TOOL_TITLES = { lse_data: "LSE Data", save_skill: "Save skill", read_skill: "Skill", list_skills: "Skills", my_tools: "My tools", terminal: "Terminal" };
+// A skill was saved or removed (the chat's own list of skills is read again, and the chat says so).
+let aiSkillsChanged = () => {};
 
 async function uiEventHandle(ev) {
+  // Every event is told to the page's own modules too (the Toolbox and what lives in it: Toolbox.on, toolbox.js).
+  window.dispatchEvent(new CustomEvent("lse-event", { detail: ev }));
+  if (ev.type === "permission" || ev.type === "permission_settled") { aiPanelPermission(ev); return; }
   if (ev.type === "agent_signed_out") {
     // The CLI's machine-global login vanished (a /logout elsewhere, an
     // interrupted /login, revocation). Say so now instead of letting the
@@ -7078,16 +7091,37 @@ async function uiEventHandle(ev) {
     await refreshLibraryAll();
     if (py.open === ev.path) await pyReloadFromDisk(ev.path);
     if (wsx.bufs[ev.path]) await wsxReloadFromDisk(ev.path);
-    status(`${ev.path} updated by the assistant`);
+    if (String(ev.path || "").startsWith("skills/")) aiSkillsChanged({ quiet: true });
+    // What the Toolbox and the chat already say (a skill, a tool, a pack) is not said again in the top
+    // bar, and the top bar never shows a path: a file is named by its own name only.
+    if (!statusToolboxOwns(ev.path)) status(`${statusFileName(ev.path)} updated by the assistant`);
+  } else if (ev.type === "skills_changed") {
+    // An agent saved a skill (save_skill), or one was deleted: the "/" menu lists it at once and the chat says
+    // how to run it (and the Toolbox lists it: nothing in the top bar).
+    aiSkillsChanged(ev);
+  } else if (ev.type === "library_changed") {
+    // An agent's download tool saved a dataset. Its card hears of it first, before anything is waited for (the
+    // tool's own answer is on its way to the chat, and must not find the card unsaid); then the DATA list shows
+    // it, in every window.
+    aiPanelDownload(ev);
+    await refreshLibraryAll();
+    status(`${ev.symbol || "a dataset"} saved to My Data by the assistant`);
+  } else if (ev.type === "download_progress" || ev.type === "download_failed") {
+    if (ev.type === "download_failed") status("download failed: " + String(ev.text || "").slice(0, 120));
+    aiPanelDownload(ev);
   } else if (ev.type === "workspace_removed") {
     // Deleted outside the app's own delete flow (agent or external tool).
     await refreshLibraryAll();
+    if (String(ev.path || "").startsWith("skills/")) aiSkillsChanged({ quiet: true });
     if (py.tabs.includes(ev.path)) pyCloseTab(ev.path);
     if (py.open === ev.path) { py.open = null; pyIdeSetCode(""); }
     if (wsx.bufs[ev.path]) wsxCloseTab(ev.path, true);
-    status(`${ev.path} was deleted`);
+    if (!statusToolboxOwns(ev.path)) status(`${statusFileName(ev.path)} was deleted`);
   }
 }
+// The Toolbox's own files (skills, tools, packs, the kept answers) are said by the Toolbox and the chat.
+function statusToolboxOwns(path) { return /^(skills|tools|packs|tool-files)\//.test(String(path || "")); }
+function statusFileName(path) { return String(path || "a file").split("/").filter(Boolean).pop() || "a file"; }
 
 function setupAiPanel(hosted) {
   const rail = $("ai-rail");
@@ -7113,20 +7147,78 @@ function setupAiPanel(hosted) {
     session(agent).msgs.push({ kind: "note", text });
     refreshStatus().then(chatRender);
   };
+  aiPanelDownload = (ev) => {
+    // The card it belongs to: the one that carries this download's job; else the card of the very tool call that
+    // began it (an LSE-credit turn's cards are named by their call); else the newest Download card still running
+    // (a CLI agent's card learns its job only from the tool's answer).
+    const cards = Object.entries(ai.sessions).flatMap(([agent, s]) => s.msgs
+      .filter((row) => row.kind === "toolcard" && /(?:^|__)import_lse_data$/.test(row.name)).map((row) => ({ agent, s, row })));
+    const mine = cards.filter(({ row }) => row.job && row.job === ev.job).at(-1)
+      || (ev.call ? cards.filter(({ row }) => row.id === ev.call && !row.job).at(-1) : null)
+      || cards.filter(({ row }) => row.status === "running" && !row.job).at(-1);
+    if (!mine || mine.row.landed) return;       // (also when it was said already: an event may arrive twice)
+    const row = mine.row;
+    if (ev.type === "download_progress") {
+      // `still`: the tool has answered and the download goes on; the card keeps saying how far it is.
+      if (ev.still) row.downloading = true;
+      if (row.status !== "running" && !row.downloading) return;
+      row.job = ev.job;
+      row.progress = ChatToolDetails.progress(ev.detail);
+    } else {
+      // Landed or failed. A card whose tool call is still running shows it at once, and the agent says the rest.
+      // One whose call answered "still downloading" (the download outlasted its wait) is told here, and so is the
+      // person, in the chat. A card whose own answer has already said what became of it has nothing to hear.
+      const failed = ev.type === "download_failed", late = !!row.downloading;
+      if (row.status !== "running" && !late) return;
+      row.job = row.job || ev.job;
+      row.landed = failed ? { error: String(ev.text || "The download failed.").slice(0, 300) }
+        : (ev.saved && typeof ev.saved === "object" ? ChatToolDetails.result("import_lse_data", { status: "done", job_id: ev.job, saved: ev.saved }) : null)
+          || { saved: { dataset: String(ev.symbol || ""), rows: Number.isSafeInteger(ev.rows) ? ev.rows : null,
+            timeframe: String(ev.timeframe || ""), from: "", to: "", folder: ev.folder ? "My Data / " + ev.folder : "", file: "" } };
+      row.downloading = false; row.progress = "";
+      if (!failed) row.open = true;
+      if (late) {
+        mine.s.msgs.push({ kind: "note", text: failed ? "The download did not finish: " + row.landed.error
+          : `${ev.symbol || "The dataset"} is saved to My Data` + (Number.isSafeInteger(ev.rows) ? `: ${ev.rows.toLocaleString()} rows.` : ".") });
+      }
+      persistChat(mine.agent);
+    }
+    if (mine.agent === ai.agent || ev.type !== "download_progress") chatRender();
+  };
+  aiPanelPermission = (ev) => {
+    // A model on LSE credits or a personal connection wants to do something (the Toolbox's acting calls): its turn
+    // has no socket, so the engine asks over the event bus and the click is posted back (/api/ai/approve-reply). The
+    // card stands under the call's own card in the chat that is answering; another window's answer settles it here.
+    const asked = Object.entries(ai.sessions).flatMap(([agent, s]) => s.msgs
+      .filter((m) => m.kind === "permission" && m.pid === ev.pid).map((m) => ({ agent, m })));
+    if (ev.type === "permission_settled") {
+      for (const { agent, m } of asked) {
+        if (m.status !== "pending") continue;
+        m.status = ev.decision === "allow" ? "allowed" : ev.decision === "late" ? "not answered in time" : "denied";
+        if (agent === ai.agent) chatRender();
+      }
+      return;
+    }
+    if (asked.length || !ev.pid) return;
+    const busy = Object.entries(ai.sessions).filter(([agent, s]) => TerminalModels.api(agent) && s.busy);
+    const found = busy.find(([, s]) => ev.call && s.msgs.some((m) => m.kind === "toolcard" && m.id === ev.call))
+      || busy.find(([agent]) => agent === ai.agent) || busy[0];
+    if (!found) return;
+    const [agent, s] = found;
+    const row = { kind: "permission", pid: String(ev.pid), tool: String(ev.tool || "tool"), detail: String(ev.detail || ""),
+                  preview: String(ev.preview || ""), status: "pending", via: "page" };
+    const card = ev.call ? s.msgs.findLastIndex((m) => m.kind === "toolcard" && m.id === ev.call) : -1;
+    const reply = s.msgs.findLastIndex((m) => m.kind === "text");
+    // The question stands above the card of its own result, as it came first
+    s.msgs.splice(card >= 0 ? card : reply >= 0 ? reply : s.msgs.length, 0, row);
+    if (agent === ai.agent) { globalThis.Toolbox?.close(); chatRender(); }    // the question is not left behind the panel
+    else status(`${label(agent)} is asking you something in its chat`);
+  };
   aiPanelRefreshEmpty = () => {
     if (ai.mode !== "chat" || !ai.sessions[ai.agent] || ai.sessions[ai.agent].msgs.length) return;
     if (!$("air-welcome")) return; // no hero on screen (a card owns the pane)
     chatRender();
   };
-  aiPanelSend = (text) => {
-    if (!text) return false;
-    revealAssistantRail();
-    if (ai.mode !== "chat") setMode("chat");
-    $("air-input").value = text;
-    sendChat();
-    return true;
-  };
-
   const label = (a) => TerminalModels.label(a) || (ai.meta[a] && ai.meta[a].label) || AI_LABEL[a] || a;
 
   /* ----- keeping the user's own CLI current -----
@@ -7141,6 +7233,15 @@ function setupAiPanel(hosted) {
     session(agent).msgs.push({ kind: "note", text });
     if (ai.agent === agent) chatRender();
   }
+  // Why a message did not go, said in the chat on screen (once, however often Enter is
+  // pressed); the line goes again as soon as a message is sent.
+  function notSent(agent, text) {
+    const s = session(agent), last = s.msgs.at(-1);
+    if (!(last && last.unsent && last.text === text)) s.msgs.push({ kind: "note", text, unsent: true });
+    if (ai.agent === agent) chatRender();
+  }
+  function sentNow(s) { for (let i = s.msgs.length - 1; i >= 0; i--) if (s.msgs[i].unsent) s.msgs.splice(i, 1); }
+  const STILL_ANSWERING = "The assistant is still answering. Your message is in the box: send it when the answer has ended, or press Stop.";
   function redrawModelMenus() {
     renderModelBtn();
     renderLevel();
@@ -7295,12 +7396,15 @@ function setupAiPanel(hosted) {
     // Transient cards (installs, sign-in offers) re-derive from live state,
     // so only real conversation turns are worth archiving.
     const msgs = s.msgs.filter((m) => ["user", "text", "tool", "toolcard", "strategy", "thought", "note", "error"].includes(m.kind))
-      .map((m) => m.kind === "thought" && m.text.length > 20000 ? {...m, text:m.text.slice(0, 20000) + "\n…"} : m);
-    const first = msgs.find((m) => m.kind === "user");
+      .map((m) => m.kind === "thought" && m.text.length > 20000 ? {...m, text:m.text.slice(0, 20000) + "\n…"}
+        // A download still going is known to this run alone: read again later, its card says how it stood.
+        : m.kind === "toolcard" && (m.downloading || m.progress) ? {...m, downloading:false, progress:""} : m);
+    // A saved tool run from "/" in a new chat (toolbox-tools.js) is the chat's first word when nothing was typed
+    const first = msgs.find((m) => m.kind === "user") || msgs.find((m) => m.kind === "toolcard" && m.chatTitle);
     if (!first) return; // nothing said yet: no archive entry
     if (!s.id) s.id = chatId();
     const managed = TerminalModels.managed(agent);
-    const entry = { id: s.id, agent:managed ? "lse" : agent, ts: Date.now(), title: first.text.slice(0, 80),
+    const entry = { id: s.id, agent:managed ? "lse" : agent, ts: Date.now(), title: (first.chatTitle || first.text).slice(0, 80),
                     model: managed ? agent : s.model || "", effort: s.effort || "", sid: s.sid || "",
                     mode: s.mode || "", msgs };
     const list = loadChats().filter((c) => c.id !== s.id);
@@ -7989,6 +8093,18 @@ function setupAiPanel(hosted) {
 
      Adding a field later means one entry here, not another incident. */
   const AI_REGIONS = [
+    // What a person adds to their own Terminal, so any assistant can say what it can do now
+    { id: "toolbox", label: "Toolbox (the button in the assistant's header)",
+      what: "what the person can add and you can use, whether the panel is open or not (asked what you can do now, " +
+        "name each of these in plain words): Skills (recipes in words you follow, run as /name), Tools " +
+        "(small programs you run by name with my_tools, no model, no credits). " +
+        "At its foot: Import a file and Export… (packs: one file to share skills, tools and boards; you " +
+        "may make one with terminal action export, never open one) and From London Strategic Edge (ready tools " +
+        "gap_scan, correlation, position_size and a Markets at a glance board, each added " +
+        "with one click). In the chat: Pin to dashboard under a data answer (terminal action pin) and an order you " +
+        "propose (terminal action propose_order) that only the person places",
+      more: ["my_tools tool='list'", "terminal action='help'", "the guide's section The Toolbox (read_guide)"],
+      data: () => ({ open: !!globalThis.Toolbox?.isOpen() }) },
     { id: "rail", label: "Top navigation",
       what: "which section of the app is open",
       more: ["open_in_app to navigate"],
@@ -8058,11 +8174,11 @@ function setupAiPanel(hosted) {
       // a brue-connect broker takes /api/broker/order. Pointing the agent
       // only at the sim door made it trade the WRONG ACCOUNT whenever the
       // ticket was on a broker.
-      more: ["broker \"lse-hosted\": POST /api/sim/orders places an order " +
-             "(needs user approval)",
-             "any other broker: POST /api/broker/order " +
-             "{broker, symbol, side, qty, sl?, tp?} (needs user approval); " +
-             "symbol must be the BROKER's spelling from its catalog"],
+      // C (order proposals): an assistant fills in the ticket and the person places the order. It was pointed at
+      // the order routes themselves before, to send with the person's approval of the command.
+      more: ["terminal action propose_order {symbol, side, quantity, type?, price?, stop_loss?, take_profit?, " +
+             "reason?}: fills in the ticket for this account as a card in the chat, which the person places " +
+             "with their own press. Never send an order yourself."],
       // On a live connection whose broker has every order placed by hand
       // (SPEC 3.3), no door is offered: the sentence says why.
       moreNow: (more) => aiTradeDoor(brokerPicker.rows,
@@ -8846,12 +8962,12 @@ function setupAiPanel(hosted) {
         const ex = m.id && s.msgs.find((x) => x.kind === "toolcard" && x.id === m.id);
         if (ex) {
           Object.assign(ex, { name: m.name || ex.name, detail: m.detail || ex.detail,
-                              command: m.command || ex.command });
+                              command: m.command || ex.command, args: m.args || ex.args });
         } else {
           s.msgs.push({ kind: "toolcard", id: m.id || "", name: m.name || "tool",
                         detail: m.detail || "", command: m.command || "",
                         file: m.file || "", old: m.old || "", add: m.new || "",
-                        status: "running", output: "", open: false });
+                        status: "running", output: "", open: false, args: m.args || null });
         }
       } else if (m.type === "tool_result") {
         const card = [...s.msgs].reverse().find(
@@ -8859,12 +8975,27 @@ function setupAiPanel(hosted) {
         if (card) {
           card.status = m.is_error ? "error" : "done";
           card.output = m.output || "";
+          // A download's card reads its own answer: what was saved, and where. (Claude names the engine's
+          // tools with their server in front.)
+          if (/(?:^|__)import_lse_data$/.test(card.name) && !m.is_error) {
+            const summary = ChatToolDetails.result("import_lse_data", card.output);
+            if (summary) Object.assign(card, { name: "import_lse_data", toolSummary: summary });
+            // What was saved stands open, as a file the assistant wrote does; a search or a look stays folded.
+            if (summary?.saved) card.open = true;
+            if (summary?.job) card.job = summary.job;
+            if (summary && "running" in summary && !card.landed) card.downloading = true;
+          }
         }
       } else if (m.type === "permission") {
         // The agent wants to do something risky: an Allow/Deny card, VS
         // Code style. The engine holds the tool call until the click.
-        s.msgs.push({ kind: "permission", pid: m.pid, tool: m.tool || "tool",
-                      detail: m.detail || "", status: "pending" });
+        // preview: what the Toolbox shows under its question (a tool's code, whole), as on a hosted model's card
+        // Above the card of the call it asks about, when that card is already in the chat
+        const asking = { kind: "permission", pid: m.pid, tool: m.tool || "tool",
+                         detail: m.detail || "", preview: String(m.preview || ""), status: "pending" };
+        const base = (n) => String(n || "").replace(/^.*__/, "");
+        const callAt = s.msgs.findLastIndex((x) => x.kind === "toolcard" && x.status === "running" && base(x.name) === base(asking.tool));
+        if (callAt >= 0) s.msgs.splice(callAt, 0, asking); else s.msgs.push(asking);
       } else if (m.type === "turn_end") {
         endLiveThought(s);
         const reply = s.msgs.findLast(x => x.kind === 'text');
@@ -9728,8 +9859,31 @@ function setupAiPanel(hosted) {
           const b = document.createElement("button");
           b.type = "button";
           b.textContent = caption;
-          b.onclick = () => { $("air-input").value = prompt; sendChat(); };
+          b.onclick = () => {
+            const input = $("air-input");
+            if (input.value.trim()) {
+              input.focus();
+              status("Finish or clear your draft first.");
+              return;
+            }
+            input.value = prompt;
+            sendChat();
+          };
           list.appendChild(b);
+        }
+        if (!state.hosted && globalThis.ToolboxTools) {
+          const create = document.createElement("button");
+          create.type = "button";
+          create.id = "air-create-tool";
+          create.textContent = "Create a tool";
+          create.onclick = () => {
+            const problem = ToolboxTools.start();
+            if (problem) {
+              $("air-input").focus();
+              status(problem);
+            }
+          };
+          list.appendChild(create);
         }
         w.appendChild(list);
       } else if (meta.installed === false) {
@@ -9801,6 +9955,12 @@ function setupAiPanel(hosted) {
           tag.className = "air-mode-tag";
           tag.textContent = aiModeById(m.mode).label;
           div.appendChild(tag);
+        } else if (m.mode && m.mode.startsWith("skill:")) {
+          const tag = document.createElement("span");
+          tag.className = "air-mode-tag";
+          tag.textContent = "/" + m.mode.slice(6);
+          tag.title = "Sent with this saved skill's steps";
+          div.appendChild(tag);
         }
         if (m.checkpoint) {
           const rv = document.createElement("button");
@@ -9859,7 +10019,10 @@ function setupAiPanel(hosted) {
             const select=card.querySelector('select'), priorSelect=previous.querySelector('select');
             if (select && priorSelect) { select.value=priorSelect.value; select.onchange(); }
           }
-          // Keep the source visible until the reader folds it.
+          // The code a chart was made with is shown, not folded behind its
+          // line, so a finished chart never says only "On chart". A reader who folds
+          // it keeps it folded: the chat is rebuilt on every paint, so the
+          // choice is the message's (and is saved with the chat).
           const details=card.querySelector('details');
           if (details) {
             details.open = !m.sourceFolded;
@@ -9907,27 +10070,42 @@ function setupAiPanel(hosted) {
           if (live) settle.push(() => { notes.scrollTop = m.away ?? notes.scrollHeight; });
         }
       } else if (m.kind === "toolcard") {
-        const toolView = toolHistory.get(m);
+        globalThis.ToolCards?.prepare(m);      // a card a later step draws itself stands open (toolbox.js)
+        const toolView = m.landed ? {...(toolHistory.get(m) || {}), summary: m.landed} : toolHistory.get(m);
         const summary = toolView?.summary || m.toolSummary;
-        const status = summary?.error || m.chartFailed ? "error" : summary && m.status === "running" ? "ok" : m.status;
+        const status = summary?.error || m.chartFailed ? "error" : m.downloading && !m.landed ? "running"
+          : summary && m.status === "running" ? "ok" : m.status;
         div.className = "air-tc" + (m.open ? " open" : "");
         m.el = div; // a live LSE tool card streams its script into this node
         const head = document.createElement("button");
         head.className = "air-tc-head";
+        // A card of what the person added or of the Terminal's own actions names the thing in their words
+        // ("Order proposal", "Pinned to dashboard", a tool's own name), never the tool's door (toolbox.js).
+        const named = globalThis.ToolCards?.head(m);
         head.innerHTML = `<span class="air-tc-chev">${m.open ? "&#9662;" : "&#9656;"}</span>` +
-          `<span class="air-tool-name">${aiEscape(m.name === "show_chart" ? "Chart" : m.name)}</span>` +
-          `<span class="air-tool-detail">${aiEscape(m.detail || toolView?.detail || "")}</span>` +
-          `<span class="air-tc-status ${status === "error" ? "error" : status === "running" ? "running" : ""}">${
-            status === "running" ? "&#8943;" : status === "error" ? "failed" : "ok"}</span>`;
+          `<span class="air-tool-name">${aiEscape(named?.title || AIR_TOOL_TITLES[String(m.name).replace(/^.*__/, "")] || (m.name === "show_chart" ? "Chart" : /(?:^|__)import_lse_data$/.test(m.name) ? "Download" : m.name))}</span>` +
+          // While a download runs, how far it is stands in the place of its dates: the head has room for one of them.
+          `<span class="air-tool-detail">${aiEscape(status === "running" && m.progress
+            ? [(m.detail || toolView?.detail || "").replace(/ · \d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}$/, ""), m.progress].filter(Boolean).join(" · ")
+            : named ? named.detail : m.detail || toolView?.detail || "")}</span>` +
+          // A Toolbox card says how it went in the person's words ("Declined" in the ink, never a bare "ok")
+          (named?.state ? (named.state.word ? `<span class="air-tc-status said ${named.state.tone || ""}">${aiEscape(named.state.word)}</span>` : "")
+            : `<span class="air-tc-status ${status === "error" ? "error" : status === "running" ? "running" : ""}">${
+            status === "running" ? "&#8943;" : status === "error" ? "failed" : "ok"}</span>`);
         head.onclick = () => { m.open = !m.open; chatRender(); };
         div.appendChild(head);
+        // A closed card shows its quiet actions under its head ("Pin to dashboard"), so they are found unopened.
+        if (!m.open) globalThis.ToolCards?.actions(div, m, ai.agent, chatRender);
         if (m.open) {
           const body = document.createElement("div");
           body.className = "air-tc-body";
           const agent = ai.agent;
-          const structured = ChatToolDetails.render(body, m, toolView, {openChart:(spec) => {
+          const structured = globalThis.ToolCards?.draw(body, m, agent, chatRender) || ChatToolDetails.render(body, m, toolView, {openChart:(spec) => {
             if (!m.chart) m.chart = spec;
             void openToolChart(agent, s, m);
+          }, openDataset:async (name) => {
+            await refreshLibraryAll();
+            await openBacktestDataset(name);
           }});
           if (!structured && (m.old || m.add)) {
             // Edits render as a mini diff straight from the tool input.
@@ -9972,19 +10150,47 @@ function setupAiPanel(hosted) {
             n.textContent = "no captured output";
             body.appendChild(n);
           }
+          globalThis.ToolCards?.actions(body, m, agent, chatRender);   // quiet buttons a later step puts under a result
           div.appendChild(body);
         }
       } else if (m.kind === "permission") {
         div.className = "air-perm" + (m.status !== "pending" ? " settled" : "");
-        div.innerHTML = `<div class="air-perm-head">${aiEscape(label(ai.agent))} wants to run:</div>` +
-          `<div class="air-perm-what"><span class="air-tool-name">${aiEscape(m.tool)}</span> ` +
+        m.el = div;    // the node in the chat, brought into view while it waits
+        // What the person added and the Terminal's own actions ask in their own sentence ("Save a pack …"), not
+        // under the name of the tool's door
+        const ours = ["my_tools", "terminal"].includes(String(m.tool).replace(/^.*__/, "")) && m.detail;
+        if (ours) div.classList.add("ours");
+        div.innerHTML = ours
+          ? `<div class="air-perm-head">${aiEscape(label(ai.agent))} wants to:</div>` +
+            `<div class="air-perm-what"><span class="air-tool-detail">${aiEscape(String(m.detail).charAt(0).toUpperCase() + String(m.detail).slice(1))}</span></div>`
+          : `<div class="air-perm-head">${aiEscape(label(ai.agent))} wants to run:</div>` +
+          `<div class="air-perm-what"><span class="air-tool-name">${aiEscape(AIR_TOOL_TITLES[String(m.tool).replace(/^.*__/, "")] || m.tool)}</span> ` +
           `<span class="air-tool-detail">${aiEscape(m.detail)}</span></div>`;
+        if (m.preview) {
+          // what the Toolbox shows under its question: a tool's code whole, wrapped and numbered, about fourteen lines
+          // tall with its own scroll with a line count
+          const code = /^\s*(?:def |import |from \S+ import |class |"""|''')/m.test(m.preview);
+          const drawn = code && globalThis.Toolbox?.ui?.code ? Toolbox.ui.code(m.preview, { label: "The code it would save" }) : null;
+          if (drawn) div.appendChild(drawn);
+          else {
+            const shown = document.createElement("pre");
+            shown.className = "air-perm-preview" + (code ? "" : " words");
+            shown.textContent = m.preview;
+            div.appendChild(shown);
+          }
+        }
         if (m.status === "pending") {
           const row = document.createElement("div");
           row.className = "air-perm-btns";
           const reply = (decision, always) => {
             m.status = decision === "allow" ? (always ? "always allowed" : "allowed") : "denied";
-            if (s.ws && s.ws.readyState === 1) {
+            if (m.via === "page") {
+              // asked for a model on LSE credits or a personal connection: answered by post (aiPanelPermission)
+              fetch("/api/ai/approve-reply", { method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ pid: m.pid, decision }) })
+                .then(async (r) => { if (!r.ok) { m.status = (await r.json().catch(() => ({}))).detail || "This question is no longer waiting."; chatRender(); } })
+                .catch(() => { m.status = "The Terminal's engine did not answer."; chatRender(); });
+            } else if (s.ws && s.ws.readyState === 1) {
               s.ws.send(JSON.stringify({ type: "permission_reply", pid: m.pid,
                                          decision, always }));
             }
@@ -9998,13 +10204,15 @@ function setupAiPanel(hosted) {
             row.appendChild(b);
           };
           mk("Allow", "air-perm-allow", () => reply("allow", false));
-          mk("Always allow", "air-perm-always", () => reply("allow", true));
+          // The Toolbox's acts are asked each time (a tool's code is read before it is kept): no "Always allow"
+          if (m.via !== "page" && !ours) mk("Always allow", "air-perm-always", () => reply("allow", true));
           mk("Deny", "air-perm-deny", () => reply("deny", false));
           div.appendChild(row);
         } else {
           const st = document.createElement("div");
           st.className = "air-perm-status";
-          st.textContent = m.status;
+          // The answer in the person's words; a No is "Declined", never a failure
+          st.textContent = ({ allowed: "Allowed", "always allowed": "Always allowed", denied: "Declined" })[m.status] || m.status;
           div.appendChild(st);
         }
       } else if (m.kind === "note") {
@@ -10154,6 +10362,18 @@ function setupAiPanel(hosted) {
     // never yank the scrollbar away from the user.
     if (ai.cardJump) { ai.cardJump = false; chatHold(box, 0); box.scrollTop = 0; }
     else chatViewKeep(box, view);
+    // The Toolbox, which stands in the chat's place while open, is told that a question waits, that a turn
+    // runs, or that a turn ended in a refusal, the chat's own last line; while a question waits the ticket folds
+    // to give the card room, so this comes before the card is brought into view.
+    const lastSaid = s.msgs[s.msgs.length - 1];
+    const failedNow = !s.busy && lastSaid && (lastSaid.kind === "error" || (lastSaid.kind === "note" && /was not sent/.test(lastSaid.text || ""))) ? lastSaid : null;
+    globalThis.Toolbox?.chat?.({ asking: s.msgs.some((m) => m.kind === "permission" && m.status === "pending"), busy: !!s.busy, failed: failedNow });
+    // A card that waits on the person (Allow / Deny) is brought wholly into view once, when it comes, and again while
+    // it waits, as long as the reader was following the newest line: rows under it never push it out
+    for (const m of s.msgs) if (m.kind === "permission" && m.status === "pending" && (!m.revealed || view.stick) && m.el?.isConnected) {
+      m.revealed = true;
+      globalThis.ToolCards?.reveal?.(m.el);
+    }
   }
   // The room a fold left under a finished conversation goes as the reader scrolls back from it. While a reply comes it
   // stays, so that a reader who scrolled back is not taken for one at the newest line.
@@ -10183,12 +10403,100 @@ function setupAiPanel(hosted) {
     }
   }
 
+  /* ----- skills: the person's saved playbooks (engine/skills.py) -----
+     A skill is a text file in the workspace (skills/<name>/SKILL.md). Running one sends a single turn with its
+     steps in front of the person's words, the way a mode's brief rides with a turn, so it works with every
+     agent, tools or none. An agent may save one itself (save_skill): the engine then says so (skills_changed)
+     and the list is read again. */
+  ai.skills = [];
+  function skillsLoad() {
+    if (state.hosted) return Promise.resolve(ai.skills);
+    return fetch("/api/ai/skills").then((r) => (r.ok ? r.json() : { skills: ai.skills }))
+      .then((d) => { ai.skills = Array.isArray(d.skills) ? d.skills : []; return ai.skills; })
+      .catch(() => ai.skills);
+  }
+  function skillByName(name) {
+    const wanted = String(name || "").toLowerCase();
+    return ai.skills.find((k) => k.name === wanted) || null;
+  }
+  function skillStance(skill) {
+    return { id: "skill:" + skill.name, label: "/" + skill.name, desc: skill.description, skill: true,
+      // how a model on LSE credits takes it (the skill's own `task` and `depth`): a test, not a commission to build
+      task: skill.task || "", dial: skill.depth || "",
+      brief: `SKILL /${skill.name}. The person is running their saved skill "${skill.name}": ${skill.description} ` +
+        "Carry out its steps now, in order, with the tools you have. What they typed after its name, if " +
+        "anything, is what it is run on. If a step cannot be done, say which and why, and go on.\n\n" +
+        skill.steps + "\n\nEND OF SKILL." };
+  }
+  function skillRun(skill, arg) {
+    // forAgent: the message is the agent's whole, whatever words it holds (a skill named after data is not an import).
+    void sendChat(arg || `Run my skill /${skill.name}.`, skillStance(skill), true);
+  }
+  function skillsNote() {
+    return ai.skills.length
+      ? "Skills (type the name to run one; add what to run it on after it): " +
+        ai.skills.map((k) => `/${k.name}: ${k.description.replace(/[.\s]+$/, "")}`).join("  ·  ") +
+        ". They are files under skills/ in WORKSPACE: open one to change it. " +
+        "« /skills delete name » removes one. To make one, ask the assistant to save what it did as a skill."
+      : "No skills yet. Ask the assistant to save what it did as a skill, and it will be here to run again by name.";
+  }
+  aiSkillsChanged = (ev) => {
+    skillsLoad().then(() => {
+      if (!$("air-slash").classList.contains("hidden") && ai.menu.view === "main") slashRender(true);
+      if (!ev || ev.quiet || !ev.name) return;
+      noteTo(ai.agent, ev.saved
+        ? `Skill /${ev.name} ${ev.replaced ? "updated" : "saved"}. Type /${ev.name} to run it. It is a file you can read and change: WORKSPACE, skills/${ev.name}/SKILL.md.`
+        : `Skill /${ev.name} removed.`);
+      persistChat(ai.agent);
+    });
+  };
+  skillsLoad();
+  // The Toolbox's Skills tab reads the same list and runs a skill the way the "/" menu does (toolbox.js).
+  globalThis.Toolbox?.bindSkills({ load: skillsLoad, changed: (ev) => aiSkillsChanged(ev || { quiet: true }),
+    run: (name) => { const k = skillByName(name); if (!k) return false; if (session(ai.agent).busy) return "busy"; skillRun(k, ""); return true; } });
+  // A saved tool run from "/" puts its answer in this chat as a card, without a model (toolbox-tools.js).
+  globalThis.ToolboxTools?.bindChat({
+    post: (row) => { const s = session(ai.agent); if (s.busy) return false; s.msgs.push(row); chatRender(); return ai.agent; },
+    saveTool: (path) => {
+      const buf = wsx.bufs[path];
+      if (!buf?.dirty) return;
+      clearTimeout(buf.timer);
+      return wsxSave(path).then((saved) => {
+        if (!saved || buf.dirty) throw new Error("Finish saving the tool in Workspace before running it.");
+      });
+    },
+    prepareTool: () => {
+      if (session(ai.agent).attachment) return "Send or remove the existing chat attachment first.";
+      if (TerminalModels.personal(ai.agent) && !TerminalModels.profile(ai.agent)?.tools)
+        return "This model connection has tools turned off. Choose a connection with tools enabled.";
+      if (ai.mode !== "chat" || !$("air-md").classList.contains("hidden")) setMode("chat");
+    },
+    redraw: (agent) => { persistChat(agent); if (ai.agent === agent) chatRender(); },
+    note: (text) => { noteTo(ai.agent, text); persistChat(ai.agent); },
+    menu: () => { if (!$("air-slash").classList.contains("hidden") && ai.menu.view === "main") slashRender(true); } });
+
   // The panel's own slash commands run locally; anything else is a turn.
   function runSlash(text) {
     const s = session(ai.agent);
     const [cmd, ...rest] = text.split(/\s+/);
     const arg = rest.join(" ");
     const modeCmd = aiModeById(cmd.slice(1));
+    const skill = modeCmd ? null : skillByName(cmd.slice(1));
+    if (skill) { skillRun(skill, arg); return; }
+    // A saved tool by its name, values after it as key=value: run without a model (toolbox-tools.js).
+    if (!modeCmd && globalThis.ToolboxTools?.has(cmd.slice(1))) { void ToolboxTools.run(cmd.slice(1), arg); return; }
+    if (cmd === "/skills") {
+      const [verb, name] = rest;
+      if ((verb === "delete" || verb === "remove") && name) {
+        const agent = ai.agent;
+        fetch("/api/ai/skills/" + encodeURIComponent(name.replace(/^\//, "")), { method: "DELETE" })
+          .then(async (r) => { if (!r.ok) noteTo(agent, (await r.json().catch(() => ({}))).detail || "That skill could not be removed."); })
+          .catch(() => noteTo(agent, "That skill could not be removed."));
+        return;        // the engine's skills_changed writes the note
+      }
+      skillsLoad().then(() => noteTo(ai.agent, skillsNote()));
+      return;
+    }
     if (modeCmd) {
       if (arg) {
         // One-shot: this turn in the stance, the session mode untouched.
@@ -10262,7 +10570,14 @@ function setupAiPanel(hosted) {
       showConnection("account", ai.agent);
       return;
     } else {
-      s.msgs.push({ kind: "note", text: `unknown command ${cmd} (try /help)` });
+      // A skill saved a moment ago, by an agent or in WORKSPACE, may not be in this window's list yet.
+      const agent = ai.agent;
+      skillsLoad().then(() => {
+        const late = skillByName(cmd.slice(1));
+        if (late && ai.agent === agent) skillRun(late, arg);
+        else noteTo(agent, `unknown command ${cmd} (try /help, or /skills)`);
+      });
+      return;
     }
     chatRender();
   }
@@ -10304,13 +10619,20 @@ function setupAiPanel(hosted) {
     const modeRows = () => [{ header: "Mode" }].concat(AIR_MODES.map((m) => ({
       id: "mode:" + m.id, label: m.label, desc: m.desc, on: (s.mode || "") === m.id,
     })));
+    // Skills: the person's saved playbooks, each run by its name; and the way to make one of this chat.
+    const skillRows = () => (state.hosted ? [] : [{ header: "Skills" }].concat(
+      ai.skills.map((k) => ({ id: "skill:" + k.name, label: "/" + k.name, desc: k.description })),
+      [{ id: "skill-new", label: "Save this chat as a skill…", desc: "run it again by name" }]));
+    // The person's saved tools under their own heading, each run by its name without a model (toolbox-tools.js).
+    const toolRows = () => (state.hosted ? [] : globalThis.ToolboxTools?.slashRows() || []);
+    // What the person made comes first, their skills and tools, then the chat's own commands
     if (TerminalModels.api(ai.agent)) {
-      return [
+      return skillRows().concat(toolRows(), [
         { header: "Panel" },
         { id: "usage", label: "Billing", desc: "credit balance or provider billing" },
         { id: "clear", label: "Clear conversation" },
         { id: "help", label: "Help" },
-      ].concat(modeRows());
+      ], modeRows());
     }
     if (ai.menu.view === "model") {
       return [{ header: "Select a model" }].concat(modelMenuRows(ai.agent, s.busy).map((m) => ({
@@ -10341,7 +10663,7 @@ function setupAiPanel(hosted) {
       }
       return rows;
     }
-    const rows = [
+    const rows = [...skillRows(), ...toolRows(),
       { header: "Context" },
       { id: "attach", label: "Attach file…", desc: "insert a file path for the agent to read" },
       { id: "mention", label: "Mention a dataset…", sub: true, desc: "your My Data imports" },
@@ -10388,6 +10710,24 @@ function setupAiPanel(hosted) {
     } else if (id === "clear") {
       menuInsertText("");
       runSlash("/new");
+    } else if (id.startsWith("skill:")) {
+      // Its name goes into the box, for what to run it on to be typed after it; Enter runs it. A name already
+      // typed whole runs at once.
+      const name = id.slice(6);
+      if ($("air-input").value.trim() === "/" + name) { menuInsertText(""); runSlash("/" + name); }
+      else menuInsertText("/" + name + " ");
+    } else if (id.startsWith("tool:")) {
+      // A saved tool chosen runs at once with its defaults; "/name key=value" typed passes values (toolbox-tools.js).
+      menuInsertText("");
+      void globalThis.ToolboxTools?.run(id.slice(5), "");
+    } else if (id === "skill-new") {
+      menuInsertText("");
+      if (!s.msgs.some((m) => m.kind === "text" && m.text)) {
+        noteTo(ai.agent, "There is nothing in this chat to save yet. Do the work once here, then choose this again; or ask: « make a skill that … ».");
+      } else {
+        void sendChat("Save what you did in this conversation as a skill I can run again (save_skill). Choose a short name, " +
+          "write the steps so that a fresh agent could follow them on another instrument or date, and tell me its name.", null, true);
+      }
     } else if (id.startsWith("mode:")) {
       menuInsertText("");
       const pick = id.slice(5);
@@ -10544,9 +10884,16 @@ function setupAiPanel(hosted) {
     if (ai.agent === agent) chatRender();
   }
 
-  async function reviewChatImport(agent, s, message, automatic = false) {
+  // Whether this agent can download for itself: ChatGPT and Claude through the engine's own tool, an LSE-credit
+  // model through the tools the Terminal declares with its turn, a personal connection only with its tools on.
+  function agentDownloads(id) {
+    if (!TerminalModels.api(id) || TerminalModels.managed(id)) return true;
+    return Boolean(TerminalModels.profile(id)?.tools);
+  }
+
+  async function reviewChatImport(agent, s, message, automatic = false, handOff = null) {
     const notify = (update) => recordChatImport(agent, s, message, update);
-    await openLsbModal(message.importDraft, notify, automatic);
+    await openLsbModal(message.importDraft, notify, automatic, handOff);
     if (pendingImportDrafts.delete(message)) {
       if (ai.agent === agent) chatRender();
     }
@@ -10599,10 +10946,17 @@ function setupAiPanel(hosted) {
     }
   }
 
-  async function sendChat(given, oneShot) {
+  const toolInstruction = "Create a reusable Python tool. Read my_tools help, then propose the code through my_tools save for the user to review. " +
+    "Do not write the file directly. Run the tool only after approval.\n";
+  async function sendChat(given, oneShot, forAgent = false) {
     const input = $("air-input");
     const text = given != null ? String(given).trim() : input.value.trim() || (session(ai.agent).attachment ? "Review the attached file." : "");
     if (!text) return;
+    if (given == null && /^create a tool that$/i.test(text)) {
+      input.focus();
+      status("Describe what the tool should do before sending.");
+      return;
+    }
     if (given == null && text.startsWith("/")) {
       input.value = "";
       input.style.height = "";
@@ -10613,23 +10967,38 @@ function setupAiPanel(hosted) {
     // The stance for this turn: the one-shot mode if given, else the
     // session's standing mode. Same brief on both channels below.
     const activeSession = session(ai.agent);
-    const importDraft = !state.hosted && !activeSession.attachment && !activeSession.busy
+    // A request for data is the agent's to carry out. One that already says everything (source, instrument, kind,
+    // dates) is downloaded at once, with no model and no credits. Anything less goes to the agent as an ordinary
+    // message: it finds the instrument, chooses what was left out and downloads with its own tool. The import
+    // window opens by itself only for an agent that cannot download.
+    const toolRequest = !state.hosted && globalThis.ToolboxTools?.isRequest(text);
+    const importDraft = !toolRequest && !forAgent && !state.hosted && !activeSession.attachment && !activeSession.busy
       ? ChatImports.draft(text) : null;
-    if (importDraft) {
+    const automatic = Boolean(importDraft) && ChatImports.canAutoImport(importDraft);
+    if (importDraft && (automatic || !agentDownloads(ai.agent))) {
       if (given == null) { input.value = ""; input.style.height = ""; }
       $("air-slash").classList.add("hidden");
       const agent = ai.agent;
-      const automatic = ChatImports.canAutoImport(importDraft);
+      const turn = { kind: "user", text };
       const message = { kind: "note", importDraft,
         text: automatic ? "Checking import availability…" : "Review the source, instrument and dates before downloading." };
       if (automatic) pendingImportDrafts.add(message);
-      activeSession.msgs.push({ kind: "user", text }, message);
+      activeSession.msgs.push(turn, message);
       persistChat(agent);
       chatRender();
-      reviewChatImport(agent, activeSession, message, automatic);
+      // A complete request the catalogue refuses (an instrument written another way, dates outside its history)
+      // is the agent's too: the message is taken back out of the chat and sent to it as it was typed.
+      const handOff = automatic && agentDownloads(agent) ? () => {
+        if (ai.agent !== agent || activeSession.busy || !activeSession.msgs.includes(message)) return false;
+        pendingImportDrafts.delete(message);
+        for (const row of [message, turn]) activeSession.msgs.splice(activeSession.msgs.indexOf(row), 1);
+        void sendChat(text, oneShot, true);
+        return true;
+      } : null;
+      reviewChatImport(agent, activeSession, message, automatic, handOff);
       return;
     }
-    if (!activeSession.attachment && !activeSession.busy && (!activeSession.ideTask || ["auto","chart"].includes(activeSession.ideTask))) {
+    if (!toolRequest && !activeSession.attachment && !activeSession.busy && (!activeSession.ideTask || ["auto","chart"].includes(activeSession.ideTask))) {
       const chartRequest = ChartRequests.parse(text, activeSession.ideTask);
       if (chartRequest && (chartRequest.standard || chartRequest.venue) && !ChatCharts.previewOnly(text)) {
         if (given == null) { input.value = ""; input.style.height = ""; }
@@ -10687,14 +11056,14 @@ function setupAiPanel(hosted) {
     }
     const stance = oneShot || aiModeById(activeSession.mode);
     if (TerminalModels.api(ai.agent)) {
-      if (session(ai.agent).busy) return; // keep the draft in the composer
+      if (session(ai.agent).busy) { notSent(ai.agent, STILL_ANSWERING); return; } // keep the draft in the composer
       if (given == null) { input.value = ""; input.style.height = ""; }
       $("air-slash").classList.add("hidden");
-      modelSend(text, stance);
+      modelSend(text, stance, toolRequest);
       return;
     }
     const s = chatConnect(ai.agent);
-    if (s.busy) return; // keep the draft in the composer
+    if (s.busy) { notSent(ai.agent, STILL_ANSWERING); return; } // keep the draft in the composer
     if (aiCliUpdating[ai.agent]) {
       noteTo(ai.agent, "The CLI is updating. Your draft is still in the composer.");
       return;
@@ -10702,8 +11071,9 @@ function setupAiPanel(hosted) {
     modelsSync(ai.agent);
     if (given == null) { input.value = ""; input.style.height = ""; }
     $("air-slash").classList.add("hidden");
-    const turn = {kind: "user", text, mode: stance ? stance.id : "", ...chartTurn(text,s.ideTask)};
+    const turn = {kind: "user", text, mode: stance ? stance.id : "", ...(toolRequest ? {chartIntent:false} : chartTurn(text,s.ideTask))};
     chatFiles.take(s, turn);
+    sentNow(s);
     s.msgs.push(turn);
     persistChat(ai.agent); // a reload mid-turn keeps at least the question
     s.busy = true; // optimistic; the server echoes turn_start
@@ -10749,7 +11119,7 @@ function setupAiPanel(hosted) {
       // A local CLI takes only the turn text, so the mode brief rides as a
       // prefix; the transcript shows the user's own words (pushed above).
       const words = chatFiles.messages(turn).map(m => m.content).join("\n\n");
-      const brief = (turn.chartIntent ? chartBrief(turn) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + (stance?.brief || "");
+      const brief = toolRequest ? toolInstruction : (turn.chartIntent ? chartBrief(turn) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + (stance?.brief || "");
       const wire = brief ? brief + "\n\n" + words : words;
       s.ws.send(JSON.stringify(
         { type: "user", text: wire, model: s.model || "", effort: s.effort || "",
@@ -10760,19 +11130,30 @@ function setupAiPanel(hosted) {
     chatRender();
   }
 
-  async function modelSend(text, stance) {
+  async function modelSend(text, stance, toolRequest = false) {
     const id = ai.agent, managed = TerminalModels.managed(id);
     const input = $("air-input");
-    if (session(id).busy) return;
-    if (managed && (!TerminalModels.state.loaded || (!TerminalModels.state.connected && state.lseConfigured))) {
+    if (session(id).busy) { notSent(id, STILL_ANSWERING); input.value = text; return; }
+    // The engine is asked whenever this window believes it is not connected (it may have a key this window has not
+    // heard of: signed in again in another window, or the key saved there), and a key it has is taken here too.
+    if (managed && (!TerminalModels.state.loaded || !TerminalModels.state.connected)) {
       try { await TerminalModels.refreshConnections(); } catch { /* Usage can retry the connection. */ }
+      if (TerminalModels.state.connected && TerminalModels.state.auth_method === "lse_key" && !state.lseConfigured) lseKeyConnected("");
     }
     const s = session(id);
-    if (ai.agent !== id || s.busy) return;
+    if (ai.agent !== id) { input.value = text; return; }
+    if (s.busy) { notSent(id, STILL_ANSWERING); input.value = text; return; }
     const accountRevision = TerminalModels.state.account_revision;
     if (managed && (state.lseKeyStatus === "unverified" || !accountRevision || !TerminalModels.state.connected || TerminalModels.state.expired)) {
       input.value = text;
-      if (hasGlobalLseKey() && !TerminalModels.state.expired) showConnection("account");
+      const expired = TerminalModels.state.expired, key = hasGlobalLseKey() || TerminalModels.state.connected;
+      // Never nothing: why the message did not go, in the chat, with the one thing to do
+      notSent(id, (state.lseKeyStatus === "unverified" ? "Your LSE key is saved but not verified yet"
+        : expired ? "Your LSE sign-in has expired" : key ? "The assistant could not reach your LSE account just now"
+        : "This window has no LSE key") + ", so your message was not sent: it is back in the box. "
+        + (state.lseKeyStatus === "unverified" ? "Verify the key at the top with Enter, then send it."
+          : expired ? "Sign in again, then send it." : key ? "Send it again in a moment." : "Enter your LSE API key at the top, then send it."));
+      if (hasGlobalLseKey() && !expired) showConnection("account");
       else focusLseKeyEntry();
       return;
     }
@@ -10787,11 +11168,12 @@ function setupAiPanel(hosted) {
       m.kind === "text" ? (m.ideMessages?.length ? m.ideMessages : m.text ? [{role:"assistant", content:m.text}] : []) : []);
     const controller = new AbortController();
     const bot = {kind:"text", text:"", done:false};
-    const user = {kind:"user", text, mode:stance?.id || "", ...chartTurn(text,s.ideTask)};
+    const user = {kind:"user", text, mode:stance?.id || "", ...(toolRequest ? {chartIntent:false} : chartTurn(text,s.ideTask))};
     bot.chartOnly = user.chartIntent;
     bot.chartLanguage = user.chartLanguage;
     chatFiles.take(s, user);
     s.abort = controller; s.busy = true;
+    sentNow(s);                                 // The line that said why an earlier one did not go, gone now
     s.msgs.push(user, bot);
     const cards = new Map();
     const files = strategy.track(s, bot);
@@ -10842,14 +11224,22 @@ function setupAiPanel(hosted) {
     paint();
     try {
       if (managed && !user.chartIntent) await brokerRowsFresh();
-      const context = managed && !user.chartIntent ? aiContext() : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + ".";
+      // The Terminal's own tools take what the person did not say from the view the engine was last told of
+      // (a download with no instrument named is the chart's): tell it this view, as a CLI agent's turn does.
+      if (!user.chartIntent) await Promise.race([pushWorkspace(), new Promise(r => setTimeout(r, 800))]);
+      const context = managed && !user.chartIntent ? aiContext()
+        : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + "." + (user.chartIntent ? "" : " Now: " + aiNowLine() + ".");
       if (!active()) {
         if (managed && accountRevision !== TerminalModels.state.account_revision && ai.agent === id && !input.value) input.value = text;
         return;
       }
       const headers = {"Content-Type":"application/json"};
       if (managed) headers["X-LSE-Account-Revision"] = accountRevision;
-      const whole = [...previous, ...chatFiles.messages(user)], recent = chatRecentMessages(whole);
+      // A skill's steps ride in front of the person's own words, in the message itself: the context below is
+      // read 8,000 characters deep, and a skill may be longer than what is left of it. The chat shows their words.
+      const own = chatFiles.messages(user).slice();
+      if (stance?.skill && typeof own.at(-1)?.content === "string") own[own.length - 1] = {...own.at(-1), content: stance.brief + "\n\n" + own.at(-1).content};
+      const whole = [...previous, ...own], recent = chatRecentMessages(whole);
       if (recent.length < whole.length && !s.trimNoted) {
         s.trimNoted = true;
         s.msgs.splice(s.msgs.indexOf(user), 0, {kind:"note", text:"This conversation is long: its oldest messages are no longer sent to the model. Start a new chat to begin afresh."});
@@ -10858,8 +11248,9 @@ function setupAiPanel(hosted) {
         body:JSON.stringify({provider:id, messages:recent,
           // First, so that the 8,000 characters the service reads never cut it: the open Level 3 book's replay,
           // when the message is about the book (exchangeBooks.sessionBrief).
-          context:(user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance ? "\nRequested analysis style: " + stance.brief : ""),
-          task:user.chartIntent ? "chart" : managed ? (s.ideTask || "auto") : undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
+          context:toolRequest ? toolInstruction + context : (user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance && !stance.skill ? "\nRequested analysis style: " + stance.brief : ""),
+          task:user.chartIntent ? "chart" : toolRequest ? "chat" : managed ? (stance?.skill && stance.task || s.ideTask || "auto") : undefined,
+          dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
         if (!active()) return;
@@ -10868,7 +11259,14 @@ function setupAiPanel(hosted) {
         if (ai.agent === id && !input.value) input.value = text;
         if (response.status === 412 && managed) {
           await TerminalModels.refreshConnections();
-          if (ai.agent === id) showConnection("account", id);
+          // Never silence. The engine's reason in the chat, and the message kept in the box for the new account;
+          // the account screen only when it is not connected (a key changed elsewhere, then Enter, sends it). The
+          // account change has just replaced this model's chat with a fresh one (showConnection's accountChanged): the
+          // line goes in the chat on screen now, not the one the message left.
+          const ready = TerminalModels.state.connected && !TerminalModels.state.expired && !!TerminalModels.state.account_revision;
+          notSent(id, (error.detail || "Your LSE account changed.").replace(/\s*Review your message and try again\.?$/, "")
+            + " Your message was not sent: it is back in the box. " + (ready ? "Press Enter to send it on this account." : "Connect your account, then send it."));
+          if (ai.agent === id && !ready) showConnection("account", id);
           return;
         }
         if (response.status === 404 && managed) await refreshManagedCatalogue(true).then(renderPicker);
@@ -10886,12 +11284,14 @@ function setupAiPanel(hosted) {
         else if (ev.type === "tool") {
           const run = managed && ev.name === "run_file";
           const tool = card(ev.id, run ? "Backtest" : ev.name, "");
+          globalThis.ToolCards?.keep(tool, { args: ev.args });
           tool.detail = ev.args?.path || ChatToolDetails.input(ev.name, ev.args) || "";
           if (run) tool.strategyPath = tool.detail;
           if (managed && ev.name === "show_chart") tool.chart = ChatToolDetails.chart(ev.args);
         }
         else if (ev.type === "tool_result") {
           const row = card(ev.id, ev.name, "");
+          globalThis.ToolCards?.keep(row, { result: ev.result ?? ev.output });
           const summary = ChatToolDetails.result(row.name, ev.result ?? ev.output);
           if (summary) row.toolSummary = summary;
           if (ev.ok === false || summary?.error) row.status = "error";
@@ -10941,7 +11341,19 @@ function setupAiPanel(hosted) {
           if (managed && ev.model !== id) throw new Error("The IDE reported a different model for this turn.");
           completed = true;
           if (ev.messages?.length) bot.ideMessages = ev.messages;
+          // a hosted turn says a tool's answer only here: each card keeps its own (ToolCards, toolbox.js)
+          if (ev.messages?.length) globalThis.ToolCards?.settle([...cards.values()], ev.messages);
           setCredits(ev.credits);
+          // A saved download stands open, as a file the assistant wrote does; a search or a look stays folded.
+          if (ev.messages?.length) {
+            const views = ChatToolDetails.history(s.msgs);
+            for (const row of cards.values()) {
+              const told = views.get(row)?.summary;
+              if (told?.job) row.job = told.job;
+              if (told?.saved && row.name === "import_lse_data") row.open = true;
+              if (told && "running" in told && row.name === "import_lse_data" && !row.landed) row.downloading = true;
+            }
+          }
         }
         schedule();
       });
@@ -11041,14 +11453,19 @@ function setupAiPanel(hosted) {
      tools); an engine without that route gets the older fixed set. Click a
      chip for the tool's description + parameters. */
   ai.tools = [];
+  ai.personalTools = null;
   fetch("/api/ai/tools").then((r) => r.json()).then((d) => {
     ai.tools = (d && d.tools) || [];
+    ai.personalTools = Array.isArray(d && d.personal) ? d.personal : null;
     renderToolsBar();
   }).catch(() => {});
   function activeTools() {
     if (!TerminalModels.api(ai.agent)) return ai.tools;
     if (!TerminalModels.personal(ai.agent) || !TerminalModels.profile(ai.agent)?.tools) return [];
-    return ai.tools.filter(t => ["read_guide","get_candles","get_economics","list_datasets","get_positions","get_fills"].includes(t.name))
+    // The tools a personal connection is given, as the engine names them (model_connections READ_TOOLS and
+    // ACT_TOOLS: lse_data, the skills, my_tools and terminal too); the older fixed set where the engine says none.
+    const given = ai.personalTools || ["read_guide","get_candles","get_economics","list_datasets","import_lse_data","get_positions","get_fills"];
+    return ai.tools.filter(t => given.includes(t.name))
       .concat([{name:"backtest_strategy", description:"Test a built-in strategy on local or demo data.", params:["strategy","provider","symbol","timeframe"]}]);
   }
   function renderToolsBar() {
@@ -11325,6 +11742,7 @@ function setupAiPanel(hosted) {
     if ($("air-slash").classList.contains("hidden")) {
       input.focus();
       slashRender(true);
+      aiSkillsChanged({ quiet: true });       // a skill made in WORKSPACE since the list was last read
     } else {
       menuClose();
     }
@@ -11799,6 +12217,10 @@ function libCtx() {
 }
 
 function renderDataSidebar() {
+  // On MARKETS the left column is the markets' list; a file the assistant saved (a tool, a skill)
+  // refreshes the library, and that must not put the library in the list's place. MY DATA charts its own files
+  // (provider "userdata"), where the library is the left column.
+  if (libCtx() === "charts" && state.provider !== "userdata") return;
   renderLibraryTree($("watchlist"), libCtx());
 }
 
@@ -11995,7 +12417,7 @@ function renderLibraryTree(el, ctx) {
         `<span class="md-actions">` +
         `<button class="fl-add" data-path="${mlEsc(path)}" title="Add data into this folder"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 11V3.5"/><path d="M5.2 6 8 3.2 10.8 6"/><path d="M3 12.8h10"/></svg></button>` +
         `<button class="fl-ren" data-path="${mlEsc(path)}" title="Rename folder">&#9998;</button>` +
-        `<button class="fl-del" data-path="${mlEsc(path)}" title="Delete folder (contents move up)">&#10005;</button></span>`;
+        `<button class="fl-del" data-path="${mlEsc(path)}" title="${path === "Kept answers" ? "Clear the answers the assistant kept" : "Delete folder (contents move up)"}">&#10005;</button></span>`;
       row.onclick = (e) => {
         if (e.target.closest("button")) return;
         state.dataTreeOpen[path] = !open;
@@ -12008,7 +12430,7 @@ function renderLibraryTree(el, ctx) {
         { label: "Add Data", fn: () => { importTargetFolder = path; $("md-file").click(); } },
         "-",
         { label: "Rename", fn: () => dataFolderRename(path, row) },
-        { label: "Delete", danger: true, fn: () => dataFolderDelete(path) },
+        { label: path === "Kept answers" ? "Clear kept answers" : "Delete", danger: true, fn: () => dataFolderDelete(path) },
       ]);
       el.appendChild(row);
       if (open) renderNode(node.folders.get(name), depth + 1, path);
@@ -12568,6 +12990,15 @@ async function dataFolderRename(path, row) {
 }
 
 async function dataFolderDelete(path) {
+  // The answers the assistant kept by name (engine/user_tools.py) are cleared, not scattered into the library
+  if (path === "Kept answers" && typeof Toolbox !== "undefined") {
+    const kept = await Toolbox.api("/api/tools/kept").catch(() => ({ count: 0 }));
+    if (!(await askConfirm(`Delete the ${kept.count === 1 ? "answer" : kept.count + " answers"} the assistant kept here? ` +
+      "It keeps an answer again whenever you ask it to."))) return;
+    await Toolbox.api("/api/tools/kept", { method: "DELETE" }).catch(() => {});
+    await refreshLibraryAll();
+    return;
+  }
   if (!(await askConfirm(`Delete folder "${path}"? Its datasets move up a level.`))) return;
   await fetch(`/api/data/folders?path=${encodeURIComponent(path)}`, { method: "DELETE" });
   await refreshLibraryAll();
@@ -13082,13 +13513,16 @@ async function lsbOpenCredential(source, preserve) {
   };
 }
 
-async function openLsbModal(draft = null, notify = null, automatic = false) {
+async function openLsbModal(draft = null, notify = null, automatic = false, handOff = null) {
   const auto = automatic && !lsb.pending;
+  // Another download is running: the agent's tool waits its turn, the window need not open for it.
+  if (automatic && !auto && handOff?.()) return;
   if (!auto) lsbShowModal();
   else $("lsb-modal").classList.add("hidden");
   lsbInvalidate();
   lsb.draft = draft;
   lsb.notify = notify;
+  lsb.handOff = auto ? handOff : null;
   lsb.folderEdited = draft ? Boolean(draft.folder || draft.unresolvedFolder || draft.ownFolder) :
     lsb.manualFolder !== null;
   const folder = $("lsb-folder");
@@ -13105,7 +13539,7 @@ async function openLsbModal(draft = null, notify = null, automatic = false) {
       if (auto && resolvedDataset && !$("lsb-go").disabled &&
           (lsbCalendar() || lsbDraftRowMatches(lsb.row, draft.symbol))) {
         await lsbSubmit(lsbRequestBody(), null, true);
-      } else if (auto) {
+      } else if (auto && !lsbHandOff()) {
         notify?.({ text: $("lsb-access").classList.contains("hidden") ?
           "Review the import selection and available range." : $("lsb-key-hint").textContent });
         lsbShowModal();
@@ -13130,6 +13564,17 @@ async function openLsbModal(draft = null, notify = null, automatic = false) {
     }
     await lsbPickSource(source, lsb.manualSelection);
   }
+}
+
+// A request typed in the chat that this window could not complete by itself is given to the agent, when the chat
+// handed one a way (sendChat). True when the agent has it: the window then stays shut.
+function lsbHandOff() {
+  const give = lsb.handOff;
+  lsb.handOff = null;
+  if (!give || !give()) return false;
+  lsbInvalidate();
+  lsb.draft = lsb.notify = null;
+  return true;
 }
 
 async function lsbPickSource(source, preserve = null, refresh = false) {
@@ -14108,6 +14553,12 @@ async function lsbSubmit(body, approval = null, automatic = false) {
     if (epoch !== lsb.epoch) return;
     if (!lsbOfferQuote(e.status, e.detail, body, notify, automatic, epoch)) {
       const text = `${sourceName}: ${e.message}`;
+      // Refused as it was typed (dates outside the history, an interval the market lacks): the agent's to settle.
+      if (automatic && notify === lsb.notify && e.status !== 401 && lsbHandOff()) {
+        lsb.pending = false;
+        setLsbDetail();
+        return;
+      }
       lsbStatus(text, true);
       notify?.({ text });
       if (notify === lsb.notify && e.status === 401) {
@@ -15089,6 +15540,14 @@ function aiVisibleTermTail() {
   return null;
 }
 
+/* The day and the hour, with the weekday said. A model told a date alone works out "last week" or "next Monday"
+   from a weekday it guesses (2026-12-05, a Saturday, was taken for a Friday), and one told nothing guesses the day. */
+function aiNowLine(now = new Date()) {
+  const stamp = now.toISOString();
+  const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][now.getUTCDay()];
+  return `${day} ${stamp.slice(0, 10)}, ${stamp.slice(11, 16)} UTC`;
+}
+
 function aiContext() {
   // Live app state folded into the hosted assistant's system prompt. The
   // hosted bot has no screenshot and no tools; this text is ALL it knows
@@ -15097,7 +15556,19 @@ function aiContext() {
   // AI_REGIONS map the CLI agents get (every panel, its live data), so
   // there is no page the hosted bot is blind on.
   let ctx = "CURRENT CONTEXT (live from the app):\n" +
+            `- Now: ${aiNowLine()}\n` +
             `- Page open right now: ${aiViewNow() || "unknown"}\n`;
+  // What the person can add and you can use, as a headline (the screen map below carries no `what`),
+  // so "what can you do now?" is answered with all of it. Not on the shared web build, which has no Toolbox.
+  if (!state.hosted) {
+    ctx += "- The Toolbox (the button in the assistant's header) holds what the person added, open or not: skills " +
+      "(recipes in words, run as /name) and tools (small programs you run by name with my_tools, no credits). " +
+      "At its foot: packs, one file to share skills, tools and boards (Import a file, " +
+      "Export…; you may make one with terminal action export, never open one), and From London Strategic Edge: ready " +
+      "tools gap_scan, correlation and position_size and a Markets at a glance board. In the " +
+      "chat: Pin to dashboard under a data answer (terminal action pin) and order proposals the person places " +
+      "(terminal action propose_order). Asked what you can do now, name each of these in plain words.\n";
+  }
   // The chart line only when a chart is actually on screen: as a headline
   // on every page it bleeds into answers (the chart symbol gets borrowed
   // as, say, an options chain's underlying). The screen map still
@@ -15544,7 +16015,7 @@ function gdTermList(doc) {
     if (/^Sample datasets$/i.test(bare)) add("samples", li.id, true, li);
     if (/^Starter strategies$/i.test(bare)) add("starters", li.id, true, li);
   });
-  // longest first so "Strategy brief" beats "Strategy"
+  // Match longer names first.
   terms.sort((a, b) => b.text.length - a.text.length);
   for (const t of terms) {
     t.re = new RegExp("(^|[^A-Za-z0-9_])(" + gdEsc(t.text) + ")(?![A-Za-z0-9_])", t.ci ? "i" : "");
@@ -18699,13 +19170,16 @@ function setupUpdateButton(hosted) {
 /* Live update: when the served UI files change on disk (dev sync or an
    update installed while the app is open), ui_version moves and the page
    reloads itself. Localhost polling is effectively free. */
-function watchForUpdates(initialVersion) {
-  let current = initialVersion;
+function watchForUpdates(initialVersion, initialRun) {
+  let current = initialVersion, run = initialRun;
   setInterval(async () => {
     try {
       const h = await fetch("/api/health").then((r) => r.json());
       if (current && h.ui_version && h.ui_version !== current) location.reload();
       current = h.ui_version;
+      // the engine was restarted under this window: its ticket's demo account is connected again (tpbEngineBack)
+      if (run && h.run && h.run !== run) tpbEngineBack();
+      run = h.run || run;
     } catch (e) { /* engine briefly away; keep watching */ }
   }, 3000);
 }
@@ -19700,195 +20174,6 @@ function installMLDeps() {
   mlInstall(missing);
 }
 
-/* ── STRATEGY BRIEF ─────────────────────────────────────────────────────
-   BACKTEST > ALGO DEVELOPMENT read as a second copy of WORKSPACE > IDE.
-   What makes it different is the assistant building strategies
-   with the user, so on that page the assistant moves down and this panel
-   sits at the top of the rail: pre-configured choices for the backtest
-   they want, and one BUILD button that turns them into a precise request
-   sent through the assistant's own composer path (aiPanelSend), so the
-   normal test-before-deliver loop applies. Choices persist in
-   localStorage; the panel shows only while #pyide is on screen (a
-   MutationObserver on its class, same idea as the ticket's rail sync). */
-const BB_OPTS = {
-  approach: [
-    ["trend", "Trend"], ["meanrev", "Mean reversion"], ["breakout", "Breakout"],
-    ["momentum", "Momentum"], ["regime", "Regime filter"], ["pairs", "Pairs / spread"],
-    ["ml", "Machine learning"], ["any", "Assistant's pick"]],
-  direction: [["long", "Long only"], ["both", "Long & short"]],
-  horizon: [["intraday", "Intraday"], ["days", "Days"], ["weeks", "Weeks"]],
-  risk: [["stop", "Stop loss (ATR)"], ["target", "Take profit"], ["vol", "Vol-targeted size"]],
-  costs: [["none", "No costs"], ["real", "Realistic costs"]],
-  validate: [["wf", "Walk-forward"], ["mc", "Monte Carlo"]],
-};
-const BB_TEXT = {
-  approach: { trend: "a trend-following strategy", meanrev: "a mean-reversion strategy",
-    breakout: "a breakout strategy", momentum: "a momentum strategy",
-    regime: "a strategy with a regime filter (trade only in the regime that suits it)",
-    pairs: "a pairs / spread strategy against another dataset in my library",
-    ml: "a strategy whose signal comes from a machine-learning model trained on the data",
-    any: "the strategy you think fits this data best" },
-  direction: { long: "long only", both: "long and short" },
-  horizon: { intraday: "holding intraday (in and out within the day)",
-    days: "holding for a few days", weeks: "holding for weeks" },
-  risk: { stop: "an ATR-based stop loss", target: "a take-profit target",
-    vol: "volatility-targeted position sizing" },
-  costs: { none: "no commission or spread", real: "realistic costs (0.05% commission per side)" },
-  validate: { wf: "a walk-forward (4 folds, sweep the main parameters, report per-fold out-of-sample results and efficiency)",
-    mc: "a Monte Carlo on the trades (drawdown percentiles, risk of ruin)" },
-};
-const bb = { sel: null, folded: false, wired: false };
-
-function bbLoad() {
-  if (bb.sel) return bb.sel;
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem("lse.btBrief") || "null"); } catch (e) { /* fresh */ }
-  bb.sel = Object.assign({ dataset: "", approach: "trend", direction: "both", horizon: "days",
-                           risk: ["stop", "vol"], costs: "real", validate: ["wf", "mc"], notes: "" },
-                         saved || {});
-  try { bb.folded = localStorage.getItem("lse.btBriefFold") === "1"; } catch (e) { /* fresh */ }
-  return bb.sel;
-}
-
-function bbSave() {
-  try { localStorage.setItem("lse.btBrief", JSON.stringify(bb.sel)); } catch (e) { /* optional */ }
-  try { localStorage.setItem("lse.btBriefFold", bb.folded ? "1" : "0"); } catch (e) { /* optional */ }
-}
-
-function bbSummary(sel) {
-  const ds = sel.dataset || py.dataset || "";
-  const parts = [ds, BB_OPTS.approach.find((o) => o[0] === sel.approach)?.[1],
-                 sel.direction === "long" ? "long" : "long/short",
-                 BB_OPTS.horizon.find((o) => o[0] === sel.horizon)?.[1]?.toLowerCase()];
-  return parts.filter(Boolean).join(" · ");
-}
-
-/* The request the assistant receives. Plain sentences, every choice
-   stated, ending with what to run and how to report, so the answer is a
-   tested strategy with honest numbers rather than a sketch. */
-function bbCompose(sel, mode) {
-  const ds = sel.dataset || py.dataset || "";
-  const d = (state.datasetList || []).find((x) => x.symbol === ds);
-  const tf = d && d.timeframe ? ` ${d.timeframe}` : "";
-  const risk = (sel.risk || []).map((k) => BB_TEXT.risk[k]).filter(Boolean);
-  const val = (sel.validate || []).map((k) => BB_TEXT.validate[k]).filter(Boolean);
-  const lines = [];
-  if (mode === "improve" && py.open) {
-    lines.push(`Improve the strategy open in my editor (${py.open}) so it becomes ` +
-               `${BB_TEXT.approach[sel.approach] || "a better strategy"}` +
-               (ds ? `, run on ${ds}${tf}` : "") + `, ${BB_TEXT.direction[sel.direction]}, ` +
-               `${BB_TEXT.horizon[sel.horizon]}.`);
-  } else {
-    lines.push(`Build ${BB_TEXT.approach[sel.approach] || "a strategy"} on ${ds || "the dataset you think fits"}${tf}, ` +
-               `${BB_TEXT.direction[sel.direction]}, ${BB_TEXT.horizon[sel.horizon]}.`);
-  }
-  lines.push(risk.length ? `Risk: ${risk.join(", ")}.` : "Risk: keep it simple, no stops beyond the exit rule.");
-  lines.push(`Costs: ${BB_TEXT.costs[sel.costs] || BB_TEXT.costs.none}.`);
-  lines.push("Keep the parameters few and standard; do not tune them to this history.");
-  lines.push("Test it with run_backtest first" + (val.length ? `, then run ${val.join(" and ")}` : "") +
-             ", and report the real numbers, plainly, including when it loses.");
-  if (sel.notes && sel.notes.trim()) lines.push(sel.notes.trim());
-  return lines.join(" ");
-}
-
-function bbChipRow(key, multi) {
-  const sel = bbLoad();
-  return `<div class="bb-chips" data-key="${key}">` + BB_OPTS[key].map(([v, label]) => {
-    const on = multi ? (sel[key] || []).includes(v) : sel[key] === v;
-    return `<button class="bb-chip${on ? " sel" : ""}" data-v="${v}">${label}</button>`;
-  }).join("") + "</div>";
-}
-
-function btBriefRender() {
-  const host = $("bt-brief");
-  if (!host) return;
-  const sel = bbLoad();
-  const dsets = (state.datasetList || []).filter((d) => (d.kind || "ohlcv") === "ohlcv");
-  if (!sel.dataset || !dsets.some((d) => d.symbol === sel.dataset)) {
-    sel.dataset = (py.dataset && dsets.some((d) => d.symbol === py.dataset)) ? py.dataset
-      : (dsets[0] ? dsets[0].symbol : "");
-  }
-  host.classList.toggle("folded", bb.folded);
-  host.innerHTML =
-    '<div class="bb-head"><span class="bb-title">STRATEGY BRIEF</span>' +
-    `<span class="bb-sum">${bb.folded ? mlEsc(bbSummary(sel)) : ""}</span>` +
-    `<button class="bb-fold" title="${bb.folded ? "Show the brief" : "Fold the brief"}">${bb.folded ? "&#9662;" : "&#9652;"}</button></div>` +
-    '<div class="bb-body">' +
-    '<div class="bb-row"><span class="bb-lab">Trade</span><select id="bb-dataset">' +
-      (dsets.length ? dsets.map((d) => `<option value="${mlEsc(d.symbol)}"${d.symbol === sel.dataset ? " selected" : ""}>` +
-        `${mlEsc(d.symbol)}${d.timeframe ? " · " + mlEsc(d.timeframe) : ""}</option>`).join("")
-        : '<option value="">no datasets yet: import one under MY DATA</option>') +
-    "</select></div>" +
-    `<div class="bb-row"><span class="bb-lab">Approach</span>${bbChipRow("approach", false)}</div>` +
-    `<div class="bb-row"><span class="bb-lab">Side</span>${bbChipRow("direction", false)}</div>` +
-    `<div class="bb-row"><span class="bb-lab">Hold</span>${bbChipRow("horizon", false)}</div>` +
-    `<div class="bb-row"><span class="bb-lab">Risk</span>${bbChipRow("risk", true)}</div>` +
-    `<div class="bb-row"><span class="bb-lab">Costs</span>${bbChipRow("costs", false)}</div>` +
-    `<div class="bb-row"><span class="bb-lab">Validate</span>${bbChipRow("validate", true)}</div>` +
-    '<div class="bb-row"><span class="bb-lab">Notes</span>' +
-      `<input type="text" id="bb-notes" placeholder="anything else, e.g. only trade London hours" value="${mlEsc(sel.notes || "")}"></div>` +
-    '<div class="bb-actions"><button class="bb-build" id="bb-build">Build it</button>' +
-      (py.open ? `<button class="bb-alt" id="bb-improve" title="Apply the brief to ${mlEsc(py.open)}">Improve open file</button>` : "") +
-      '<span class="bb-note" id="bb-note"></span></div>' +
-    "</div>";
-  host.querySelector(".bb-fold").onclick = () => { bb.folded = !bb.folded; bbSave(); btBriefRender(); };
-  host.querySelectorAll(".bb-chips").forEach((row) => {
-    const key = row.dataset.key;
-    const multi = key === "risk" || key === "validate";
-    row.querySelectorAll(".bb-chip").forEach((c) => {
-      c.onclick = () => {
-        if (multi) {
-          const cur = new Set(sel[key] || []);
-          if (cur.has(c.dataset.v)) cur.delete(c.dataset.v); else cur.add(c.dataset.v);
-          sel[key] = [...cur];
-        } else {
-          sel[key] = c.dataset.v;
-        }
-        bbSave(); btBriefRender();
-      };
-    });
-  });
-  const dsel = $("bb-dataset");
-  if (dsel) dsel.onchange = () => { sel.dataset = dsel.value; bbSave(); };
-  const notes = $("bb-notes");
-  if (notes) notes.oninput = () => { sel.notes = notes.value; bbSave(); };
-  $("bb-build").onclick = () => bbSend("build");
-  const imp = $("bb-improve");
-  if (imp) imp.onclick = () => bbSend("improve");
-}
-
-function bbSend(mode) {
-  const sel = bbLoad();
-  if (!sel.dataset && !(state.datasetList || []).length) {
-    $("bb-note").textContent = "import a dataset first";
-    return;
-  }
-  const text = bbCompose(sel, mode);
-  if (aiPanelSend(text)) {
-    $("bb-note").textContent = "sent to the assistant";
-    setTimeout(() => { const n = $("bb-note"); if (n) n.textContent = ""; }, 3000);
-  } else {
-    $("bb-note").textContent = "the assistant is not available here";
-  }
-}
-
-/* Show the brief only while the Algo Development page is on screen. */
-function btBriefSync() {
-  const host = $("bt-brief");
-  if (!host) return;
-  const on = !$("pyide").classList.contains("hidden") && !(state.hosted);
-  const was = !host.classList.contains("hidden");
-  host.classList.toggle("hidden", !on);
-  if (on && (!was || !host.childElementCount)) btBriefRender();
-}
-
-function btBriefInit() {
-  if (bb.wired || !$("bt-brief") || !$("pyide")) return;
-  bb.wired = true;
-  new MutationObserver(btBriefSync).observe($("pyide"), { attributes: true, attributeFilter: ["class"] });
-  btBriefSync();
-}
-
 /* ── ALGO DEVELOPMENT IDE (BACKTEST > Algo Development) ──────────────
    VS Code style: a real workspace folder of .py files (the AI agents work
    in the SAME directory), an editor with autosave, and one-click backtests
@@ -20039,10 +20324,6 @@ function pyPruneTabs() {
 function pySetDataset(sym) {
   py.dataset = sym || null;
   try { localStorage.setItem("lse.pyDataset", py.dataset || ""); } catch (e) { /* optional */ }
-  // the STRATEGY BRIEF follows the IDE's dataset pick
-  if (bb.sel && $("bt-brief") && !$("bt-brief").classList.contains("hidden")) {
-    bb.sel.dataset = py.dataset || bb.sel.dataset; bbSave(); btBriefRender();
-  }
   pyRefreshRunLabel();
 }
 
@@ -20317,8 +20598,6 @@ async function pyOpen(path) {
     // The chip follows the open file: a pinned strategy shows its own
     // dataset the moment it appears.
     pyRefreshRunLabel();
-    // and the STRATEGY BRIEF's "Improve open file" button names it
-    if (bb.sel && $("bt-brief") && !$("bt-brief").classList.contains("hidden")) btBriefRender();
   } catch (e) { pyShowErr(String(e.message || e)); }
 }
 
@@ -20474,14 +20753,14 @@ function pyTermSendSize(inst) {
   }
 }
 
-function pyTermShow(id) {
+function pyTermShow(id, focus = true) {
   py.termActive = id;
   for (const t of py.terms) t.host.classList.toggle("hidden", t.id !== id);
   const inst = py.terms.find((t) => t.id === id);
   if (inst) {
     inst.fit.fit();
     pyTermSendSize(inst);
-    if (inst.kind !== "backtest") inst.term.focus();
+    if (focus && inst.kind !== "backtest") inst.term.focus();
   }
   pyTermTabs();
 }
@@ -20526,7 +20805,8 @@ function pyTermConsole() {
 
 /* At least one live terminal when the IDE opens, like VS Code's panel. */
 function pyTermEnsure() {
-  if (!py.terms.length) pyTermShow(pyTermMake("shell").id);
+  // The editor can finish loading after the person has already started typing in chat.
+  if (!py.terms.length) pyTermShow(pyTermMake("shell").id, false);
 }
 
 function pySashInit() {
@@ -20861,7 +21141,7 @@ async function openWorkspace() {
   // The explorer is the shared library tree, same
   // component as the BACKTEST sidebar, rendered into this panel's host.
   await refreshLibraryAll();
-  if (!wsx.review && !wsx.open && !wsx.data && wsx.files.length) {
+  if (!wsx.review && !wsx.open && !wsx.pending && !wsx.data && wsx.files.length) {
     const first = wsx.files.find((f) => f.path.endsWith(".py")) || wsx.files[0];
     await wsxOpen(first.path);
   }
@@ -21013,14 +21293,18 @@ async function wsxOpen(path) {
     return;
   }
   const request = ++wsx.openRequest;
+  // A file asked for while WORKSPACE first opens is the one that opens, not the first file
+  wsx.pending = path;
   wsxHideChatRevision();
   if (!wsx.bufs[path]) {
     try {
       const r = await fetch(`/api/ws-files/read?path=${encodeURIComponent(path)}`);
       if (!r.ok) throw new Error((await r.json()).detail || `HTTP ${r.status}`);
-      wsx.bufs[path] = { content: (await r.json()).content, dirty: false, timer: null };
-    } catch (e) { wsxShowErr(String(e.message || e)); return; }
+      const { content } = await r.json();
+      wsx.bufs[path] = { content, disk: content, dirty: false, timer: null };
+    } catch (e) { if (wsx.pending === path) wsx.pending = null; wsxShowErr(String(e.message || e)); return; }
   }
+  if (wsx.openRequest === request) wsx.pending = null;
   if (wsx.review || wsx.openRequest !== request) return;
   wsxHideData();
   wsx.open = path;
@@ -21048,6 +21332,10 @@ async function wsxReloadFromDisk(path) {
     const r = await fetch(`/api/ws-files/read?path=${encodeURIComponent(path)}`);
     if (!r.ok) return;
     const d = await r.json();
+    // A newly created file can open before the watcher announces it. A repeat of
+    // that same version must not cancel the first edit waiting for autosave.
+    if (wsx.bufs[path] !== buf || d.content === buf.disk) return;
+    buf.disk = d.content;
     if (d.content === buf.content) return;
     clearTimeout(buf.timer);
     buf.content = d.content;
@@ -21067,6 +21355,7 @@ async function wsxSave(path) {
   const content = buf.content;
   try {
     await writeEditorBuffer(path, content);
+    buf.disk = content;
     if (buf.content === content && !editorWrites.has(path)) buf.dirty = false;
   } catch (error) {
     buf.dirty = true;
@@ -21603,7 +21892,7 @@ async function boot() {
     fetch("/api/indicators").then((r) => r.json()),
     fetch("/api/health").then((r) => r.json()),
   ]);
-  watchForUpdates(health.ui_version);
+  watchForUpdates(health.ui_version, health.run);
   setupUpdateButton(!!config.hosted); // header UPDATE button; checks in the background
   // No dev chip: the brand wordmark it hung off is gone from the topline;
   // health.dev still distinguishes source runs
@@ -22469,7 +22758,12 @@ async function tpxQuickOrder(side, otype, price, qty) {
   return tpxPlacePending(side, otype, price, qty);
 }
 
-async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
+// C (order proposals): `stops` ({sl, tp}, either may be absent) rides with a resting order the chat's order card
+// places (chat-order.js); the chart's menu sends none, as before. An order that was sent returns what became of it,
+// {sent, ok, held, status, text}, as tpbOrder does.
+async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh, stops) {
+  const levels = {};
+  for (const k of ["sl", "tp"]) if (stops && Number(stops[k]) > 0) levels[k] = Number(stops[k]);
   if (isPersonalChart()) {
     status("Choose a broker chart before placing an order.");
     return;
@@ -22485,7 +22779,7 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
   // one order at a time from the ticket and its menu (tpxOrder)
   if (tpx.placing) return;
   tpxPlacing(true);
-  let status, reason, placedOn = state.symbol;
+  let status, reason, placedOn = state.symbol, sent = false;
   try {
     if (tpbViaConnector()) {
       let body;
@@ -22503,7 +22797,8 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
         // client_id; any other request on its instrument meanwhile only on
         // a yes.
         const go = await tpxHeldGate("pending",
-          { broker: tpb.broker, symbol: spec.symbol, side, qty, type: otype, price },
+          { broker: tpb.broker, symbol: spec.symbol, side, qty, type: otype, price, ...levels,
+            ...(tpx.proposal ? { proposal: tpx.proposal } : {}) },     // The card's account only (tpbOrder)
           "", "Place it", spec.symbol);
         if (!go) return;
         body = go.body;
@@ -22520,6 +22815,7 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
       // fill a "Buy Limit" click at market. Here an old engine 404s instead.
       let r;
       const answered = tpxSending("pending", body, { side: body.side, symbol: body.symbol });
+      sent = true;
       try {
         r = await fetch("/api/broker/order/pending", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -22528,7 +22824,7 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
       } catch (e) {
         answered();
         hold({ detail: String(e.message || e) }, true);
-        return;
+        return { sent: true, held: true };
       }
       answered();
       // An engine older than this UI has no such route. That answers 404 or
@@ -22543,13 +22839,13 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
       const settled = r.ok || (r.status === 400 && !res.retryable);
       if (!settled && res.unknown) {
         hold(res, false);
-        return;
+        return { sent: true, held: true };
       }
       // asked again on another account than its own: Switch back (tpxOtherAccount)
-      if (again && tpxOtherAccount(again, r.status, res)) return;
+      if (again && tpxOtherAccount(again, r.status, res)) return { sent: true, held: true };
       if (!settled && again) {
         tpxSay(tpbPlainReason(String(res.detail || r.status)), "err");
-        return;
+        return { sent: true, held: true };
       }
       tpxHeldDone(body.client_id);
       if (!r.ok) throw new Error(res.detail || r.status);
@@ -22561,6 +22857,9 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
                      side, otype, qty };
       if (otype === "limit") body.limit_price = price;
       else body.stop_price = price;
+      if (levels.sl) body.sl_price = levels.sl;
+      if (levels.tp) body.tp_price = levels.tp;
+      sent = true;
       const r = await fetch("/api/sim/orders", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -22570,20 +22869,23 @@ async function tpxPlacePending(side, otype, price, qtyOverride, again, fresh) {
       status = res.status; reason = res.reason;
     }
     // The broker's reason, as the order at market's, is shown whole.
+    let said;
     if (status === "rejected") {
-      tpxSay(tpbPlainReason(reason || "rejected"), "err");
+      tpxSay(said = tpbPlainReason(reason || "rejected"), "err");
     } else if (status === "filled") {
       // a marketable level fills straight away; say what actually happened
-      tpxSay(`${again ? "Asked again: " : ""}${side} ${otype} ${qty} ${placedOn} filled`, "ok");
+      tpxSay(said = `${again ? "Asked again: " : ""}${side} ${otype} ${qty} ${placedOn} filled`, "ok");
     } else {
       // sim says "working", a broker says "resting"/"accepted": all mean
       // the order is on the book at the asked level
       // The message prints the level; the order above SENT `price` untouched.
-      tpxSay(`${again ? "Asked again: " : ""}${side} ${otype} ${qty} ${placedOn} @ ${acdPxLine(placedOn, price)} placed`, "ok");
+      tpxSay(said = `${again ? "Asked again: " : ""}${side} ${otype} ${qty} ${placedOn} @ ${acdPxLine(placedOn, price)} placed`, "ok");
       acdShowOrdersTab();
     }
+    return { sent: true, ok: status !== "rejected", status, text: said };
   } catch (e) {
     tpxSay(tpbPlainReason(String(e.message || e)), "err");
+    if (sent) return { sent: true, ok: false, text: tpbPlainReason(String(e.message || e)) };
   } finally {
     tpxPlacing(false);
     tpxRefreshAccount(); tpxRefreshPositions(); tpxRefreshOrders();
@@ -24101,6 +24403,15 @@ async function tpbSubscribeOnce(broker, generation) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ broker, symbols }),
     });
+    if (r.status === 204) {
+      // the account is still connecting (an engine restart, a key change): asked again in two seconds, a minute at
+      // most, and only then said as a fault
+      const waits = tpb.subscribeWaits && tpb.subscribeWaits.generation === generation
+        ? tpb.subscribeWaits : (tpb.subscribeWaits = { generation, n: 0 });
+      if (++waits.n > 30) { showError("not connected"); return; }
+      setTimeout(() => { if (current()) tpbSubscribe(); }, 2000);
+      return;
+    }
     const result = await r.json();
     if (!current()) return;
     if (!r.ok) { showError(result.detail || r.status); return; }
@@ -24162,6 +24473,22 @@ async function tpbAwaitBrokerLogin(broker) {
     }
   }
   throw new Error("the broker login was not completed; connect again to retry");
+}
+
+// The engine was restarted under this window (watchForUpdates): the ticket's connection went with it, and the window
+// kept showing the account as it was, "not connected" and the balance of before, until a reload. A demo or paper
+// account the ticket is on is connected again by the ticket's own road, as a reload does; a real-money account waits
+// for the person, as after any disconnect.
+async function tpbEngineBack() {
+  if (typeof tpb === "undefined" || !tpbViaConnector()) return;
+  const broker = tpb.broker;
+  let row = null;
+  try {
+    const d = await fetch("/api/broker/list").then((r) => r.json());
+    row = (Array.isArray(d) ? d : d.brokers || []).find((b) => b.broker === broker) || null;
+  } catch (e) { return; }
+  if (!row || row.connected || tpb.broker !== broker || row.mode !== "paper" || row.ready === false) return;
+  await tpbSwitch(broker);
 }
 
 async function tpbSwitch(broker) {
@@ -24423,6 +24750,9 @@ async function tpbRefreshPositions() {
   } catch (e) { /* transient */ }
 }
 
+// C (order proposals): an order that was sent returns what became of it, {sent, ok, held, status, text, fill}, for
+// the chat's order card (chat-order.js), which places through this same road; a way out before anything was sent
+// returns nothing. The ticket's own buttons ignore it.
 async function tpbOrder(side, again, fresh) {
   let body;
   if (again) {
@@ -24441,6 +24771,10 @@ async function tpbOrder(side, again, fresh) {
     const sl = parseFloat($("tpx-sl").value), tp = parseFloat($("tpx-tp").value);
     if (sl > 0) body.sl = sl;
     if (tp > 0) body.tp = tp;
+    // An order the chat's card places, or one it handed to the ticket and BUY or SELL now places, carries its
+    // proposal, and the engine sends it only on the account the card was made for (chat-order.js)
+    const proposal = tpx.proposal || globalThis.ChatOrder?.reviewedFor?.(body) || "";
+    if (proposal) body.proposal = proposal;
     // The same order pressed again while an earlier one's outcome is not
     // known is asked again under that one's client_id: it cannot be placed
     // twice. Any other request on its instrument meanwhile, an order at
@@ -24469,7 +24803,7 @@ async function tpbOrder(side, again, fresh) {
     // No answer from the engine at all: the order may have reached the broker.
     answered();
     hold({ detail: String(e.message || e) }, true);
-    return;
+    return { sent: true, held: true };
   }
   answered();
   if (r.status === 403) {
@@ -24478,7 +24812,7 @@ async function tpbOrder(side, again, fresh) {
     // engine's own words, with where to change it: cut at 80 characters
     // it read "…has not been armed. Cal" and told nobody what to do.
     tpxSay(tpbNotArmedText(res.detail), "err");
-    return;
+    return { sent: true, ok: false, text: tpbNotArmedText(res.detail) };
   }
   // Settled: answered, or refused by the broker for good. Anything else
   // leaves the outcome of an order asked about again as unknown as it was.
@@ -24486,26 +24820,27 @@ async function tpbOrder(side, again, fresh) {
   if (!settled && res.unknown) {
     hold(res, false);
     tpbRefreshPositions();
-    return;
+    return { sent: true, held: true };
   }
   // asked again on another account than its own: Switch back (tpxOtherAccount)
-  if (again && tpxOtherAccount(again, r.status, res)) return;
+  if (again && tpxOtherAccount(again, r.status, res)) return { sent: true, held: true };
   if (!settled && again) {
     tpxSay(tpbPlainReason(res.detail || r.status), "err");
-    return;
+    return { sent: true, held: true };
   }
   // What was sent under this client_id is known now. The broker's reason is
   // shown whole.
   tpxHeldDone(body.client_id);
   if (!r.ok) {
     tpxSay(tpbPlainReason(res.detail || r.status), "err");
-    return;
+    return { sent: true, ok: false, text: tpbPlainReason(res.detail || r.status) };
   }
   const said = res.status === "filled"
     ? `${body.side} ${body.qty} ${body.symbol} filled @ ${res.fill && res.fill.price != null ? acdPxLine(body.symbol, res.fill.price) : ""}`
     : res.status + (res.reason ? ": " + res.reason : "");
   tpxSay((again ? "Asked again: " : "") + said, res.status === "filled" ? "ok" : "err");
   tpbRefreshAccount(); tpbRefreshPositions();
+  return { sent: true, ok: res.status !== "rejected", status: res.status, text: said, fill: res.fill || null };
 }
 
 /* The engine's refusal of an order on an unarmed live broker, for the ticket.
@@ -24528,8 +24863,158 @@ function tpbNotArmedText(detail) {
    ("no fx cross for JPY: this instrument ...") keeps its own text intact. */
 function tpbPlainReason(text) {
   const t = String(text || "");
+  // A connection that could not be made is said in words, not as Python's URLError
+  if (/URLError|urlopen error|Errno 111|Connection refused/i.test(t))
+    return "The broker could not be reached just now. Check this computer's connection; the ticket tries again by itself.";
   const m = t.match(/^[a-z][a-z0-9_]*:\s+(\S.*)$/s);
   return m ? m[1] : t;
+}
+
+/* ── The ticket's size ───────────────────────────────────────────────────
+   The handle under the ticket (#tpx-size) folds it in steps, so the
+   assistant below has more room, and unfolds it again. The steps are
+   style.css's (#trade-panel[data-size]): 0 the whole ticket; 1 without the
+   margin figures; 2 also without the account's list, search and Follow
+   chart; 3 also without the account line, the Buy/Sell bar on one line and
+   no place kept for an empty message. The instrument, its notice, SELL and
+   BUY, the size with SL and TP, and a message with its buttons are in every
+   step: nothing an order or a held request needs is ever folded away.
+   What is kept is the step, never a height. The ticket is content-sized at
+   every step, so it cannot stand taller than what it shows: the sash that
+   was here before kept a height, pinned the ticket over a dead band, and
+   was removed for it. */
+const TPX_SIZE_KEY = "lse.ticket.size";
+const TPX_SIZE_MAX = 3;
+const TPX_SIZE_WORDS = ["the whole ticket", "without the margin figures",
+  "without the margin figures, the list and the search", "the smallest ticket"];
+function tpxSizeKept() {
+  let kept = null;
+  try { kept = localStorage.getItem(TPX_SIZE_KEY); } catch (e) { kept = null; }
+  const n = kept === null || kept === "" ? 0 : Number(kept);
+  return Number.isInteger(n) && n >= 0 && n <= TPX_SIZE_MAX ? n : 0;
+}
+function tpxSizeKeep(level) {
+  try { localStorage.setItem(TPX_SIZE_KEY, String(level)); } catch (e) { /* no store: this window only */ }
+}
+// The step as the stylesheet reads it, and nothing else (the measuring below
+// tries every step and must not tell a screen reader about each).
+function tpxSizeSet(level) {
+  const panel = $("trade-panel");
+  if (!panel) return;
+  if (level > 0) panel.setAttribute("data-size", String(level));
+  else panel.removeAttribute("data-size");
+}
+function tpxSizeApply(level) {
+  const handle = $("tpx-size");
+  tpxSizeSet(level);
+  // A separator's value is the size of what it bounds: 3 the whole ticket,
+  // 0 the smallest, with the step said in words.
+  if (handle) {
+    handle.setAttribute("aria-valuenow", String(TPX_SIZE_MAX - level));
+    handle.setAttribute("aria-valuetext", TPX_SIZE_WORDS[level] || "");
+  }
+  tpx.size = level;
+}
+// The ticket's height at each step, read off the page itself: what a step
+// folds may not be there at all (a broker that states no margin shows no
+// margin figures, the demo relay no list), so the heights are never assumed.
+function tpxSizeHeights() {
+  const panel = $("trade-panel");
+  const now = tpx.size || 0, out = [];
+  for (let k = 0; k <= TPX_SIZE_MAX; k++) { tpxSizeSet(k); out.push(panel.offsetHeight); }
+  tpxSizeSet(now);
+  return out;
+}
+// Of the steps that look the same (one that folds nothing here), the first.
+function tpxSizeFirstOf(heights, level) {
+  let k = level;
+  while (k > 0 && heights[k - 1] === heights[k]) k--;
+  return k;
+}
+// The step whose height is nearest the height the pointer asks for.
+function tpxSizeNearest(heights, wanted) {
+  let best = 0;
+  for (let k = 1; k < heights.length; k++) {
+    if (Math.abs(heights[k] - wanted) < Math.abs(heights[best] - wanted)) best = k;
+  }
+  return tpxSizeFirstOf(heights, best);
+}
+// One step smaller (by = 1) or larger (by = -1) for the keyboard, passing
+// over a step that changes nothing; where there is none, the step it is on.
+function tpxSizeStep(heights, from, by) {
+  for (let k = from + by; k >= 0 && k < heights.length; k += by) {
+    if (heights[k] !== heights[from]) return tpxSizeFirstOf(heights, k);
+  }
+  return from;
+}
+function tpxSizeSetup() {
+  const sizer = $("tpx-size");
+  if (!sizer) return;
+  tpxSizeApply(tpxSizeKept());
+  let drag = null;
+  const move = (e) => {
+    if (!drag) return;
+    // From where the drag began, not from where the handle is now: the
+    // handle moves with the ticket at every step, the pointer does not.
+    const level = tpxSizeNearest(drag.heights, drag.heights[drag.from] + (e.clientY - drag.y));
+    // A step that looks the same as the one the ticket is on is no change:
+    // a kept step that folds nothing here is not rewritten by a press.
+    if (drag.heights[level] === drag.heights[tpx.size || 0]) return;
+    drag.moved = true;
+    tpxSizeApply(level);
+  };
+  const end = () => {
+    if (!drag) return;
+    const moved = drag.moved, loose = drag.loose;
+    drag = null;
+    if (loose) window.removeEventListener("pointermove", move);
+    sizer.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    // Only a drag that changed what the ticket shows is a choice; a press is not.
+    if (moved) tpxSizeKeep(tpx.size || 0);
+  };
+  sizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    drag = { y: e.clientY, heights: tpxSizeHeights(), from: tpx.size || 0, moved: false, loose: false };
+    // With the pointer held to the handle, its own events carry the drag.
+    // Without (a webview that refuses the capture), the window's do: the
+    // handle moves away from under the pointer at the first step.
+    try { sizer.setPointerCapture(e.pointerId); } catch (err) {
+      drag.loose = true;
+      window.addEventListener("pointermove", move);
+    }
+    sizer.classList.add("dragging");
+    document.body.style.userSelect = "none";
+  });
+  sizer.addEventListener("pointermove", move);
+  sizer.addEventListener("pointerup", end);
+  sizer.addEventListener("pointercancel", end);
+  sizer.addEventListener("lostpointercapture", end);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+  // Double click: the smallest ticket from one that shows everything, the
+  // whole one from any smaller.
+  sizer.addEventListener("dblclick", () => {
+    const heights = tpxSizeHeights();
+    const whole = heights[tpx.size || 0] === heights[0];
+    const level = whole ? tpxSizeFirstOf(heights, TPX_SIZE_MAX) : 0;
+    tpxSizeApply(level);
+    tpxSizeKeep(level);
+  });
+  // The keys of a splitter: up moves the handle up (a smaller ticket), down
+  // moves it down; Home is the smallest ticket, End the whole one.
+  sizer.addEventListener("keydown", (e) => {
+    const by = e.key === "ArrowUp" ? 1 : e.key === "ArrowDown" ? -1 : 0;
+    if (!by && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const heights = tpxSizeHeights(), from = tpx.size || 0;
+    const level = e.key === "End" ? 0 : e.key === "Home" ? tpxSizeFirstOf(heights, TPX_SIZE_MAX)
+      : tpxSizeStep(heights, from, by);
+    if (heights[level] === heights[from]) return;
+    tpxSizeApply(level);
+    tpxSizeKeep(level);
+  });
 }
 
 function setupTradePanel() {
@@ -24563,6 +25048,7 @@ function setupTradePanel() {
   // rather than waiting for the next price tick.
   $("tpx-qty").addEventListener("input", () => tpxRenderMargin());
   tpbSetup();
+  tpxSizeSetup();
   // Dock height: drag the top edge, remembered per browser. Mouse-only on
   // purpose: the desktop app has no touch surface.
   const dock = $("acct-dock");
@@ -24619,6 +25105,7 @@ function setupTradePanel() {
       && !isPersonalChart() && (!!state.lseConfigured || viaBroker)
       && !$("charts").classList.contains("hidden");
     $("trade-panel").classList.toggle("hidden", !markets);
+    if ($("tpx-size")) $("tpx-size").classList.toggle("hidden", !markets);
     tpxSyncInstrumentContext();
     $("rw-stack").classList.toggle("hidden", !markets);
     $("acct-dock").classList.toggle("hidden", !markets);
@@ -24652,19 +25139,18 @@ function setupTradePanel() {
   tpx.sync = sync;
   sync();
 
-  // The ticket/assistant resize sash is gone:
-  // the position rows it existed to contain moved to the dock,
-  // and a remembered drag height kept pinning the ticket taller than its
-  // content, leaving a dead band under the margin block. The ticket is
-  // content-sized and not user-resizable. The remembered height is removed
-  // on every machine that stored one, so no old pin ever reapplies.
+  // The old ticket/assistant sash kept a drag HEIGHT, which pinned the
+  // ticket taller than its content and left a dead band under the margin
+  // block. It is gone: the ticket is content-sized, and its size is a step
+  // now (tpxSizeSetup, above). The remembered height is removed on every
+  // machine that stored one, so no old pin ever reapplies.
   try { localStorage.removeItem("lset-ticket-h"); } catch (e) { /* storage disabled */ }
 }
 try { setupTradePanel(); } catch (e) { console.error("trade panel init", e); }
-try { btBriefInit(); } catch (e) { console.error("strategy brief init", e); }
+
 
 /* ── Rail widgets ───────────────────────────────────────────────────────
-   The strip between the ticket sash and the assistant went empty once the
+   The strip between the ticket and the assistant went empty once the
    position rows moved to the dock, so it now hosts an optional widget
    stack: news wire, economic calendar, options board, quotes. Every card
    reads a route the engine already serves (UI-only feature, no engine

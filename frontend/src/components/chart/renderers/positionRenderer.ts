@@ -5,6 +5,8 @@
 // until they fill and become open positions.
 // ============================================================================
 
+import { scriptText } from './chartInk';
+
 // ── Position line data passed from the parent component ──
 export interface PositionLine {
   id: string;
@@ -32,6 +34,9 @@ export interface PositionRenderContext {
     slOpacity?: number;
     tpColor?: string;
     tpOpacity?: number;
+    // The chart's background, which the words on the see-through Place, Cancel and Close buttons are read on
+    // (chartInk.ts). Absent: the words are white, as they were.
+    background?: string;
   };
   // Current values from interactive refs, read once per frame
   selectedPositionId: string | null;
@@ -272,6 +277,9 @@ export function renderSelectedPositionSLTP(
     ctx.setLineDash([]);
     ctx.restore();
 
+    // The three buttons' fills are a third see-through, so their words stand mostly on the chart's background: white
+    // on a dark chart, and on a light one whatever can be read there (chartInk.ts, scriptText).
+    const words = (text: string, fill: string) => (colors.background ? scriptText(text, fill, colors.background) : text);
     const btnFont = '11px -apple-system, "Trebuchet MS", sans-serif';
     const btnH = 22;
     const btnY = Math.min(entryY + 10, mainChartHeight - btnH - 4);
@@ -295,7 +303,7 @@ export function renderSelectedPositionSLTP(
     ctx.fillStyle = 'rgba(22, 163, 74, 0.35)';
     ctx.beginPath(); ctx.roundRect(placeBx, btnY, placeBw, btnH, 4); ctx.fill();
     ctx.strokeStyle = 'rgba(22, 163, 74, 0.6)'; ctx.lineWidth = 1; ctx.stroke();
-    ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = words('rgba(255,255,255,0.95)', 'rgba(22, 163, 74, 0.35)'); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText('Place', placeBx + placeBw / 2, btnY + btnH / 2);
     ctx.restore();
 
@@ -304,7 +312,7 @@ export function renderSelectedPositionSLTP(
     ctx.fillStyle = 'rgba(100,116,139, 0.3)';
     ctx.beginPath(); ctx.roundRect(cancelBx, btnY, cancelBw, btnH, 4); ctx.fill();
     ctx.strokeStyle = 'rgba(148,163,184, 0.5)'; ctx.lineWidth = 1; ctx.stroke();
-    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = words('rgba(255,255,255,0.85)', 'rgba(100,116,139, 0.3)'); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText('Cancel', cancelBx + cancelBw / 2, btnY + btnH / 2);
     ctx.restore();
 
@@ -313,7 +321,7 @@ export function renderSelectedPositionSLTP(
     ctx.fillStyle = 'rgba(220, 38, 38, 0.35)';
     ctx.beginPath(); ctx.roundRect(closeBxVal, btnY, closeBw, btnH, 4); ctx.fill();
     ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)'; ctx.lineWidth = 1; ctx.stroke();
-    ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = words('rgba(255,255,255,0.95)', 'rgba(220, 38, 38, 0.35)'); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText('Close', closeBxVal + closeBw / 2, btnY + btnH / 2);
     ctx.restore();
   }

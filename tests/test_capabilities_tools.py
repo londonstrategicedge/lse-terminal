@@ -2,6 +2,7 @@ import ast,io,json,tempfile,time,unittest,urllib.error,urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 from fastapi import HTTPException
+from lse_terminal.textfiles import read_text
 SOURCE=Path(__file__).resolve().parents[1]/'lse_terminal/engine/server.py'
 TREE=ast.parse(SOURCE.read_text())
 def functions(names, env):
@@ -14,7 +15,7 @@ def functions(names, env):
 class Tests(unittest.TestCase):
  def setUp(self):
   # _source_broker and _local_refusal: the broker's-terms check get_candles makes (SPEC 3.3); for these providers it returns before reading any broker.
-  self.tmp=tempfile.TemporaryDirectory();self.env=functions({'_mbo_get','mbo_status','_tool_dispatch','_source_broker','_local_refusal'},{'HTTPException':HTTPException,'time':time,'mbo_cache':{},'_mbo_key':lambda:'fixture-key','_MBO_VAULT':'https://example.invalid/vault','__version__':'fixture','_json':json,'ai_dir':Path(self.tmp.name)})
+  self.tmp=tempfile.TemporaryDirectory();self.env=functions({'_mbo_get','mbo_status','_tool_dispatch','_source_broker','_local_refusal'},{'HTTPException':HTTPException,'time':time,'mbo_cache':{},'_mbo_key':lambda:'fixture-key','_MBO_VAULT':'https://example.invalid/vault','__version__':'fixture','_json':json,'_read_text':read_text,'ai_dir':Path(self.tmp.name)})
  def tearDown(self):self.tmp.cleanup()
  def test_retired_mbo_is_unavailable_cached_and_no_contracts(self):
   err=urllib.error.HTTPError('https://example.invalid',410,'Gone',{},io.BytesIO(b'retired'))

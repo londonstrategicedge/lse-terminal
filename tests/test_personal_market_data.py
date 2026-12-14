@@ -319,3 +319,45 @@ def test_databento_parent_fallback_returns_raw_contracts_and_keeps_dated_spellin
     assert [row["symbol"] for row in remainder["items"]] == ["ESH7", "ESZ6 C6000"]
     assert remainder["next"] == "" and len(calls) == 4
     src.close()
+
+
+def test_databento_product_search_takes_the_contracts_from_one_answer_and_lists_the_nearest_first():
+    """The vendor answers a parent with its contracts' own symbols as keys (read 2026-12-09: 46 for ES.FUT, 9,259 for
+    ES.OPT). They are listed from that one answer, the outright contracts by expiry, and no number is asked back."""
+    from datetime import date
+    from lse_terminal.providers.personal.databento import contract_expiry
+    calls = []
+    dataset = "GLBX.MDP3"
+
+    def handler(request):
+        if request.url.path.endswith("list_datasets"):
+            return httpx.Response(200, json=[dataset])
+        if request.url.path.endswith("list_publishers"):
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("get_dataset_range"):
+            return httpx.Response(200, json={"end": "2026-12-09T16:00:00Z"})
+        args = parse_qs(request.content.decode())
+        source, target, symbols = (args[field][0] for field in ("stype_in", "stype_out", "symbols"))
+        calls.append((source, target, symbols))
+        if symbols == "ALL_SYMBOLS":
+            return httpx.Response(422, json={"detail": {"case": "symbology_all_symbols_with_incompatible_dataset"}})
+        if source == "raw_symbol":
+            return httpx.Response(200, json={"result": {}})
+        assert (source, target, symbols) == ("parent", "instrument_id", "ES.FUT,ES.OPT")
+        one = lambda ident: [{"d0": "2026-12-05", "d1": "2026-12-09", "s": ident}]
+        return httpx.Response(200, json={"result": {
+            "ESH0": one("1"), "ESH7": one("2"), "ESZ6": one("3"), "ESZ6-ESH7": one("4"), "ESM7": one("5"),
+            "ESZ9 C2400": one("6"), "UD:1V: GN 2561117": one("7"), "ESU7": [], "ES.OPT": []}})
+
+    src = transport(Databento("synthetic"), handler)
+    slot = src._indices.setdefault(dataset, {})
+    src._index(dataset, slot)
+    page = src.page(dataset, "ES", "", 40)
+    assert [row["symbol"] for row in page["items"]] == ["ESZ6", "ESH7", "ESM7", "ESH0", "ESZ6-ESH7", "ESZ9 C2400", "UD:1V: GN 2561117"]
+    assert calls == [("raw_symbol", "instrument_id", "ALL_SYMBOLS"), ("raw_symbol", "instrument_id", "ES"),
+                     ("parent", "instrument_id", "ES.FUT,ES.OPT")]
+    src.close()
+    today = date(2026, 12, 9)
+    assert contract_expiry("ESZ6", today) == ("ES", 2026, 12) and contract_expiry("ESH0", today) == ("ES", 2030, 3)
+    assert contract_expiry("MNQH27", today) == ("MNQ", 2027, 3) and contract_expiry("GCG4", today) == ("GC", 2034, 2)
+    assert contract_expiry("ESZ6-ESH7", today) is None and contract_expiry("ES.FUT", today) is None and contract_expiry("AAPL", today) is None

@@ -19,6 +19,7 @@ from lse_terminal.contracts import CANDLE_COLUMNS, Instrument, Provider
 from lse_terminal.engine.config import get_lse_api_key
 from lse_terminal.engine import market_account
 from lse_terminal.providers import exchange_markets, stock_listings
+from lse_terminal.providers.categories import display_category
 import httpx
 from lse_terminal.providers.spread import QuoteSynthesizer
 
@@ -188,8 +189,10 @@ class LseProvider(Provider):
 
         items = [
             Instrument(symbol=r["symbol"], name=display_name(r),
-                       category=r.get("category") or "", provider=self.name,
-                       meta={"dataset": r.get("dataset", ""), "live": True})
+                       category=display_category(r.get("category") or "", display_name(r)), provider=self.name,
+                       meta={"dataset": r.get("dataset", ""), "live": True,
+                             "regrouped": display_category(r.get("category") or "", display_name(r))
+                                          != (r.get("category") or "")})
             for r in rows
             if r.get("symbol") and (r.get("dataset"), r["symbol"]) in current
         ]
@@ -208,7 +211,9 @@ class LseProvider(Provider):
         for ins in items:
             if ins.category not in rank:
                 rank[ins.category] = len(rank)
-        self._catalog = sorted(items, key=lambda ins: rank[ins.category])
+        # A row listed under another group than its dataset's (providers/categories.py) follows that group's own
+        # rows: VIX first under Volatility.
+        self._catalog = sorted(items, key=lambda ins: (rank[ins.category], bool(ins.meta.get("regrouped"))))
         self._catalog_at = time.time()
     def search(self, query: str = "", limit: int | None = 50) -> list[Instrument]:
         q = query.strip().upper()

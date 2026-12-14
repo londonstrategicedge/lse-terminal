@@ -91,6 +91,14 @@ def day_candles_url(market):
     return local_address("LSE_TERMINAL_CME_DAYCANDLES_URL", ("http", "https")) or f"https://{HOST[market]}/v1/depthmap/candles"
 CATALOGUE = "https://download.londonstrategicedge.com/v3"
 PUBLIC_PAIRS = "https://londonstrategicedge.com/lse3-api/pairs"
+# The archive's overview: each market's instruments (and CME's contracts), the figures the website shows, answered
+# to any key, a Free one and one without an exchange plan included. A signed-in Terminal asks the data server with its
+# own key; a visitor asks the site's public route, which is a Cloudflare function each call of which counts against
+# the Workers allowance, so a signed-in Terminal never uses it unless its
+# own read is refused.
+OVERVIEW = "https://londonstrategicedge.com/lse3-api/overview"
+COUNTS_TTL = 6 * 3600
+COUNTS_RETRY = 120
 PAGE = 40
 PUBLIC_PAGE_TTL = 300
 PUBLIC_PAGE_LIMIT = 128
@@ -199,6 +207,38 @@ class ExchangeFeeds:
         self.public_pages = OrderedDict()
         self.public_reads = {}
         self.errors = {}
+        self.counts_lock = asyncio.Lock()
+        self.counts_cache = (0.0, {})
+
+    async def counts(self, key=None):
+        """How many instruments each venue folder holds, from the archive's overview: {"cme": {"instruments": 9339,
+        "contracts": 2774434}, "nasdaq": {"instruments": 34143}}. Kept for six hours (the figures change once a day
+        at most); an unreadable overview answers what was read before, or nothing, and is asked again two minutes
+        later."""
+        async with self.counts_lock:
+            due, cached = self.counts_cache
+            if time.monotonic() < due:
+                return cached
+            counts = {}
+            try:
+                try:
+                    body = await read_json(CATALOGUE + "/overview", key) if key else await read_json(OVERVIEW, None)
+                except HTTPException:
+                    if not key:
+                        raise
+                    body = await read_json(OVERVIEW, None)
+                for row in body.get("markets") or []:
+                    market = row.get("market") if isinstance(row, dict) else None
+                    if market not in HOST:
+                        continue
+                    figures = {name: row[name] for name in ("instruments", "contracts")
+                               if isinstance(row.get(name), int) and not isinstance(row.get(name), bool) and row[name] > 0}
+                    if "instruments" in figures:
+                        counts[market] = figures
+            except HTTPException:
+                pass
+            self.counts_cache = (time.monotonic() + (COUNTS_TTL if counts else COUNTS_RETRY), counts or cached)
+            return counts or cached
 
     async def access(self, key):
         async with self.access_lock:
@@ -394,6 +434,11 @@ def register(app, guard, json_object):
         markets = await feeds.access(key) if key else {}
         errors = {m: {"status": error.status_code, "message": error.detail} for m, error in feeds.errors.items()} if key else {}
         return {"markets": markets, "errors": errors} if errors else {"markets": markets}
+
+    @app.get("/api/depth/counts")
+    async def counts(request: Request):
+        guard(request, False)
+        return await feeds.counts(get_lse_api_key())
 
     @app.get("/api/market-account/feeds")
     async def settings(request: Request):

@@ -52,6 +52,7 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
   const app = Object.assign(new EventEmitter(), {
     isPackaged: false, getPath: () => dir, getVersion: () => '0.1.10', getAppPath: () => dir,
     commandLine: { appendSwitch() {} }, requestSingleInstanceLock: () => true,
+    setAppUserModelId(id) { t.appUserModelId = id; },   // Windows: the installer's appId, for notification banners
     whenReady: () => Promise.resolve(), quit() { t.quit++; app.emit('before-quit'); },
   });
   const electron = { app, BrowserWindow, Menu: {}, dialog: { showErrorBox: (a, b) => { t.errorBox = b; } },
@@ -87,6 +88,8 @@ async function boot({ displays = [D1], state = null, channel = 'demo' } = {}) {
 {
   const t = await boot();
   assert.equal(t.windows.length, 1);
+  // On Windows the shell names itself with the installer's appId before any window (the demo channel's here).
+  assert.equal(t.appUserModelId, 'com.londonstrategicedge.terminal.demo');
   const main = t.windows[0];
   assert.deepEqual(main.loads, ['http://127.0.0.1:7799/']);
   assert.equal(main.shown, true); assert.equal(main.lseId, 'main');

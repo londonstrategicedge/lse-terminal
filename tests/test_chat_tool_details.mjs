@@ -44,6 +44,14 @@ test("known live shape, six real sources and bounded compatibility payload", () 
   assert.equal(ui.result("web_search"," ".repeat(40001)),null);
   assert.equal(ui.input("web_search",{query:" test "}),"test");
   assert.equal(ui.input("describe_instrument","{\"symbol\":\"TEST\"}"),"TEST");
+  // London Strategic Edge's data server: the tool it ran and what it was asked for, however the model placed the parameters
+  assert.equal(ui.input("lse_data",{tool:"get_company",args:{symbol:"AAPL"}}),"get_company · AAPL");
+  assert.equal(ui.input("lse_data",{tool:"get_economic_calendar",country:"US"}),"get_economic_calendar · US");
+  assert.equal(ui.input("lse_data","{\"tool\":\"help\"}"),"help");
+  assert.equal(ui.input("lse_data",{}),"help");
+  assert.equal(ui.input("read_skill",{name:"/market-brief"}),"/market-brief");
+  assert.equal(ui.input("save_skill",{name:"yield-check",steps:"…"}),"/yield-check");
+  assert.equal(ui.input("list_skills",{}),"");
 });
 
 class Element {

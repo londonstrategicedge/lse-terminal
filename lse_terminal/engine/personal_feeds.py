@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from . import source_listing
 from .config import config_dir
 from lse_terminal.providers.personal.base import MarketError
 from lse_terminal.providers.personal.databento import Databento
@@ -181,14 +182,27 @@ def register(app, guard, json_body, registry):
     @app.get("/api/market-data/{vendor}/markets")
     async def markets(vendor:str,request:Request,refresh:bool=False):
         guard(request,False)
-        return {"items":await guarded(lookup(vendor).markets,refresh)}
+        return {"items":source_listing.describe(vendor,await guarded(lookup(vendor).markets,refresh))}
 
     @app.get("/api/market-data/{vendor}/symbols")
     async def symbols(vendor:str,request:Request,market:str=Query(min_length=1,max_length=128),
                       q:str=Query("",max_length=128),cursor:str=Query("",max_length=8192),
                       limit:int=Query(40,ge=1,le=100),refresh:bool=False):
         guard(request,False)
-        return await guarded(lookup(vendor).page,market,q.strip(),cursor,limit,refresh)
+        src=lookup(vendor)
+        term=q.strip()
+        # The vendor's own page first: it starts and refreshes its index and says what it is waiting for. Then our
+        # archive's names and photos on its rows (source_listing.py); and a search also finds a company by its
+        # name, over the dataset's own tickers, wherever that list is to hand.
+        page=await guarded(src.page,market,term,cursor,limit,refresh)
+        names=await asyncio.to_thread(src.symbols,market) if vendor=="databento" and not page.get("loading") else None
+        if names:
+            page={**page,"total":len(names)}
+            if term and source_listing.kind_of(market)==source_listing.STOCKS:
+                found=await asyncio.to_thread(source_listing.by_name,names,term,cursor,limit,2.5)
+                if found is not None:
+                    page={**page,**found}
+        return await asyncio.to_thread(source_listing.dress,vendor,market,page,2.5)
 
     @app.get("/api/market-data/{vendor}/levels")
     async def levels(vendor:str,market:str,request:Request):

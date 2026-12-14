@@ -29,6 +29,7 @@ import { ChartDrawingOverlay, type Drawing, type DrawingTool } from '@/component
 import DrawingToolsPanel from '@/components/chart/sidebar/DrawingToolsPanel';
 import { CLEARED_INDICATOR_CONFIG, DEFAULT_INDICATOR_CONFIG, type IndicatorConfig } from '@/components/chart/IndicatorSettings';
 import { getDefaultColors, type Candle, type ChartType } from '@/components/chart/core/types';
+import { chartInks } from '@/components/chart/renderers/chartInk';
 import { useThemeIdentity } from '@/hooks/useTheme';
 // Retain the terminal charts' established ECharts 5 layout and palette.
 import 'echarts/theme/v5.js';
@@ -190,14 +191,61 @@ function useTerminalChartDefaults() {
     if (theme === 'dark' || theme === 'light' || typeof document === 'undefined') return base;
     const style = getComputedStyle(document.documentElement);
     const chartColor = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
-    return {
+    // A palette names its chart's background; what the chart writes with follows that background (chartInk.ts).
+    return chartInks({
       ...base,
       background: chartColor('--terminal-chart-bg', base.background),
       grid: chartColor('--terminal-chart-grid', base.grid),
       axisLabel: chartColor('--terminal-chart-axis', base.axisLabel),
       axisLine: chartColor('--terminal-chart-divider', base.axisLine),
-    };
+    });
   }, [theme]);
+}
+
+// The colours of a Terminal chart, for every chart the page draws: the main chart, the panes of a multi-chart layout
+// (TerminalMultiGrid is handed these by TerminalChart) and PaneChart below.
+// Candle/background/grid colours come from the user's saved chart settings
+// (the Appearance panel edits them); without this the colors prop is static
+// and Appearance edits repaint nothing. Two regimes, switched by
+// hasSavedAppearance (NOT by comparing values to defaults; the old
+// value-equals-default heuristic silently ignored any setting matching the
+// site's light palette, which mangled a saved white-background/gray-grid
+// theme into dark-with-wrong-grid):
+//   - user has saved appearance: apply the saved settings VERBATIM.
+//   - fresh profile, nothing saved: the active terminal palette.
+// What the chart WRITES with is not a saved setting, and it is not the app theme's either: the saved background
+// is the user's (white by default) whatever the app's theme, so a white chart in the dark app wrote its prices,
+// its legend and "v.23" white on white, and a black one in the light app black on black. chartInks works the text
+// colour out from the background the chart really has; it keeps a saved axis-label colour while that can be read,
+// and gives a wick that cannot be told from the background its candle's body colour (the saved wicks and
+// borders are black by default, so on a black background a candle was a body with no wick).
+function useTerminalChartColors() {
+  const chartSettings = useChartSettings();
+  const hasSavedAppearance = useHasSavedAppearance();
+  const base = useTerminalChartDefaults();
+  return useMemo(() => {
+    const c = chartSettings?.candles;
+    const ch = chartSettings?.chart;
+    if (!hasSavedAppearance || !c || !ch) return base;
+    return chartInks({
+      ...base,
+      background: ch.backgroundColor,
+      backgroundOpacity: ch.backgroundOpacity,
+      grid: ch.gridColor,
+      gridOpacity: ch.gridOpacity,
+      axisLabel: ch.axisLabelColor,
+      axisLine: ch.axisLineColor,
+      crosshair: ch.crosshairColor,
+      priceTickerBullish: ch.priceTickerBullish,
+      priceTickerBearish: ch.priceTickerBearish,
+      bullish: c.bodyBullish,
+      bearish: c.bodyBearish,
+      bullishBorder: c.bordersBullish,
+      bearishBorder: c.bordersBearish,
+      bullishWick: c.wickBullish,
+      bearishWick: c.wickBearish,
+    });
+  }, [base, chartSettings, hasSavedAppearance]);
 }
 
 function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'candlestick', trades = [], engineIndicators, pineScripts, selectedPineId, indicatorPatch = null, quote = null, positions = [], onPositionModify, onPositionClose, autoSelectPositionId = null, depthMap = false }: TerminalChartProps) {
@@ -502,41 +550,8 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
   }, [withEngineOnly, pineScripts]);
   const withEngineIndicators = usePineIndicators(withPineScripts as any, candles, symbol, timeframe) as IndicatorConfig;
 
-  // Candle/background/grid colours come from the user's saved chart settings
-  // (the Appearance panel edits them); without this the colors prop is static
-  // and Appearance edits repaint nothing. Two regimes, switched by
-  // hasSavedAppearance (NOT by comparing values to defaults; the old
-  // value-equals-default heuristic silently ignored any setting matching the
-  // site's light palette, which mangled a saved white-background/gray-grid
-  // theme into dark-with-wrong-grid):
-  //   - user has saved appearance: apply the saved settings VERBATIM.
-  //   - fresh profile, nothing saved: the active terminal palette.
   const chartSettings = useChartSettings();
-  const hasSavedAppearance = useHasSavedAppearance();
-  const base = useTerminalChartDefaults();
-  const colors = useMemo(() => {
-    const c = chartSettings?.candles;
-    const ch = chartSettings?.chart;
-    if (!hasSavedAppearance || !c || !ch) return base;
-    return {
-      ...base,
-      background: ch.backgroundColor,
-      backgroundOpacity: ch.backgroundOpacity,
-      grid: ch.gridColor,
-      gridOpacity: ch.gridOpacity,
-      axisLabel: ch.axisLabelColor,
-      axisLine: ch.axisLineColor,
-      crosshair: ch.crosshairColor,
-      priceTickerBullish: ch.priceTickerBullish,
-      priceTickerBearish: ch.priceTickerBearish,
-      bullish: c.bodyBullish,
-      bearish: c.bodyBearish,
-      bullishBorder: c.bordersBullish,
-      bearishBorder: c.bordersBearish,
-      bullishWick: c.wickBullish,
-      bearishWick: c.wickBearish,
-    };
-  }, [base, chartSettings, hasSavedAppearance]);
+  const colors = useTerminalChartColors();
   // The settings panel's Timezone pick (data.timezone, default "local") must
   // be passed to ProChart explicitly: the prop's own default is 'UTC', so
   // omitting it pinned every axis/crosshair/badge time to raw UTC and made
@@ -1125,6 +1140,9 @@ function TerminalChart({ provider, symbol, timeframe, candles, chartType = 'cand
 // Each secondary pane is a self-contained light chart: ProChart only, no
 // drawing rail/overlay (drawings stay a primary-pane feature), own root and
 // props. The shell owns the grid, symbols and data; this is just the renderer.
+// NOT what draws a multi-chart layout today: the page mounts no pane through window.LSEChartPanes; the Layout
+// menu's grids are TerminalMultiGrid inside TerminalChart, with the main chart's colours. Kept for a shell that
+// lays its own grid; it takes the same colours as the main chart (a saved appearance, or the palette).
 function PaneChart({ symbol, timeframe, candles, quote, provider }: {
   symbol: string; timeframe: string; candles: Candle[];
   quote?: { bid: number; ask: number } | null;
@@ -1132,7 +1150,7 @@ function PaneChart({ symbol, timeframe, candles, quote, provider }: {
   provider?: string | null;
 }) {
   const chartSettings = useChartSettings();
-  const colors = useTerminalChartDefaults();
+  const colors = useTerminalChartColors();
   if (!symbol || !candles.length) {
     return <div className="h-full w-full" />;
   }

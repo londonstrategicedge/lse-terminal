@@ -7,10 +7,12 @@ from decimal import Decimal
 import errno
 from functools import partial
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -63,6 +65,14 @@ DB_RECORDS = {
 
 MAX_ROWS = 10_000_000
 PAGE_SIZE = 5000
+# One Databento request waits seconds before its first byte, whatever it holds (measured 2026-12-08: 2.3 to 4.6 s,
+# and the two metadata calls made before it 0.2 to 5 s more), so a selection the plan includes is asked whole.
+# This engine's own import, before and after, with a real key: 90 days of one-minute candles in thirteen
+# seven-day windows 97.1 s, whole 8.9 s; a year of hourly candles in fifty-three windows 324.7 s, whole 11.8 s;
+# the saved files equal byte for byte. Only a selection the vendor counts above this many records is divided,
+# into windows of whole UTC days of about this many each. (The transfer is compressed either way: the HTTP
+# client asks for it.)
+DB_PAGE_RECORDS = 5_000_000
 MASSIVE_PRICE_PAGE_SIZE = 50_000
 MASSIVE_EMPTY_PAGES = 8
 MASSIVE_RATE_RETRIES = 3
@@ -495,6 +505,29 @@ def _db_params(spec, start, end):
     return params
 
 
+def _db_windows(start, end, expected, approved):
+    """The windows a selection is asked in, in time order: one, unless the vendor counts more than a window holds."""
+    if approved > 0:
+        return [(start, end)]        # a paid approval is for one vendor request
+    if expected is None:             # no exact count for these times: the windows of before
+        days = 7
+    elif expected <= DB_PAGE_RECORDS:
+        return [(start, end)]
+    else:
+        parts = -(-expected // DB_PAGE_RECORDS)
+        days = max(1, math.ceil((end - start) / timedelta(days=1) / parts))
+    windows, cursor = [], start
+    while cursor < end:
+        if expected is None:
+            stop = cursor + timedelta(days=days)
+        else:                        # cut at UTC midnights, where the vendor's count of a window is exact
+            stop = cursor.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=days)
+        stop = min(end, stop)
+        windows.append((cursor, stop))
+        cursor = stop
+    return windows
+
+
 def _db_lines(response):
     pending = b""
     for chunk in response.iter_bytes():
@@ -569,12 +602,11 @@ def _databento(source, spec):
     if expected == 0:
         return
     count = 0
-    # A paid authorization refers to one vendor request. Included selections
-    # may use smaller windows, each independently confirmed to cost zero.
-    cursor = start
+    # A paid authorization refers to one vendor request. An included selection
+    # is asked whole too, unless it is larger than a window holds; each window
+    # is then independently confirmed to cost zero.
     checked_full = False
-    while cursor < end:
-        page_end = end if approved > 0 else min(end, cursor + timedelta(days=7))
+    for cursor, page_end in _db_windows(start, end, expected, approved):
         _check_current(source, spec)
         params = _db_params(spec, cursor, page_end)
         size = expected if params == full else (
@@ -603,7 +635,8 @@ def _databento(source, spec):
                 ):
                     raise ImportProblem("Databento did not frame the archive for a verifiable transfer.", 502)
                 for line in _db_lines(response):
-                    _check_current(source, spec)
+                    if not page_count & 255:
+                        _check_current(source, spec)
                     page_count += 1
                     if size is not None and page_count > size:
                         raise ImportProblem("Databento returned more records than confirmed.", 502)
@@ -611,7 +644,6 @@ def _databento(source, spec):
             if size is not None and page_count != size:
                 raise ImportProblem("Databento's archive record count did not match. Nothing was saved.", 502)
             count += page_count
-        cursor = page_end
     if expected is not None and count != expected:
         raise ImportProblem("Databento's complete record count did not match. Nothing was saved.", 502)
 
@@ -705,6 +737,18 @@ def _iso_ns(stamp):
     return datetime.fromtimestamp(sec, UTC).strftime("%Y-%m-%dT%H:%M:%S") + f".{ns:09d}Z"
 
 
+def _stamp_text():
+    """`_iso_ns`, remembering the second it last wrote: an archive's records come many to the second."""
+    last = [None, ""]
+
+    def text(stamp):
+        sec, ns = divmod(stamp, NANO)
+        if sec != last[0]:
+            last[:] = sec, datetime.fromtimestamp(sec, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        return f"{last[1]}.{ns:09d}Z"
+    return text
+
+
 def _flatten(row):
     fields = {}
     for key, value in row.items():
@@ -745,16 +789,23 @@ def _write_download(source, spec, job, stage):
     with closing(rows), ExitStack() as files:
         output = files.enter_context(stage.open("w", encoding="utf-8", newline=""))
         writer = csv.writer(output)
-        filing_order = None
+        filing_order = journal = body = body_writer = None
+        ragged = False
+        stamp_text = _stamp_text()
         if candle:
             writer.writerow(["ts", "open", "high", "low", "close", "volume"])
-        else:
+        elif source.name == "massive" and spec["product"] in FINANCIAL_STATEMENTS:
             journal = files.enter_context(tempfile.TemporaryFile(dir=stage.parent, mode="w+t", encoding="utf-8"))
-            if source.name == "massive" and spec["product"] in FINANCIAL_STATEMENTS:
-                # The vendor sorts by reporting period. Keep a disk index to emit even
-                # restated reports in filing-date order without collecting row offsets in RAM.
-                filing_order = files.enter_context(closing(sqlite3.connect(stage.parent / "filings.db")))
-                filing_order.execute("CREATE TABLE filings (stamp INTEGER, pos INTEGER, PRIMARY KEY (stamp, pos)) WITHOUT ROWID")
+            # The vendor sorts by reporting period. Keep a disk index to emit even
+            # restated reports in filing-date order without collecting row offsets in RAM.
+            filing_order = files.enter_context(closing(sqlite3.connect(stage.parent / "filings.db")))
+            filing_order.execute("CREATE TABLE filings (stamp INTEGER, pos INTEGER, PRIMARY KEY (stamp, pos)) WITHOUT ROWID")
+        else:
+            # The header is known only at the end (a late record may bring a field), so the rows are written
+            # once, as CSV, into a file of their own and put under the header afterwards. Writing each row as
+            # JSON first and as CSV after, as before 2026-12-08, took twice as long: 44,000 records a second.
+            body = files.enter_context(tempfile.TemporaryFile(dir=stage.parent, mode="w+t", encoding="utf-8", newline=""))
+            body_writer = csv.writer(body)
         for count, (stamp, row) in enumerate(rows, 1):
             _check_row_count(count)
             if candle:
@@ -763,17 +814,23 @@ def _write_download(source, spec, job, stage):
                 writer.writerow(_candle(source, stamp, row, spec))
             else:
                 fields = _flatten(row)
-                fields["time"] = _iso_ns(stamp)
+                fields["time"] = stamp_text(stamp)
                 if not fields.keys() <= columns.keys():
                     columns.update(dict.fromkeys(fields))
                     if len(columns) > 512:
                         raise ImportProblem("This archive has too many columns.", 502)
-                if filing_order is not None:
-                    filing_order.execute("INSERT INTO filings VALUES (?, ?)", (stamp, journal.tell()))
+                    ragged = ragged or count > 1
                 # Columns only grow at the end. Positional rows avoid repeating the
                 # same field names millions of times and preserve late optional fields.
                 values = [fields.get(key) for key in columns]
-                journal.write(json.dumps(values, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
+                if body_writer is not None:
+                    for value in values:
+                        if type(value) is float and not math.isfinite(value):
+                            raise ValueError("a number that is not finite")
+                    body_writer.writerow(values)
+                else:
+                    filing_order.execute("INSERT INTO filings VALUES (?, ?)", (stamp, journal.tell()))
+                    journal.write(json.dumps(values, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
             first = stamp if first is None else min(first, stamp)
             last = stamp if last is None else max(last, stamp)
             if count == 1 or count % 500 == 0:
@@ -785,14 +842,25 @@ def _write_download(source, spec, job, stage):
             job.update(status="importing", detail=f"Writing {count:,} records to CSV")
             spec["columns"] = list(columns)
             writer.writerow(columns)
-            journal.seek(0)
-            lines = journal if filing_order is None else _filing_lines(journal, filing_order)
-            for index, line in enumerate(lines):
-                if index % 4096 == 0:
-                    _check_current(source, spec)
-                values = json.loads(line)
-                values.extend([None] * (len(columns) - len(values)))
-                writer.writerow(values)
+            if body is not None and not ragged:
+                _check_current(source, spec)
+                body.seek(0)
+                shutil.copyfileobj(body, output, 1 << 20)       # every row already has every column
+            elif body is not None:
+                body.seek(0)
+                for index, values in enumerate(csv.reader(body)):
+                    if index % 4096 == 0:
+                        _check_current(source, spec)
+                    values.extend([None] * (len(columns) - len(values)))
+                    writer.writerow(values)
+            else:
+                journal.seek(0)
+                for index, line in enumerate(_filing_lines(journal, filing_order)):
+                    if index % 4096 == 0:
+                        _check_current(source, spec)
+                    values = json.loads(line)
+                    values.extend([None] * (len(columns) - len(values)))
+                    writer.writerow(values)
         output.flush()
         os.fsync(output.fileno())
     return count, datetime.fromtimestamp(first // NANO, UTC), datetime.fromtimestamp(last // NANO, UTC)
