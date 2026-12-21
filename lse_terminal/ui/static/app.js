@@ -6669,10 +6669,11 @@ function personalEffortChoices(profile) {
     levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
     title = "OpenRouter forwards reasoning effort to the selected model; available tiers depend on that model.";
   } else if (provider === "anthropic") {
-    levels = /claude-(?:opus|sonnet|haiku|fable|mythos)-(?:3-[7-9]|4-[0-9]|5-[0-9]|6-[0-9])|claude-(?:3-7|3-8|3-9|4-[0-9]|5-[0-9]|6-[0-9])/.test(model)
-      ? PERSONAL_EFFORTS.slice() : [];
+    const supported = /claude-(?:opus|sonnet|haiku|fable|mythos)-(?:3-[7-9]|4-[0-9]|5-[0-9]|6-[0-9])|claude-(?:3-7|3-8|3-9|4-[0-9]|5-[0-9]|6-[0-9])/.test(model);
+    levels = supported ? PERSONAL_EFFORTS.slice() : [];
+    if (/claude-(?:opus|sonnet)-(?:4-6)/.test(model)) levels = levels.filter(level => level !== "xhigh");
     title = levels.length
-      ? "Claude effort; modern models use adaptive thinking, while older supported models use a bounded thinking budget."
+      ? "Claude effort; Minimal maps to low. Claude 4.6 supports max but not xhigh; newer models support both."
       : "This Claude model does not expose a supported effort control; provider default is used.";
   } else if (provider === "openai" || provider === "azure") {
     if (/(?:^|\/)o[134](?:[-./]|$)/.test(model)) {
