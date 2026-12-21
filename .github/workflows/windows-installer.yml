@@ -1,0 +1,62 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex-byok-workspace-parity
+    paths:
+      - ".github/workflows/windows-installer.yml"
+      - "desktop/**"
+      - "lse_terminal/**"
+      - "brueconnect/**"
+      - "pyproject.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows NSIS installer
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          architecture: x64
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install the frozen engine build environment
+        shell: pwsh
+        run: |
+          python -m venv .venv-win
+          $Python = (Resolve-Path .\.venv-win\Scripts\python.exe).Path
+          & $Python -m pip install --upgrade "pip==26.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Python -m pip install -e .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Python -m pip install -r desktop\windows-freeze-requirements.txt "pyinstaller==6.21.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build unsigned test installer
+        shell: pwsh
+        run: .\desktop\build-win.ps1 -Python .\.venv-win\Scripts\python.exe -AllowUnsigned
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: lse-terminal-windows-installer-0.1.14-unsigned
+          path: desktop/dist/LSE Terminal Beta Setup 0.1.14.exe
+          if-no-files-found: error
+          retention-days: 14
