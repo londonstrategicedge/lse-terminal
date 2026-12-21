@@ -11227,8 +11227,10 @@ function setupAiPanel(hosted) {
       // The Terminal's own tools take what the person did not say from the view the engine was last told of
       // (a download with no instrument named is the chart's): tell it this view, as a CLI agent's turn does.
       if (!user.chartIntent) await Promise.race([pushWorkspace(), new Promise(r => setTimeout(r, 800))]);
-      const context = managed && !user.chartIntent ? aiContext()
-        : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + "." + (user.chartIntent ? "" : " Now: " + aiNowLine() + ".");
+      // All providers receive the same sanitised live terminal context. Chart turns
+      // remain specialised and omit unrelated screen state.
+      const context = !user.chartIntent ? aiContext()
+        : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + ".";
       if (!active()) {
         if (managed && accountRevision !== TerminalModels.state.account_revision && ai.agent === id && !input.value) input.value = text;
         return;
@@ -11249,7 +11251,7 @@ function setupAiPanel(hosted) {
           // First, so that the 8,000 characters the service reads never cut it: the open Level 3 book's replay,
           // when the message is about the book (exchangeBooks.sessionBrief).
           context:toolRequest ? toolInstruction + context : (user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance && !stance.skill ? "\nRequested analysis style: " + stance.brief : ""),
-          task:user.chartIntent ? "chart" : toolRequest ? "chat" : managed ? (stance?.skill && stance.task || s.ideTask || "auto") : undefined,
+          task:user.chartIntent ? "chart" : toolRequest ? "chat" : (stance?.skill && stance.task || s.ideTask || "auto"),
           dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
