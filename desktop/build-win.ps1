@@ -6,6 +6,12 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Desk = Join-Path $Root "desktop"
 $env:PYTHONPATH = (Join-Path $Desk "vendor\lse_data_0_14") + [IO.Path]::PathSeparator + $Root + [IO.Path]::PathSeparator + $Desk
+# Python 3.11 still ships distutils. PyInstaller inspects setuptools in an isolated
+# child after distutils.core may already be imported; keep setuptools on stdlib
+# distutils rather than letting _distutils_hack assert on the already-loaded module.
+$env:SETUPTOOLS_USE_DISTUTILS = "stdlib"
+& $Python -c "import distutils.core; import setuptools; print('Setuptools/distutils preflight:', setuptools.__version__)"
+if ($LASTEXITCODE -ne 0) { throw "Setuptools/stdlib distutils preflight failed" }
 if ($BuildDependencies) { $env:PYTHONPATH += [IO.Path]::PathSeparator + ($BuildDependencies -join [IO.Path]::PathSeparator) }
 Set-Location $Root
 & $Python (Join-Path $Desk "release_build_guard.py")
