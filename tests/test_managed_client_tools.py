@@ -145,6 +145,8 @@ def test_the_declared_tools_are_the_engines_own_menu():
         assert models.client_call(other.rstrip(b"\n")) is None
     # BYOK exposes the full local capability menu, not the hosted relay subset.
     names = [spec["function"]["name"] for spec in models.read_specs()]
+    from lse_terminal.engine.approve_bridge import CAPABILITY_TOOLS
+    assert set(models.PERSONAL_TOOLS) == {tool["name"] for tool in CAPABILITY_TOOLS}
     assert set(names) == set(models.PERSONAL_TOOLS)
     assert {"run_python", "write_workspace_file", "run_backtest", "run_walkforward",
             "run_montecarlo", "read_workspace_file", "list_workspace", "lse_data"} <= set(names)
