@@ -680,9 +680,9 @@ def read_specs():
     hosted service's eight-tool client contract. Schemas and dispatch are
     shared with the native local agent bridge.
     """
+    tools = lse_mcp.menu(CAPABILITY_TOOLS)
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-            "parameters": t["inputSchema"]}} for t in lse_mcp.menu(CAPABILITY_TOOLS)
-            if t["name"] in PERSONAL_TOOLS]
+            "parameters": t["inputSchema"]}} for t in tools if t["name"] in PERSONAL_TOOLS]
 
 
 def stored_profile(profile_id):
@@ -882,14 +882,17 @@ def register(app, guard, json_object, run_tool, registry):
         # A custom endpoint receives messages and explicitly advertised financial tools only.
         messages = [{"role": m["role"], "content": m["content"]} for m in messages]
         def execute(name, args):
-            # Provider-billed inference; engine-local operations still use the
-            # same dispatcher and personal permission door as Codex/Claude.
+            # BYOK inference is provider-billed. Every local operation still
+            # runs through the common engine dispatcher, with the personal
+            # door set for Toolbox/terminal approval handling.
             def dispatch():
-                DOOR.set("personal")
+                door_token = DOOR.set("personal")
+                call_token = CALL.set("byok")
                 try:
                     return run_tool(request, name, args)
                 finally:
-                    DOOR.set("")
+                    CALL.reset(call_token)
+                    DOOR.reset(door_token)
             return dispatch()
         task = body.get("task")
         turn = personal_turn(profile, messages, context[:8000], read_specs(), execute,
