@@ -587,7 +587,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
     receipts, authored_reply = [], []
     try:
         async with client(180) as http:
-            for step in range(8):
+            for step in range(24):
                 payload = {"model": profile["model"], "messages": conversation, "stream": True}
                 if tools:
                     payload["tools"] = tools
@@ -614,7 +614,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         finish = choice.get("finish_reason") or finish
                         for item in delta.get("tool_calls") or []:
                             idx = item["index"]
-                            if not isinstance(idx, int) or not 0 <= idx < 8:
+                            if not isinstance(idx, int) or not 0 <= idx < 16:
                                 raise ValueError
                             call = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                             call["id"] += item.get("id") or ""
@@ -640,7 +640,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                     history = [{"role": "assistant", "content": "".join(authored_reply)}] if authoring and authored_reply else []
                     yield event("done", model=profile["model"], **({"messages": history} if history else {}))
                     return
-                if finish != "tool_calls" or step == 7:
+                if finish != "tool_calls" or step == 23:
                     raise ValueError
                 ordered = [calls[i] for i in sorted(calls)]
                 conversation.append({"role": "assistant", "content": "".join(words) or None, "tool_calls": ordered,
@@ -882,17 +882,15 @@ def register(app, guard, json_object, run_tool, registry):
         # A custom endpoint receives messages and explicitly advertised financial tools only.
         messages = [{"role": m["role"], "content": m["content"]} for m in messages]
         def execute(name, args):
-            DOOR.set("personal")        # this call's own context (run in a thread of its own)
-            if name in READ_TOOLS or name in ACT_TOOLS:
-                return run_tool(request, name, args)
-            strategy, provider = args.get("strategy"), args.get("provider")
-            if name != "backtest_strategy" or strategy not in STRATEGIES or provider not in ("demo", "userdata"):
-                return {"error": "Unknown strategy or data source."}
-            symbol, tf = str(args.get("symbol", "")), str(args.get("timeframe", ""))
-            candles = registry.get(provider).candles(symbol, tf, limit=5000)
-            run = registry.engine("python").run(STRATEGIES[strategy], candles, symbol, tf)
-            return {"strategy": strategy, "source": provider, "symbol": symbol, "timeframe": tf,
-                    "bars": len(candles), "trades": len(run.trades), "net_profit": run.net_profit}
+            # BYOK inference is provider-billed, but all local operations use
+            # the same dispatcher and server-side permission policy as Codex.
+            def dispatch():
+                DOOR.set("personal")
+                try:
+                    return run_tool(request, name, args)
+                finally:
+                    DOOR.set("")
+            return dispatch()
         task = body.get("task")
         turn = personal_turn(profile, messages, context[:8000], read_specs(), execute,
                              chart=task == "chart", authoring=authoring_requested(messages, task))
