@@ -498,6 +498,9 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("openai", "gpt-5.6", "max")["reasoning_effort"] == "xhigh"
     assert "reasoning_effort" not in request("openai", "gpt-4.1", "high")
 
+    # Older reasoning models use a manually budgeted thinking block.
+    legacy_claude = request("anthropic", "claude-haiku-4-5-20251001", "high")
+    assert legacy_claude["thinking"] == {"type": "enabled", "budget_tokens": 4096}
     # Claude's current API uses adaptive thinking plus output_config.effort.
     claude = request("anthropic", "claude-opus-5.5", "max")
     assert claude["thinking"] == {"type": "adaptive"}
@@ -506,6 +509,7 @@ def test_byok_provider_specific_thinking_effort_payloads():
 
     # Gemini maps Minimal to its documented non-thinking "none" value.
     assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
+    assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "none"
     assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
     assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "xhigh"
 
