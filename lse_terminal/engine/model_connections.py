@@ -571,7 +571,7 @@ async def verify_profile(profile):
         raise HTTPException(502, "The provider could not complete the connection test. Check the endpoint and model.") from None
 
 
-async def personal_turn(profile, messages, context, specs, execute, *, chart=False, authoring=False):
+async def personal_turn(profile, messages, context, specs, execute, *, chart=False, authoring=False, effort=None):
     tools = specs if profile["tools"] and not chart else []
     names = {s["function"]["name"] for s in tools}
     prompt = ("Prepare the requested Markets chart using the terminal chart format in the current view. "
@@ -588,6 +588,8 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
         async with client(180) as http:
             for step in range(24):
                 payload = {"model": profile["model"], "messages": conversation, "stream": True}
+                if effort in {"minimal", "low", "medium", "high", "xhigh", "max"}:
+                    payload["effort"] = effort
                 if tools:
                     payload["tools"] = tools
                 calls, words, reasoning, finish = {}, [], [], None
@@ -893,6 +895,10 @@ def register(app, guard, json_object, run_tool, registry):
                     DOOR.reset(door_token)
             return dispatch()
         task = body.get("task")
+        effort = body.get("effort")
+        if effort not in (None, "", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise HTTPException(400, "Choose a supported thinking level.")
         turn = personal_turn(profile, messages, context[:8000], read_specs(), execute,
-                             chart=task == "chart", authoring=authoring_requested(messages, task))
+                             chart=task == "chart", authoring=authoring_requested(messages, task),
+                             effort=effort)
         return StreamingResponse(turn, media_type="text/event-stream")
