@@ -196,3 +196,7 @@ notebooks, dashboards and assistant chats.
 ## Licence
 
 MIT.
+
+## Build the desktop installer
+
+Windows installer build instructions, including the unsigned test build and signed production requirements, are in [desktop/BUILDING.md](desktop/BUILDING.md). The Windows installer workflow also uploads a test installer artifact for the feature branch.
