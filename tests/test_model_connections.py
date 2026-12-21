@@ -553,3 +553,28 @@ def test_byok_provider_specific_thinking_effort_payloads():
         {"model": "deepseek-v4.1-flash", "messages": [], "stream": True},
     )[2]
     assert "reasoning_effort" not in default and "thinking" not in default
+
+
+def test_personal_turn_passes_selected_effort_to_provider(monkeypatch):
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        choice = {"delta": {"content": "Backtest plan ready"}, "finish_reason": "stop"}
+        return httpx.Response(200, text="data: " + json.dumps({"choices": [choice]}) + "\\n\\ndata: [DONE]\\n\\n")
+
+    monkeypatch.setattr(models, "client", lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(upstream)))
+    profile = {"preset": "deepseek", "tools": False, "secret": "fixture",
+               "base": "https://api.deepseek.com", "model": "deepseek-v4-flash"}
+
+    async def events():
+        turn = models.personal_turn(profile, [{"role": "user", "content": "Build a backtest"}],
+                                    "", [], None, effort="max")
+        return [json.loads(frame[6:]) async for frame in turn]
+
+    reply = asyncio.run(events())
+    assert reply[-1]["type"] == "done"
+    assert sent[0]["thinking"] == {"type": "enabled"}
+    assert sent[0]["reasoning_effort"] == "max"
+    assert "effort" not in sent[0]
