@@ -37,13 +37,7 @@ READ_TOOLS = {"list_datasets", "get_candles", "get_economics", "read_guide", "ge
 # Personal inference is not restricted by the hosted relay's eight-tool limit. BYOK uses
 # the full native local capability menu; dispatch, consent and data restrictions remain engine-side.
 ACT_TOOLS = {"import_lse_data", "save_skill", "my_tools", "terminal"}
-PERSONAL_TOOLS = ("run_backtest", "get_fills", "get_positions", "get_candles", "list_datasets",
-                  "run_montecarlo", "run_walkforward", "get_economics", "import_lse_data",
-                  "list_ml_models", "generate_ml_blueprint", "build_ml_dataset", "run_ml_blueprint",
-                  "get_ml_job", "open_in_app", "list_research", "read_research_paper", "read_guide",
-                  "web_search", "fetch_url", "browse", "run_python", "remember", "recall",
-                  "list_workspace", "read_workspace_file", "write_workspace_file", "lse_data",
-                  "list_skills", "read_skill", "save_skill", "my_tools", "terminal")
+PERSONAL_TOOLS = tuple(tool["name"] for tool in CAPABILITY_TOOLS)
 # The Terminal's own tools an LSE-credit model may call. The service's tools run on its box; these run here, and
 # the engine posts what they answered back into the turn that asked (stream_ide). The service takes eight: these
 # are all eight (terminal is declared only while it has an action), so a later tool lives inside my_tools or terminal.
@@ -64,7 +58,12 @@ LOCAL_PROMPT = ("You are the research assistant in LSE Terminal. Use the tools f
                 "was saved: do not ask them to confirm and do not send them to a form. For a price, a company's "
                 "figures, earnings, the economic calendar or a yield, read it with lse_data. The person's saved "
                 "skills are in list_skills: when a request matches one, read_skill and follow it; when they ask "
-                "you to remember how to do something, save_skill.")
+                "you to remember how to do something, save_skill. Inspect the local strategy workspace with "
+                "list_workspace and read_workspace_file. Use list_datasets to discover MY DATA files; get_candles "
+                "with provider='userdata' reads local OHLCV bars. For arbitrary pandas/numpy analysis, use "
+                "run_python: its working directory is the strategy workspace and MY DATA files are under "
+                "LSE_TERMINAL_DATA_DIR (combine that directory with the dataset's file name). Workspace writes "
+                "and local code execution require the Terminal's Allow/Deny card; a missing approval is not consent.")
 
 
 @dataclass(frozen=True)
@@ -573,7 +572,7 @@ async def verify_profile(profile):
 
 
 async def personal_turn(profile, messages, context, specs, execute, *, chart=False, authoring=False):
-    tools = specs + [BACKTEST] if profile["tools"] and not chart else []
+    tools = specs if profile["tools"] and not chart else []
     names = {s["function"]["name"] for s in tools}
     prompt = ("Prepare the requested Markets chart using the terminal chart format in the current view. "
               "Return a fenced lse-chart JSON block and one complete study per code block. Use Pine by default; for an explicit Python chart request follow the provided Python chart interface. "
@@ -614,7 +613,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         finish = choice.get("finish_reason") or finish
                         for item in delta.get("tool_calls") or []:
                             idx = item["index"]
-                            if not isinstance(idx, int) or not 0 <= idx < 16:
+                            if not isinstance(idx, int) or not 0 <= idx < 64:
                                 raise ValueError
                             call = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                             call["id"] += item.get("id") or ""
@@ -655,6 +654,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         raise ValueError
                     # The call and its answer ride on the card's events, as a hosted turn's do (ToolCards, toolbox.js).
                     yield event("tool", id=c["id"], name=name, **({"args": args} if card_value(args) is not None else {}))
+                    call_token = CALL.set(str(c["id"])[:80])
                     try:
                         result = await asyncio.to_thread(execute, name, args)
                         ok = not isinstance(result, dict) or "error" not in result
@@ -662,11 +662,11 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         result, ok = {"error": str(exc.detail)[:500]}, False
                     except Exception:
                         result, ok = {"error": "The terminal could not complete this tool call."}, False
+                    finally:
+                        CALL.reset(call_token)
                     content = result if isinstance(result, str) else json.dumps(result, default=str)
                     yield event("tool_result", id=c["id"], name=name, ok=ok, result=content[:CARD_CHARS])
-                    if name == "backtest_strategy" and ok:
-                        yield event("backtest", id=c["id"], result=result)
-                    conversation.append({"role": "tool", "tool_call_id": c["id"], "content": content[:20000]})
+                    conversation.append({"role": "tool", "tool_call_id": c["id"], "content": content[:CLIENT_RESULT_CHARS]})
     except HTTPException as exc:
         yield event("error", message=str(exc.detail))
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
@@ -887,11 +887,9 @@ def register(app, guard, json_object, run_tool, registry):
             # door set for Toolbox/terminal approval handling.
             def dispatch():
                 door_token = DOOR.set("personal")
-                call_token = CALL.set("byok")
                 try:
                     return run_tool(request, name, args)
                 finally:
-                    CALL.reset(call_token)
                     DOOR.reset(door_token)
             return dispatch()
         task = body.get("task")
