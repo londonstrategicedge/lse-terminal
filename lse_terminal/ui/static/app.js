@@ -10716,7 +10716,19 @@ function setupAiPanel(hosted) {
     const toolRows = () => (state.hosted ? [] : globalThis.ToolboxTools?.slashRows() || []);
     // What the person made comes first, their skills and tools, then the chat's own commands
     if (TerminalModels.api(ai.agent)) {
-      return skillRows().concat(toolRows(), [
+      const personal = TerminalModels.profile(ai.agent);
+      if (personal && ai.menu.view === "effort") {
+        const choices = ["default", ...personalEffortChoices(personal).levels];
+        return [{ header: "Thinking effort" }].concat(choices.map((e) => ({
+          id: "effort:" + e,
+          label: e === "default" ? "Provider default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1),
+          check: (s.effort || "default") === e,
+        })));
+      }
+      return skillRows().concat(toolRows(), personal ? [
+        { header: "Model" },
+        { id: "effort", label: "Thinking effort", desc: "Provider-native effort for this model" },
+      ] : [], [
         { header: "Panel" },
         { id: "usage", label: "Billing", desc: "credit balance or provider billing" },
         { id: "clear", label: "Clear conversation" },
