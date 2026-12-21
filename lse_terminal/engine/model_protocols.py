@@ -1,5 +1,192 @@
 """Translate personal model requests and streams at the provider boundary."""
 import json
+import re
+
+
+_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
+
+
+def _provider_effort(payload, preset):
+    """Translate the UI's effort scale into the selected provider's native API fields.
+
+    Provider APIs do not share one scale. Where a model offers fewer tiers, map
+    adjacent UI levels to the nearest supported level rather than sending an
+    unsupported value. An empty/default selection leaves provider defaults intact.
+    """
+    body = dict(payload)
+    effort = body.pop("effort", None)
+    if effort not in _EFFORTS:
+        return body
+    model = str(body.get("model") or "").lower()
+
+    if preset == "anthropic":
+        version = re.search(r"claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)[.-](\d+)", model)
+        if not version:
+            version = re.search(r"claude-(\d+)-(\d+)-", model)
+        if version:
+            major, minor = map(int, version.groups())
+            if major >= 5 or (major == 4 and minor >= 6):
+                # Adaptive thinking is the current Claude API control surface.
+                body["thinking"] = {"type": "adaptive"}
+                mapped_effort = {"minimal": "low", "low": "low", "medium": "medium",
+                                  "high": "high", "xhigh": "xhigh", "max": "max"}[effort]
+                # Claude 4.6 supports max but not xhigh; collapse xhigh to max.
+                if major == 4 and minor == 6 and mapped_effort == "xhigh":
+                    mapped_effort = "max"
+                body["output_config"] = {
+                    **(body.get("output_config") or {}),
+                    "effort": mapped_effort,
+                }
+                # Thinking effort controls reasoning depth, not the final answer's
+                # usable length. Leave room for complete strategy files and reports.
+                body["_terminal_max_tokens"] = 65536 if "haiku" in model or major < 5 else 131072
+            elif (major == 3 and minor >= 7) or major == 4:
+                # Older Claude reasoning models use a manually bounded budget.
+                if effort == "minimal":
+                    body["thinking"] = {"type": "disabled"}
+                    body["_terminal_max_tokens"] = 65536
+                else:
+                    budget = {"low": 1024, "medium": 2048, "high": 4096,
+                              "xhigh": 8192, "max": 12288}[effort]
+                    body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                    body["_terminal_max_tokens"] = 65536
+        return body
+
+    if preset in {"openai", "azure"}:
+        # Chat Completions has a narrower range than Responses on some
+        # generations: recent GPT-5/6 use low..xhigh here; max is Responses-only.
+        # Minimal is not supported by most recent models, so low is the nearest tier.
+        if re.search(r"(?:^|[/_-])(?:gpt-[56]|o[134])(?:[-./]|$)", model):
+            if re.search(r"(?:^|[/_-])o[134](?:[-./]|$)", model):
+                body["reasoning_effort"] = {
+                    "minimal": "low", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "high", "max": "high",
+                }[effort]
+            else:
+                body["reasoning_effort"] = {
+                    "minimal": "low", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "xhigh",
+                }[effort]
+        return body
+
+    if preset == "gemini":
+        # Gemini's OpenAI-compatible endpoint uses reasoning_effort, but
+        # supported levels vary by model generation.
+        if "gemini-3.1-pro" in model:
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-3(?:\.0)?-pro", model):
+            # Gemini 3 Pro supports low/high only.
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "low",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-3\.(?:8|7)-flash", model) or "gemini-flash-latest" in model:
+            # These Flash models expose low/medium/high; minimal maps to low.
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-3\.(?:6|5)-flash", model) or "gemini-3-flash-preview" in model:
+            # This generation exposes none/low/medium/high.
+            mapped = {
+                "minimal": "none", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-2\.5-(?:flash|pro)", model):
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        else:
+            # Unknown models may have a different valid set. Leave their API
+            # default intact rather than risk a request rejected with HTTP 400.
+            return body
+        body["reasoning_effort"] = mapped
+        return body
+
+    if preset == "deepseek":
+        # DeepSeek's OpenAI-compatible endpoint accepts only low/high/max.
+        # "minimal" requests its lowest reasoning level; it does not disable
+        # thinking, which is a separate control.
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = {
+            "minimal": "low", "low": "low", "medium": "high",
+            "high": "high", "xhigh": "high", "max": "max",
+        }[effort]
+        return body
+
+    if preset == "glm":
+        if "glm-5.4" in model or "glm-5.3" in model:
+            # GLM-5.4, GLM-5.3 and their Flash variants always reason;
+            # their only effort values are low, high and max.
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "max", "max": "max",
+            }[effort]
+        elif "glm-5.2" in model:
+            # GLM-5.2 accepts minimal to skip thinking; low/medium map high,
+            # while xhigh maps to max.
+            if effort == "minimal":
+                body["thinking"] = {"type": "disabled"}
+            else:
+                body["thinking"] = {"type": "enabled"}
+                body["reasoning_effort"] = {
+                    "low": "high", "medium": "high", "high": "high",
+                    "xhigh": "max", "max": "max",
+                }[effort]
+        else:
+            # GLM-5.1, GLM-5 and GLM-4.6/4.7 expose a thinking switch only.
+            body["thinking"] = {"type": "disabled" if effort == "minimal" else "enabled"}
+        return body
+
+    if preset == "kimi":
+        if "k3" in model or "k2.8" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "max", "max": "max",
+            }[effort]
+        elif "k2.7" in model and "code" in model:
+            # K2.7 Code is a thinking-only model: it cannot turn thinking off.
+            body["thinking"] = {"type": "enabled", "keep": "all"}
+        else:
+            # K2.5/K2.6 expose Instant versus Thinking, not a continuous scale.
+            body["thinking"] = {"type": "disabled" if effort == "minimal" else "enabled"}
+            if effort != "minimal":
+                body["thinking"]["keep"] = "all"
+        return body
+
+    if preset == "groq":
+        if "qwen" in model:
+            # Groq Qwen 3.6 27B supports only none/default.
+            body["reasoning_effort"] = "none" if effort == "minimal" else "default"
+        elif "muse" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "xhigh", "max": "xhigh",
+            }[effort]
+        elif "gpt-oss" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        return body
+
+    if preset == "openrouter":
+        body["reasoning"] = {
+            **(body.get("reasoning") or {}),
+            "effort": "xhigh" if effort == "max" else effort,
+        }
+        return body
+
+    # LM Studio's documented effort control is on /v1/responses, and
+    # Ollama's documented think control is on /api/chat. This adapter uses
+    # /v1/chat/completions for both, so leave them at their provider defaults.
+
+    return body
 
 
 def claude_headers(secret):
@@ -29,8 +216,11 @@ def claude_payload(payload):
             messages[-1]["content"].extend(blocks)
         else:
             messages.append({"role": role, "content": blocks})
-    body = {"model": payload["model"], "max_tokens": 4096,
+    body = {"model": payload["model"], "max_tokens": payload.get("_terminal_max_tokens", 4096),
             "messages": messages, "stream": True}
+    for key in ("thinking", "output_config"):
+        if key in payload:
+            body[key] = payload[key]
     if system:
         body["system"] = "\n\n".join(system)
     if payload.get("tools"):
@@ -41,6 +231,8 @@ def claude_payload(payload):
 
 def chat_request(profile, payload, *, probe=False):
     preset, base, secret = profile.get("preset"), profile["base"], profile["secret"]
+    if not probe:
+        payload = _provider_effort(payload, preset)
     if preset == "anthropic":
         body = claude_payload(payload)
         if probe:

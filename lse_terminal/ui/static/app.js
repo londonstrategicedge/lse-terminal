@@ -6620,6 +6620,109 @@ function modelUpdateNote(agent, row) {
 }
 
 const AIR_EFFORTS = ["default", "low", "medium", "high", "xhigh", "max"];
+const PERSONAL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+function personalEffortChoices(profile) {
+  const provider = String(profile?.provider || "").toLowerCase();
+  const model = String(profile?.model || "").toLowerCase();
+  let levels = PERSONAL_EFFORTS.slice(), title = "Provider-native reasoning effort; unsupported tiers are mapped to the nearest available level.";
+  if (provider === "gemini") {
+    if (/gemini-3\.1-pro/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 3.1 Pro supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/gemini-3(?:\.0)?-pro/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 3 Pro supports low and high; Minimal/Low/Medium map to low and Xhigh/Max map to high.";
+    } else if (/gemini-3\.(?:8|7)-flash|gemini-flash-latest/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "This Gemini Flash model supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/gemini-3\.(?:6|5)-flash|gemini-3-flash-preview/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "This Gemini Flash model supports none, low, medium and high; Minimal maps to Google's none (minimum-thinking) setting.";
+    } else if (/gemini-2\.5-(?:flash|pro)/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 2.5 exposes low, medium and high here; Minimal maps to low and Xhigh/Max map to high.";
+    } else {
+      levels = [];
+      title = "No verified reasoning-effort mapping for this Gemini model; provider default is used.";
+    }
+  } else if (provider === "deepseek") {
+    levels = PERSONAL_EFFORTS.slice();
+    title = "DeepSeek supports low, high and max; Minimal/Low map to low, Medium/High/Xhigh map to high, and Max maps to max. Thinking remains enabled.";
+  } else if (provider === "glm") {
+    if (/glm-5\.(?:4|3)/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "GLM-5.4/5.3 always reason and accept low, high and max; Minimal/Low map low, Medium/High map high, Xhigh/Max map max.";
+    } else if (/glm-5\.2/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "GLM-5.2 can disable thinking at Minimal; Low/Medium/High map high and Xhigh/Max map max.";
+    } else if (/glm-(?:5\.1|5|4\.)/.test(model)) {
+      levels = ["minimal", "max"];
+      title = "This GLM model exposes a thinking on/off switch, not the newer effort scale.";
+    } else {
+      levels = [];
+      title = "No documented reasoning-effort control for this GLM model.";
+    }
+  } else if (provider === "kimi") {
+    if (/k3/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Kimi K3 always reasons and supports low, high and max; Minimal/Low map low, Medium/High map high, Xhigh/Max map max.";
+    } else if (/k2\.7.*code/.test(model)) {
+      levels = [];
+      title = "Kimi K2.7 Code requires thinking and exposes no effort control on this API route.";
+    } else if (/k2\.6/.test(model)) {
+      levels = ["minimal", "max"];
+      title = "Kimi K2.6 exposes thinking off/on only: Minimal disables thinking and every higher level enables it.";
+    } else {
+      levels = [];
+      title = "No verified reasoning-effort mapping for this Kimi model.";
+    }
+  } else if (provider === "groq") {
+    if (/qwen3\.6.*27b|qwen3\.6-27b/.test(model)) {
+      levels = ["minimal", "max"];
+      title = "Groq Qwen 3.6 27B exposes reasoning off or default thinking; intermediate effort levels are not available.";
+    } else if (/gpt-oss/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Groq GPT-OSS supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/muse/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Groq Muse supports low, medium, high and xhigh; Minimal maps to low and Max maps to xhigh.";
+    } else {
+      levels = [];
+      title = "This Groq model has no verified effort control on the Chat Completions API.";
+    }
+  } else if (provider === "ollama") {
+    levels = [];
+    title = "Ollama exposes model-specific think controls on /api/chat; this Terminal connection uses OpenAI-compatible Chat Completions.";
+  } else if (provider === "lmstudio") {
+    levels = [];
+    title = "LM Studio's documented reasoning.effort control is on the Responses API; this Terminal connection uses Chat Completions, so it leaves the model at its default.";
+  } else if (provider === "openrouter") {
+    levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    title = "OpenRouter forwards reasoning effort to the selected model; Max maps to xhigh and available tiers depend on that model.";
+  } else if (provider === "anthropic") {
+    const supported = /claude-(?:opus|sonnet|haiku|fable|mythos)-(?:3-[7-9]|4-[0-9]|5-[0-9]|6-[0-9])|claude-(?:3-7|3-8|3-9|4-[0-9]|5-[0-9]|6-[0-9])/.test(model);
+    levels = supported ? PERSONAL_EFFORTS.slice() : [];
+    if (/claude-(?:opus|sonnet)-(?:4-6)/.test(model)) levels = levels.filter(level => level !== "xhigh");
+    title = levels.length
+      ? "Claude effort; Minimal maps to low. Claude 4.6 supports max but not xhigh; 4.7+ supports both."
+      : "This Claude model does not expose a supported effort control; provider default is used.";
+  } else if (provider === "openai" || provider === "azure") {
+    if (/(?:^|\/)o[134](?:[-./]|$)/.test(model)) {
+      levels = ["minimal", "low", "medium", "high", "max"];
+      title = "This o-series model exposes low, medium and high; Minimal maps to low and Max maps to high.";
+    } else if (/(?:^|\/)gpt-[56](?:[-./]|$)/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "GPT-5/6 Chat Completions use low, medium, high and xhigh; Minimal maps to low and Max maps to xhigh.";
+    } else {
+      levels = [];
+      title = "This model or deployment does not expose a recognized reasoning-effort control; provider default is used.";
+    }
+  } else {
+    levels = [];
+    title = "This custom endpoint has no provider-specific reasoning control.";
+  }
+  return { levels, title };
+}
 // How many of a strategy's trades the assistant's chart marks (the service sends a result's newest 3,000).
 const TOOL_CHART_TRADES = 3000;
 
@@ -7640,9 +7743,26 @@ function setupAiPanel(hosted) {
   function renderLevel() {
     const id = ai.agent, box = $("air-level");
     const managed = TerminalModels.managed(id);
+    const personal = !managed ? TerminalModels.profile(id) : null;
     const codex = id === "codex" ? codexLevels() : null;
-    box.hidden = !managed && id !== "claude" && !(codex && codex.length);
+    box.hidden = !managed && !personal && id !== "claude" && !(codex && codex.length);
     if (box.hidden) return;
+    if (personal) {
+      const s = session(id), choice = personalEffortChoices(personal);
+      if (s.effort && !choice.levels.includes(s.effort)) s.effort = "";
+      const rows = [["", "Provider default"], ...choice.levels.map(level =>
+        [level, level === "xhigh" ? "Extra high" : level[0].toUpperCase() + level.slice(1)])];
+      box.replaceChildren(...rows.map(([value, name]) => {
+        const option = document.createElement("option");
+        option.value = value; option.textContent = name;
+        return option;
+      }));
+      box.value = s.effort || "";
+      box.setAttribute("aria-label", "Thinking effort");
+      box.title = choice.title;
+      box.onchange = () => { s.effort = box.value; };
+      return;
+    }
     if (codex) {
       const s = session(id);
       if (s.effort && !codex.includes(s.effort)) s.effort = "";
@@ -9443,6 +9563,7 @@ function setupAiPanel(hosted) {
     }
     const response = await fetch("/api/models/chat", {method:"POST", headers, signal,
       body:JSON.stringify({provider:agent, task:"chart", mode:"instant", context:chartBrief(turn),
+        effort:!managed && TerminalModels.profile(agent) ? (session(agent).effort || undefined) : undefined,
         messages:[...chatFiles.messages(turn), {role:"assistant", content:draft}, {role:"user", content:instruction}]})});
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}));
@@ -10627,7 +10748,19 @@ function setupAiPanel(hosted) {
     const toolRows = () => (state.hosted ? [] : globalThis.ToolboxTools?.slashRows() || []);
     // What the person made comes first, their skills and tools, then the chat's own commands
     if (TerminalModels.api(ai.agent)) {
-      return skillRows().concat(toolRows(), [
+      const personal = TerminalModels.profile(ai.agent);
+      if (personal && ai.menu.view === "effort") {
+        const choices = ["default", ...personalEffortChoices(personal).levels];
+        return [{ header: "Thinking effort" }].concat(choices.map((e) => ({
+          id: "effort:" + e,
+          label: e === "default" ? "Provider default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1),
+          check: (s.effort || "default") === e,
+        })));
+      }
+      return skillRows().concat(toolRows(), personal ? [
+        { header: "Model" },
+        { id: "effort", label: "Thinking effort", desc: "Provider-native effort for this model" },
+      ] : [], [
         { header: "Panel" },
         { id: "usage", label: "Billing", desc: "credit balance or provider billing" },
         { id: "clear", label: "Clear conversation" },
@@ -10641,8 +10774,13 @@ function setupAiPanel(hosted) {
       })));
     }
     if (ai.menu.view === "effort") {
-      return [{ header: "Effort" }].concat(AIR_EFFORTS.map((e) => ({
-        id: "effort:" + e, label: e[0].toUpperCase() + e.slice(1),
+      const personal = TerminalModels.profile(ai.agent);
+      const levels = personal ? personalEffortChoices(personal).levels : null;
+      const choices = personal ? ["default", ...levels] : AIR_EFFORTS;
+      return [{ header: personal ? "Thinking effort" : "Effort" }].concat(choices.map((e) => ({
+        id: "effort:" + e,
+        label: personal ? (e === "default" ? "Provider default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1))
+          : e[0].toUpperCase() + e.slice(1),
         check: (s.effort || "default") === e,
       })));
     }
@@ -10772,7 +10910,7 @@ function setupAiPanel(hosted) {
       s.effort = e === "default" ? "" : e;
       renderLevel();
       menuInsertText("");
-      s.msgs.push({ kind: "note", text: `Effort: ${e}` });
+      s.msgs.push({ kind: "note", text: `Thinking effort: ${e === "default" ? "Provider default" : e}` });
       chatRender();
     } else if (id === "mention:strategy") {
       menuInsertText(((ai.paths || {}).workspace || "") + "/strategy.py ");
@@ -11227,8 +11365,10 @@ function setupAiPanel(hosted) {
       // The Terminal's own tools take what the person did not say from the view the engine was last told of
       // (a download with no instrument named is the chart's): tell it this view, as a CLI agent's turn does.
       if (!user.chartIntent) await Promise.race([pushWorkspace(), new Promise(r => setTimeout(r, 800))]);
-      const context = managed && !user.chartIntent ? aiContext()
-        : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + "." + (user.chartIntent ? "" : " Now: " + aiNowLine() + ".");
+      // All providers receive the same sanitised live terminal context. Chart turns
+      // remain specialised and omit unrelated screen state.
+      const context = !user.chartIntent ? aiContext()
+        : "Chart " + (state.symbol || "") + " " + (state.timeframe || "") + ".";
       if (!active()) {
         if (managed && accountRevision !== TerminalModels.state.account_revision && ai.agent === id && !input.value) input.value = text;
         return;
@@ -11249,8 +11389,10 @@ function setupAiPanel(hosted) {
           // First, so that the 8,000 characters the service reads never cut it: the open Level 3 book's replay,
           // when the message is about the book (exchangeBooks.sessionBrief).
           context:toolRequest ? toolInstruction + context : (user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance && !stance.skill ? "\nRequested analysis style: " + stance.brief : ""),
-          task:user.chartIntent ? "chart" : toolRequest ? "chat" : managed ? (stance?.skill && stance.task || s.ideTask || "auto") : undefined,
-          dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
+          task:user.chartIntent ? "chart" : toolRequest ? "chat" : (stance?.skill && stance.task || s.ideTask || "auto"),
+          dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined,
+          mode:managed ? managedLevel() : undefined,
+          effort:!managed && TerminalModels.profile(id) ? (session(id).effort || undefined) : undefined})});
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
         if (!active()) return;

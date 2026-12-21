@@ -39,11 +39,38 @@ limit on local files. You can set a date range, run walk-forward folds or
 Monte Carlo resamples, and add commission and slippage. You get the trade
 list, the equity curve, drawdown, Sharpe, Sortino, VaR and time in market.
 
-**Assistant.** DeepSeek V4.1 Flash and GLM 5.3 Flash use your Backtesting IDE balance
-and hosted workspace. Open the model picker to connect your IDE account, add an
-API key or link a self-hosted OpenAI-compatible model. Personal connections can
-use the terminal's research tools and backtest included strategies locally.
-Claude and ChatGPT agent subscriptions are also available in the picker.
+**Assistant and models.** Choose an LSE-credit model for LSE-hosted inference
+and the hosted Backtesting IDE workspace, billed to your LSE balance. Or connect
+a provider directly (OpenAI, Anthropic, Gemini, DeepSeek, GLM, Kimi, Groq,
+OpenRouter and others) or an OpenAI-compatible local/server endpoint. BYOK
+inference is billed by that provider and does not consume LSE credits.
+
+With tools enabled, BYOK models use the Terminal's full native local tool menu:
+they can inspect and edit the strategy workspace, list MY DATA datasets, read
+local candles, run Python analysis, backtests, walk-forward and Monte Carlo
+tests, use ML workflows, query LSE Data, inspect account data, access research
+and web tools, and use saved Skills and Toolbox actions. Python runs from the
+strategy workspace and can read MY DATA through the local data directory.
+Workspace writes and local code execution require approval in the Terminal.
+Turn tools off for a chat-only endpoint.
+
+The LSE market-data key stays in the local engine: the engine uses it to make
+LSE Data requests, then returns the requested data to the model. The raw LSE
+key is not sent to your BYOK provider. Your provider does receive your prompts,
+the terminal context supplied for the turn, and the results or file contents
+returned by tools the model invokes. Provider API credentials are stored by
+the Terminal locally and sent only to the selected endpoint.
+
+The thinking-effort selector offers Provider default through Minimal, Low,
+Medium, High, Extra high and Max where the selected model exposes a supported
+reasoning control. The engine maps the selection to the provider's API; these
+labels are not a universal measure of equivalent reasoning depth. Models
+without a verified control keep the provider default. See
+[Assistant models and thinking effort](docs/assistant-models.md) for the
+provider mapping and limitations.
+
+Claude Code and OpenAI Codex agent subscriptions are separate local-CLI
+integrations, also available from the model picker.
 
 **Models.** GARCH(1,1), Kalman filter, hidden Markov regimes, LSTM forecasts
 and an autoencoder for anomaly detection. They fit on the dataset in view
@@ -169,3 +196,7 @@ notebooks, dashboards and assistant chats.
 ## Licence
 
 MIT.
+
+## Build the desktop installer
+
+Windows installer build instructions, including the unsigned test build and signed production requirements, are in [desktop/BUILDING.md](desktop/BUILDING.md). The Windows installer workflow also uploads a test installer artifact for the feature branch.

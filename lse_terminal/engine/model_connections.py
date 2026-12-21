@@ -34,11 +34,10 @@ STRATEGIES = dict(STARTERS)
 READ_TOOLS = {"list_datasets", "get_candles", "get_economics", "read_guide", "get_positions", "get_fills",
               # since 2026-12-08: London Strategic Edge's own data server (engine/lse_mcp.py) and the person's skills
               "lse_data", "list_skills", "read_skill"}
-# What a model may do on this computer besides reading: download history into the person's own library, and
-# keep a skill (a text file in their workspace, which the page says was saved). Since 2026-12-10 also what the
-# person added and the Terminal's own actions: they read freely, and an acting call of theirs waits for the person's
-# Allow on a card in the chat (engine/terminal_actions.py, the contract).
+# Personal inference is not restricted by the hosted relay's eight-tool limit. BYOK uses
+# the full native local capability menu; dispatch, consent and data restrictions remain engine-side.
 ACT_TOOLS = {"import_lse_data", "save_skill", "my_tools", "terminal"}
+PERSONAL_TOOLS = tuple(tool["name"] for tool in CAPABILITY_TOOLS)
 # The Terminal's own tools an LSE-credit model may call. The service's tools run on its box; these run here, and
 # the engine posts what they answered back into the turn that asked (stream_ide). The service takes eight: these
 # are all eight (terminal is declared only while it has an action), so a later tool lives inside my_tools or terminal.
@@ -59,7 +58,12 @@ LOCAL_PROMPT = ("You are the research assistant in LSE Terminal. Use the tools f
                 "was saved: do not ask them to confirm and do not send them to a form. For a price, a company's "
                 "figures, earnings, the economic calendar or a yield, read it with lse_data. The person's saved "
                 "skills are in list_skills: when a request matches one, read_skill and follow it; when they ask "
-                "you to remember how to do something, save_skill.")
+                "you to remember how to do something, save_skill. Inspect the local strategy workspace with "
+                "list_workspace and read_workspace_file. Use list_datasets to discover MY DATA files; get_candles "
+                "with provider='userdata' reads local OHLCV bars. For arbitrary pandas/numpy analysis, use "
+                "run_python: its working directory is the strategy workspace and MY DATA files are under "
+                "LSE_TERMINAL_DATA_DIR (combine that directory with the dataset's file name). Workspace writes "
+                "and local code execution require the Terminal's Allow/Deny card; a missing approval is not consent.")
 
 
 @dataclass(frozen=True)
@@ -567,8 +571,8 @@ async def verify_profile(profile):
         raise HTTPException(502, "The provider could not complete the connection test. Check the endpoint and model.") from None
 
 
-async def personal_turn(profile, messages, context, specs, execute, *, chart=False, authoring=False):
-    tools = specs + [BACKTEST] if profile["tools"] and not chart else []
+async def personal_turn(profile, messages, context, specs, execute, *, chart=False, authoring=False, effort=None):
+    tools = specs if profile["tools"] and not chart else []
     names = {s["function"]["name"] for s in tools}
     prompt = ("Prepare the requested Markets chart using the terminal chart format in the current view. "
               "Return a fenced lse-chart JSON block and one complete study per code block. Use Pine by default; for an explicit Python chart request follow the provided Python chart interface. "
@@ -582,8 +586,10 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
     receipts, authored_reply = [], []
     try:
         async with client(180) as http:
-            for step in range(8):
+            for step in range(24):
                 payload = {"model": profile["model"], "messages": conversation, "stream": True}
+                if effort in {"minimal", "low", "medium", "high", "xhigh", "max"}:
+                    payload["effort"] = effort
                 if tools:
                     payload["tools"] = tools
                 calls, words, reasoning, finish = {}, [], [], None
@@ -609,7 +615,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         finish = choice.get("finish_reason") or finish
                         for item in delta.get("tool_calls") or []:
                             idx = item["index"]
-                            if not isinstance(idx, int) or not 0 <= idx < 8:
+                            if not isinstance(idx, int) or not 0 <= idx < 64:
                                 raise ValueError
                             call = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                             call["id"] += item.get("id") or ""
@@ -635,7 +641,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                     history = [{"role": "assistant", "content": "".join(authored_reply)}] if authoring and authored_reply else []
                     yield event("done", model=profile["model"], **({"messages": history} if history else {}))
                     return
-                if finish != "tool_calls" or step == 7:
+                if finish != "tool_calls" or step == 23:
                     raise ValueError
                 ordered = [calls[i] for i in sorted(calls)]
                 conversation.append({"role": "assistant", "content": "".join(words) or None, "tool_calls": ordered,
@@ -650,6 +656,7 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         raise ValueError
                     # The call and its answer ride on the card's events, as a hosted turn's do (ToolCards, toolbox.js).
                     yield event("tool", id=c["id"], name=name, **({"args": args} if card_value(args) is not None else {}))
+                    call_token = CALL.set(str(c["id"])[:80])
                     try:
                         result = await asyncio.to_thread(execute, name, args)
                         ok = not isinstance(result, dict) or "error" not in result
@@ -657,11 +664,11 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
                         result, ok = {"error": str(exc.detail)[:500]}, False
                     except Exception:
                         result, ok = {"error": "The terminal could not complete this tool call."}, False
+                    finally:
+                        CALL.reset(call_token)
                     content = result if isinstance(result, str) else json.dumps(result, default=str)
                     yield event("tool_result", id=c["id"], name=name, ok=ok, result=content[:CARD_CHARS])
-                    if name == "backtest_strategy" and ok:
-                        yield event("backtest", id=c["id"], result=result)
-                    conversation.append({"role": "tool", "tool_call_id": c["id"], "content": content[:20000]})
+                    conversation.append({"role": "tool", "tool_call_id": c["id"], "content": content[:CLIENT_RESULT_CHARS]})
     except HTTPException as exc:
         yield event("error", message=str(exc.detail))
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
@@ -669,9 +676,15 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
 
 
 def read_specs():
+    """Build the complete local tool menu for BYOK inference.
+
+    This is deliberately independent of CLIENT_TOOLS: that tuple is the
+    hosted service's eight-tool client contract. Schemas and dispatch are
+    shared with the native local agent bridge.
+    """
+    tools = lse_mcp.menu(CAPABILITY_TOOLS)
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-            "parameters": t["inputSchema"]}} for t in lse_mcp.menu(CAPABILITY_TOOLS)
-            if t["name"] in READ_TOOLS | ACT_TOOLS]
+            "parameters": t["inputSchema"]}} for t in tools if t["name"] in PERSONAL_TOOLS]
 
 
 def stored_profile(profile_id):
@@ -871,18 +884,21 @@ def register(app, guard, json_object, run_tool, registry):
         # A custom endpoint receives messages and explicitly advertised financial tools only.
         messages = [{"role": m["role"], "content": m["content"]} for m in messages]
         def execute(name, args):
-            DOOR.set("personal")        # this call's own context (run in a thread of its own)
-            if name in READ_TOOLS or name in ACT_TOOLS:
-                return run_tool(request, name, args)
-            strategy, provider = args.get("strategy"), args.get("provider")
-            if name != "backtest_strategy" or strategy not in STRATEGIES or provider not in ("demo", "userdata"):
-                return {"error": "Unknown strategy or data source."}
-            symbol, tf = str(args.get("symbol", "")), str(args.get("timeframe", ""))
-            candles = registry.get(provider).candles(symbol, tf, limit=5000)
-            run = registry.engine("python").run(STRATEGIES[strategy], candles, symbol, tf)
-            return {"strategy": strategy, "source": provider, "symbol": symbol, "timeframe": tf,
-                    "bars": len(candles), "trades": len(run.trades), "net_profit": run.net_profit}
+            # BYOK inference is provider-billed. Every local operation still
+            # runs through the common engine dispatcher, with the personal
+            # door set for Toolbox/terminal approval handling.
+            def dispatch():
+                door_token = DOOR.set("personal")
+                try:
+                    return run_tool(request, name, args)
+                finally:
+                    DOOR.reset(door_token)
+            return dispatch()
         task = body.get("task")
+        effort = body.get("effort")
+        if effort not in (None, "", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise HTTPException(400, "Choose a supported thinking level.")
         turn = personal_turn(profile, messages, context[:8000], read_specs(), execute,
-                             chart=task == "chart", authoring=authoring_requested(messages, task))
+                             chart=task == "chart", authoring=authoring_requested(messages, task),
+                             effort=effort)
         return StreamingResponse(turn, media_type="text/event-stream")

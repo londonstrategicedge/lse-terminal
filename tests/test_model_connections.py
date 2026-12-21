@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 import httpx
@@ -446,3 +448,139 @@ def test_demo_channel_signs_in_to_production_unless_a_replica_test_asks(monkeypa
                                         "https://api.londonstrategicedge.com/chatbot-api/terminal")
     monkeypatch.setenv("LSE_TERMINAL_IDE_ENV", "demo")
     assert model_connections.site()[0] == "https://lsedemo.com"
+
+
+
+def test_run_python_uses_strategy_workspace_and_exposes_local_data_paths(tmp_path, monkeypatch):
+    """The local analysis tool runs relative paths from WORKSPACE and gives pandas the MY DATA root."""
+    monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("LSE_TERMINAL_CHANNEL", "demo")
+    monkeypatch.delenv("LSE_API_KEY", raising=False)
+    monkeypatch.delenv("LSE_TERMINAL_KEY_ISSUER", raising=False)
+    client = TestClient(create_app(), base_url="http://127.0.0.1:7787")
+    client.headers["Origin"] = "http://127.0.0.1:7787"
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="analysis complete", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "run_python", "arguments": {"code": "print('analysis')"}},
+    })
+    assert response.status_code == 200
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    expected_workspace = tmp_path / "workspace"
+    expected_data = tmp_path / "data"
+    assert Path(kwargs["cwd"]) == expected_workspace
+    assert Path(kwargs["env"]["LSE_TERMINAL_WORKSPACE_DIR"]) == expected_workspace
+    assert Path(kwargs["env"]["LSE_TERMINAL_DATA_DIR"]) == expected_data
+    assert expected_data.is_dir()
+    assert str(Path(models.__file__).resolve().parents[2]) in kwargs["env"]["PYTHONPATH"].split(os.pathsep)
+    assert argv[-2:] == ["--run-script", str(tmp_path / "ai-workspace" / "_agent_run.py")]
+    result_text = response.json()["result"]["content"][0]["text"]
+    assert "analysis complete" in result_text
+
+
+
+def test_byok_provider_specific_thinking_effort_payloads():
+    def request(preset, model, effort):
+        profile = {"preset": preset, "base": "https://provider.example/v1",
+                   "secret": "fixture", "model": model}
+        payload = {"model": model, "messages": [{"role": "user", "content": "test"}],
+                   "stream": True, "effort": effort}
+        return models.chat_request(profile, payload)[2]
+
+    # OpenAI reasoning tiers have xhigh as the ceiling; the UI's Max is an alias.
+    assert request("openai", "gpt-5.6", "minimal")["reasoning_effort"] == "low"
+    assert request("openai", "gpt-5.6", "max")["reasoning_effort"] == "xhigh"
+    assert request("openai", "gpt-6.3-astra", "max")["reasoning_effort"] == "xhigh"
+    assert "reasoning_effort" not in request("openai", "gpt-4.1", "high")
+
+    # Older reasoning models use a manually budgeted thinking block.
+    legacy_claude = request("anthropic", "claude-haiku-4-5-20251001", "high")
+    assert legacy_claude["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+    # Claude's current API uses adaptive thinking plus output_config.effort.
+    claude = request("anthropic", "claude-opus-5.5", "max")
+    assert claude["thinking"] == {"type": "adaptive"}
+    assert claude["output_config"]["effort"] == "max"
+    assert claude["max_tokens"] >= 32768
+    assert request("anthropic", "claude-opus-4-6", "xhigh")["output_config"]["effort"] == "max"
+
+    # Gemini 3.6 Flash maps Minimal to the OpenAI-compatibility "none" value,
+    # which is the model's minimum-thinking setting rather than a hard off switch.
+    assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
+    assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "low"
+    assert request("gemini", "gemini-3-pro-preview", "medium")["reasoning_effort"] == "low"
+    assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
+    assert request("gemini", "gemini-3.8-flash", "minimal")["reasoning_effort"] == "low"
+    assert request("gemini", "gemini-3.8-flash", "xhigh")["reasoning_effort"] == "high"
+    assert request("gemini", "gemini-3.1-pro-preview", "medium")["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in request("gemini", "gemini-4-neon", "xhigh")
+
+    # DeepSeek's Minimal means its lowest enabled effort, not thinking off.
+    minimal_deepseek = request("deepseek", "deepseek-v4.1-flash", "minimal")
+    assert minimal_deepseek["thinking"] == {"type": "enabled"}
+    assert minimal_deepseek["reasoning_effort"] == "low"
+    deepseek = request("deepseek", "deepseek-v4.1-flash", "max")
+    assert deepseek["thinking"] == {"type": "enabled"}
+    assert deepseek["reasoning_effort"] == "max"
+    glm = request("glm", "glm-5.3-flash", "medium")
+    assert glm["thinking"] == {"type": "enabled"}
+    assert glm["reasoning_effort"] == "high"
+    assert request("glm", "glm-5.3-flash", "minimal")["reasoning_effort"] == "low"
+    glm54 = request("glm", "glm-5.4", "max")
+    assert glm54["thinking"] == {"type": "enabled"}
+    assert glm54["reasoning_effort"] == "max"
+    assert request("glm", "glm-5.4", "minimal")["reasoning_effort"] == "low"
+    assert request("glm", "glm-5.2", "minimal")["thinking"] == {"type": "disabled"}
+    assert request("glm", "glm-5.2", "medium")["reasoning_effort"] == "high"
+
+    # Kimi K2.x is a binary Instant/Thinking switch; K3 exposes effort tiers.
+    assert request("kimi", "kimi-k2.6", "minimal")["thinking"] == {"type": "disabled"}
+    assert request("kimi", "kimi-k3", "max")["reasoning_effort"] == "max"
+
+    # Gateways and model-specific reasoning support.
+    assert request("openrouter", "deepseek/deepseek-v4", "max")["reasoning"]["effort"] == "xhigh"
+    assert request("groq", "qwen/qwen3.6-27b", "minimal")["reasoning_effort"] == "none"
+    assert request("groq", "qwen/qwen3.6-27b", "max")["reasoning_effort"] == "default"
+    assert request("groq", "openai/gpt-oss-20b", "high")["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in request("ollama", "deepseek-r1", "max")
+    assert "think" not in request("ollama", "deepseek-r1", "max")
+    assert "reasoning_effort" not in request("lmstudio", "openai/gpt-oss-20b", "high")
+
+    # Provider defaults remain untouched when no level was selected.
+    default = models.chat_request(
+        {"preset": "deepseek", "base": "https://provider.example/v1", "secret": "fixture",
+         "model": "deepseek-v4.1-flash"},
+        {"model": "deepseek-v4.1-flash", "messages": [], "stream": True},
+    )[2]
+    assert "reasoning_effort" not in default and "thinking" not in default
+
+
+def test_personal_turn_passes_selected_effort_to_provider(monkeypatch):
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        choice = {"delta": {"content": "Backtest plan ready"}, "finish_reason": "stop"}
+        return httpx.Response(200, text="data: " + json.dumps({"choices": [choice]}) + "\\n\\ndata: [DONE]\\n\\n")
+
+    monkeypatch.setattr(models, "client", lambda *_: httpx.AsyncClient(transport=httpx.MockTransport(upstream)))
+    profile = {"preset": "deepseek", "tools": False, "secret": "fixture",
+               "base": "https://api.deepseek.com", "model": "deepseek-v4-flash"}
+
+    async def events():
+        turn = models.personal_turn(profile, [{"role": "user", "content": "Build a backtest"}],
+                                    "", [], None, effort="max")
+        return [json.loads(frame[6:]) async for frame in turn]
+
+    reply = asyncio.run(events())
+    assert reply[-1]["type"] == "done"
+    assert sent[0]["thinking"] == {"type": "enabled"}
+    assert sent[0]["reasoning_effort"] == "max"
+    assert "effort" not in sent[0]

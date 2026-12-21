@@ -143,9 +143,14 @@ def test_the_declared_tools_are_the_engines_own_menu():
     assert models.client_call(frame(type="client_tool", id="a", name="b", args={})[:-2]) == {"type": "client_tool", "id": "a", "name": "b", "args": {}}
     for other in (frame(type="tool", id="a", name="client_tool"), b": working", b'data: {"type":"client_tool"', frame(type="client_tool", id=1, name="b")):
         assert models.client_call(other.rstrip(b"\n")) is None
-    # A personal connection with tools on downloads too; it still has no tool that runs code or places an order.
+    # BYOK exposes the full local capability menu, not the hosted relay subset.
     names = [spec["function"]["name"] for spec in models.read_specs()]
-    assert "import_lse_data" in names and not {"run_python", "write_workspace_file", "run_backtest"} & set(names)
+    from lse_terminal.engine.approve_bridge import CAPABILITY_TOOLS
+    assert set(models.PERSONAL_TOOLS) == {tool["name"] for tool in CAPABILITY_TOOLS}
+    assert set(names) == set(models.PERSONAL_TOOLS)
+    assert {"run_python", "write_workspace_file", "run_backtest", "run_walkforward",
+            "run_montecarlo", "read_workspace_file", "list_workspace", "lse_data"} <= set(names)
+    assert len(names) > len(models.CLIENT_TOOLS)
 
 
 def test_a_managed_turn_declares_them_and_a_chart_turn_does_not(tmp_path, monkeypatch):
