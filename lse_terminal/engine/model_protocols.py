@@ -37,7 +37,7 @@ def _provider_effort(payload, preset):
                     "minimal": 8192, "low": 8192, "medium": 16384,
                     "high": 32768, "xhigh": 65536, "max": 65536,
                 }[effort]
-            elif major == 3 and minor >= 7 or major == 4:
+            elif (major == 3 and minor >= 7) or major == 4:
                 # Older Claude reasoning models use a manually bounded budget.
                 if effort == "minimal":
                     body["thinking"] = {"type": "disabled"}
@@ -69,9 +69,7 @@ def _provider_effort(payload, preset):
             if effort in {"xhigh", "max"}:
                 mapped = "xhigh" if any(x in model for x in ("neon", "helium", "hydrogen")) else "high"
         elif "gemini-3-pro" in model or "gemini-3.1-pro" in model:
-            if effort == "minimal":
-                mapped = "low"
-            elif effort in {"xhigh", "max"}:
+            if effort in {"xhigh", "max"}:
                 mapped = "high"
         elif effort in {"xhigh", "max"}:
             mapped = "high"
