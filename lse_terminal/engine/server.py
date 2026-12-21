@@ -6056,7 +6056,7 @@ def create_app() -> FastAPI:
                 return
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *argv, cwd=str(Path.home()),
+                    *argv, cwd=str(ws_dir()),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env,
                     start_new_session=(os.name == "posix"),
