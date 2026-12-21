@@ -5070,9 +5070,25 @@ def create_app() -> FastAPI:
                             "--run-script", str(script)]
             try:
                 from lse_terminal.providers import userdata
+                data_root = userdata.data_dir()
+                data_root.mkdir(parents=True, exist_ok=True)
                 run_env = os.environ.copy()
-                run_env["LSE_TERMINAL_DATA_DIR"] = str(userdata.data_dir())
+                run_env["LSE_TERMINAL_DATA_DIR"] = str(data_root)
                 run_env["LSE_TERMINAL_WORKSPACE_DIR"] = str(ws_dir())
+                # Preserve the parent interpreter's import paths after cwd moves
+                # into the strategy workspace; source checkouts need the package root.
+                import_paths = []
+                for entry in sys.path:
+                    try:
+                        resolved = str(Path(entry or os.getcwd()).resolve())
+                    except OSError:
+                        continue
+                    if resolved not in import_paths:
+                        import_paths.append(resolved)
+                inherited = run_env.get("PYTHONPATH")
+                if inherited:
+                    import_paths.append(inherited)
+                run_env["PYTHONPATH"] = os.pathsep.join(import_paths)
                 proc = subprocess.run(
                     run_argv, cwd=str(ws_dir()), env=run_env,
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=secs)
