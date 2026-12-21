@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 import httpx
@@ -446,3 +448,39 @@ def test_demo_channel_signs_in_to_production_unless_a_replica_test_asks(monkeypa
                                         "https://api.londonstrategicedge.com/chatbot-api/terminal")
     monkeypatch.setenv("LSE_TERMINAL_IDE_ENV", "demo")
     assert model_connections.site()[0] == "https://lsedemo.com"
+
+
+
+def test_run_python_uses_strategy_workspace_and_exposes_local_data_paths(tmp_path, monkeypatch):
+    """The local analysis tool runs relative paths from WORKSPACE and gives pandas the MY DATA root."""
+    monkeypatch.setenv("LSE_TERMINAL_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("LSE_TERMINAL_CHANNEL", "demo")
+    monkeypatch.delenv("LSE_API_KEY", raising=False)
+    monkeypatch.delenv("LSE_TERMINAL_KEY_ISSUER", raising=False)
+    client = TestClient(create_app(), base_url="http://127.0.0.1:7787")
+    client.headers["Origin"] = "http://127.0.0.1:7787"
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="analysis complete", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "run_python", "arguments": {"code": "print('analysis')"}},
+    })
+    assert response.status_code == 200
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    expected_workspace = tmp_path / "workspace"
+    expected_data = tmp_path / "data"
+    assert Path(kwargs["cwd"]) == expected_workspace
+    assert Path(kwargs["env"]["LSE_TERMINAL_WORKSPACE_DIR"]) == expected_workspace
+    assert Path(kwargs["env"]["LSE_TERMINAL_DATA_DIR"]) == expected_data
+    assert expected_data.is_dir()
+    assert str(Path(models.__file__).resolve().parents[2]) in kwargs["env"]["PYTHONPATH"].split(os.pathsep)
+    assert argv[-2:] == ["--run-script", str(tmp_path / "ai-workspace" / "_agent_run.py")]
+    result_text = response.json()["result"]["content"][0]["text"]
+    assert "analysis complete" in result_text
+
