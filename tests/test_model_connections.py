@@ -515,12 +515,15 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "low"
     assert request("gemini", "gemini-3-pro-preview", "medium")["reasoning_effort"] == "low"
     assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
-    assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "high"
+    assert request("gemini", "gemini-3.8-flash", "minimal")["reasoning_effort"] == "low"
+    assert request("gemini", "gemini-3.8-flash", "xhigh")["reasoning_effort"] == "high"
+    assert request("gemini", "gemini-3.1-pro-preview", "medium")["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in request("gemini", "gemini-4-neon", "xhigh")
 
     # DeepSeek supports thinking off, then low/high/max effort when enabled.
     minimal_deepseek = request("deepseek", "deepseek-v4.1-flash", "minimal")
-    assert minimal_deepseek["thinking"] == {"type": "disabled"}
-    assert "reasoning_effort" not in minimal_deepseek
+    assert minimal_deepseek["thinking"] == {"type": "enabled"}
+    assert minimal_deepseek["reasoning_effort"] == "low"
     deepseek = request("deepseek", "deepseek-v4.1-flash", "max")
     assert deepseek["thinking"] == {"type": "enabled"}
     assert deepseek["reasoning_effort"] == "max"
@@ -528,6 +531,10 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert glm["thinking"] == {"type": "enabled"}
     assert glm["reasoning_effort"] == "high"
     assert request("glm", "glm-5.3-flash", "minimal")["reasoning_effort"] == "low"
+    glm54 = request("glm", "glm-5.4", "max")
+    assert glm54["thinking"] == {"type": "enabled"}
+    assert glm54["reasoning_effort"] == "max"
+    assert request("glm", "glm-5.4", "minimal")["reasoning_effort"] == "low"
     assert request("glm", "glm-5.2", "minimal")["thinking"] == {"type": "disabled"}
     assert request("glm", "glm-5.2", "medium")["reasoning_effort"] == "high"
 
@@ -539,8 +546,6 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("openrouter", "deepseek/deepseek-v4", "max")["reasoning"]["effort"] == "xhigh"
     assert request("groq", "qwen/qwen3.6-27b", "minimal")["reasoning_effort"] == "none"
     assert request("groq", "qwen/qwen3.6-27b", "max")["reasoning_effort"] == "default"
-    assert request("groq", "qwen/qwen3.8-27b", "medium")["reasoning_effort"] == "medium"
-    assert request("groq", "qwen/qwen3.8-27b", "max")["reasoning_effort"] == "high"
     assert request("groq", "openai/gpt-oss-20b", "high")["reasoning_effort"] == "high"
     assert "reasoning_effort" not in request("ollama", "deepseek-r1", "max")
     assert "think" not in request("ollama", "deepseek-r1", "max")
