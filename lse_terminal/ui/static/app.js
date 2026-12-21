@@ -6626,17 +6626,17 @@ function personalEffortChoices(profile) {
   const model = String(profile?.model || "").toLowerCase();
   let levels = PERSONAL_EFFORTS.slice(), title = "Provider-native reasoning effort; unsupported tiers are mapped to the nearest available level.";
   if (provider === "gemini") {
-    levels = ["minimal", "low", "medium", "high"];
-    if (/gemini-4-(?:neon|helium|hydrogen)/.test(model)) levels.push("xhigh", "max");
+    levels = ["minimal", "low", "medium", "high", "max"];
+    if (/gemini-4-(?:neon|helium|hydrogen)/.test(model)) levels.splice(4, 0, "xhigh");
     title = "Gemini thinking level. The highest choice maps to the maximum supported by this model.";
   } else if (provider === "deepseek" || provider === "glm") {
-    levels = ["minimal", "low", "medium", "high", "max"];
+    levels = PERSONAL_EFFORTS.slice();
     title = provider === "deepseek"
-      ? "DeepSeek supports low, high and max; intermediate choices map to the nearest supported tier."
-      : "GLM supports low, high and max; intermediate choices map to the nearest supported tier.";
+      ? "DeepSeek supports low, high and max; Minimal disables thinking and intermediate choices map to the nearest supported tier."
+      : "GLM supports low, high and max; Minimal and intermediate choices map to the nearest supported tier.";
   } else if (provider === "kimi") {
     if (/k3|k2\.8/.test(model)) {
-      levels = ["minimal", "low", "medium", "high", "max"];
+      levels = PERSONAL_EFFORTS.slice();
       title = "Kimi effort. The model exposes low, high and max; intermediate choices are mapped.";
     } else if (/k2\.7.*code/.test(model)) {
       levels = [];
@@ -6675,11 +6675,16 @@ function personalEffortChoices(profile) {
       ? "Claude effort; modern models use adaptive thinking, while older supported models use a bounded thinking budget."
       : "This Claude model does not expose a supported effort control; provider default is used.";
   } else if (provider === "openai" || provider === "azure") {
-    levels = /(?:^|\/)(?:gpt-[56]|o[134])(?:[-./]|$)/.test(model)
-      ? PERSONAL_EFFORTS.slice() : [];
-    title = levels.length
-      ? "OpenAI reasoning effort. Max maps to xhigh; availability depends on the selected reasoning model."
-      : "This model or deployment does not expose a recognized reasoning-effort control; provider default is used.";
+    if (/(?:^|\/)o[134](?:[-./]|$)/.test(model)) {
+      levels = ["minimal", "low", "medium", "high", "max"];
+      title = "This o-series model exposes low, medium and high; Minimal maps to low and Max maps to high.";
+    } else if (/(?:^|\/)gpt-[56](?:[-./]|$)/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "OpenAI reasoning effort. Max maps to xhigh.";
+    } else {
+      levels = [];
+      title = "This model or deployment does not expose a recognized reasoning-effort control; provider default is used.";
+    }
   } else {
     levels = [];
     title = "This custom endpoint has no provider-specific reasoning control.";
