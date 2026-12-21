@@ -6626,23 +6626,35 @@ function personalEffortChoices(profile) {
   const model = String(profile?.model || "").toLowerCase();
   let levels = PERSONAL_EFFORTS.slice(), title = "Provider-native reasoning effort; unsupported tiers are mapped to the nearest available level.";
   if (provider === "gemini") {
-    if (/gemini-3(?:\.1)?-pro/.test(model)) {
-      levels = ["minimal", "low", "high", "max"];
-      title = "Gemini 3 Pro exposes low and high only; Minimal maps to low and Max maps to high.";
+    if (/gemini-3\.1-pro/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 3.1 Pro supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/gemini-3(?:\.0)?-pro/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 3 Pro supports low and high; Minimal/Low/Medium map to low and Xhigh/Max map to high.";
+    } else if (/gemini-3\.(?:8|7)-flash|gemini-flash-latest/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "This Gemini Flash model supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/gemini-3\.(?:6|5)-flash|gemini-3-flash-preview/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "This Gemini Flash model supports none, low, medium and high; Minimal maps to Google's none (minimum-thinking) setting.";
+    } else if (/gemini-2\.5-(?:flash|pro)/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Gemini 2.5 exposes low, medium and high here; Minimal maps to low and Xhigh/Max map to high.";
     } else {
-      levels = ["minimal", "low", "medium", "high", "max"];
-      title = "Gemini Flash supports none/low/medium/high; Minimal disables thinking and Max maps to high.";
+      levels = [];
+      title = "No verified reasoning-effort mapping for this Gemini model; provider default is used.";
     }
   } else if (provider === "deepseek") {
     levels = PERSONAL_EFFORTS.slice();
-    title = "DeepSeek supports low, high and max; Minimal disables thinking and intermediate choices map to the nearest supported tier.";
+    title = "DeepSeek supports low, high and max; Minimal/Low map to low, Medium/High/Xhigh map to high, and Max maps to max. Thinking remains enabled.";
   } else if (provider === "glm") {
-    if (/glm-5\.3/.test(model)) {
+    if (/glm-5\.(?:4|3)/.test(model)) {
       levels = PERSONAL_EFFORTS.slice();
-      title = "GLM-5.3 always reasons and accepts low, high and max; intermediate choices map to the nearest tier.";
+      title = "GLM-5.4/5.3 always reason and accept low, high and max; Minimal/Low map low, Medium/High map high, Xhigh/Max map max.";
     } else if (/glm-5\.2/.test(model)) {
       levels = PERSONAL_EFFORTS.slice();
-      title = "GLM-5.2 supports a thinking toggle and low, high and max; intermediate choices map to the nearest tier.";
+      title = "GLM-5.2 can disable thinking at Minimal; Low/Medium/High map high and Xhigh/Max map max.";
     } else if (/glm-(?:5\.1|5|4\.)/.test(model)) {
       levels = ["minimal", "max"];
       title = "This GLM model exposes a thinking on/off switch, not the newer effort scale.";
@@ -6651,23 +6663,23 @@ function personalEffortChoices(profile) {
       title = "No documented reasoning-effort control for this GLM model.";
     }
   } else if (provider === "kimi") {
-    if (/k3|k2\.8/.test(model)) {
+    if (/k3/.test(model)) {
       levels = PERSONAL_EFFORTS.slice();
-      title = "Kimi effort. The model exposes low, high and max; intermediate choices are mapped.";
+      title = "Kimi K3 always reasons and supports low, high and max; Minimal/Low map low, Medium/High map high, Xhigh/Max map max.";
     } else if (/k2\.7.*code/.test(model)) {
       levels = [];
       title = "Kimi K2.7 Code requires thinking and exposes no effort control on this API route.";
-    } else {
+    } else if (/k2\.6/.test(model)) {
       levels = ["minimal", "max"];
-      title = "This Kimi model exposes Instant (minimal) and Thinking (max), not intermediate effort tiers.";
+      title = "Kimi K2.6 exposes thinking off/on only: Minimal disables thinking and every higher level enables it.";
+    } else {
+      levels = [];
+      title = "No verified reasoning-effort mapping for this Kimi model.";
     }
   } else if (provider === "groq") {
-    if (/qwen3\.8/.test(model)) {
-      levels = ["minimal", "low", "medium", "high", "max"];
-      title = "Groq Qwen 3.8 supports none, low, medium and high; Max maps to its highest supported level.";
-    } else if (/qwen/.test(model)) {
+    if (/qwen3\.6.*27b|qwen3\.6-27b/.test(model)) {
       levels = ["minimal", "max"];
-      title = "This Groq Qwen model exposes reasoning off or its default thinking mode.";
+      title = "Groq Qwen 3.6 27B exposes reasoning off or default thinking; intermediate effort levels are not available.";
     } else if (/gpt-oss/.test(model)) {
       levels = PERSONAL_EFFORTS.slice();
       title = "Groq GPT-OSS supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
@@ -6676,23 +6688,23 @@ function personalEffortChoices(profile) {
       title = "Groq Muse supports low, medium, high and xhigh; Minimal maps to low and Max maps to xhigh.";
     } else {
       levels = [];
-      title = "This Groq model has no documented effort control on the Chat Completions API.";
+      title = "This Groq model has no verified effort control on the Chat Completions API.";
     }
   } else if (provider === "ollama") {
     levels = [];
-    title = "Ollama exposes think controls on /api/chat; this Terminal connection uses OpenAI-compatible Chat Completions.";
+    title = "Ollama exposes model-specific think controls on /api/chat; this Terminal connection uses OpenAI-compatible Chat Completions.";
   } else if (provider === "lmstudio") {
     levels = [];
     title = "LM Studio's documented reasoning.effort control is on the Responses API; this Terminal connection uses Chat Completions, so it leaves the model at its default.";
   } else if (provider === "openrouter") {
     levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
-    title = "OpenRouter forwards reasoning effort to the selected model; available tiers depend on that model.";
+    title = "OpenRouter forwards reasoning effort to the selected model; Max maps to xhigh and available tiers depend on that model.";
   } else if (provider === "anthropic") {
     const supported = /claude-(?:opus|sonnet|haiku|fable|mythos)-(?:3-[7-9]|4-[0-9]|5-[0-9]|6-[0-9])|claude-(?:3-7|3-8|3-9|4-[0-9]|5-[0-9]|6-[0-9])/.test(model);
     levels = supported ? PERSONAL_EFFORTS.slice() : [];
     if (/claude-(?:opus|sonnet)-(?:4-6)/.test(model)) levels = levels.filter(level => level !== "xhigh");
     title = levels.length
-      ? "Claude effort; Minimal maps to low. Claude 4.6 supports max but not xhigh; newer models support both."
+      ? "Claude effort; Minimal maps to low. Claude 4.6 supports max but not xhigh; 4.7+ supports both."
       : "This Claude model does not expose a supported effort control; provider default is used.";
   } else if (provider === "openai" || provider === "azure") {
     if (/(?:^|\/)o[134](?:[-./]|$)/.test(model)) {
