@@ -484,3 +484,51 @@ def test_run_python_uses_strategy_workspace_and_exposes_local_data_paths(tmp_pat
     result_text = response.json()["result"]["content"][0]["text"]
     assert "analysis complete" in result_text
 
+
+
+def test_byok_provider_specific_thinking_effort_payloads():
+    def request(preset, model, effort):
+        profile = {"preset": preset, "base": "https://provider.example/v1",
+                   "secret": "fixture", "model": model}
+        payload = {"model": model, "messages": [{"role": "user", "content": "test"}],
+                   "stream": True, "effort": effort}
+        return models.chat_request(profile, payload)[2]
+
+    # OpenAI reasoning tiers have xhigh as the ceiling; the UI's Max is an alias.
+    assert request("openai", "gpt-5.6", "max")["reasoning_effort"] == "xhigh"
+    assert "reasoning_effort" not in request("openai", "gpt-4.1", "high")
+
+    # Claude's current API uses adaptive thinking plus output_config.effort.
+    claude = request("anthropic", "claude-opus-5.5", "max")
+    assert claude["thinking"] == {"type": "adaptive"}
+    assert claude["output_config"]["effort"] == "max"
+    assert claude["max_tokens"] >= 32768
+
+    # Gemini has a smaller model-dependent tier set.
+    assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
+    assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "xhigh"
+
+    # DeepSeek and GLM use both the thinking switch and their own effort scale.
+    deepseek = request("deepseek", "deepseek-v4.1-flash", "max")
+    assert deepseek["thinking"] == {"type": "enabled"}
+    assert deepseek["reasoning_effort"] == "max"
+    glm = request("glm", "glm-5.3-flash", "medium")
+    assert glm["thinking"] == {"type": "enabled"}
+    assert glm["reasoning_effort"] == "high"
+
+    # Kimi K2.x is a binary Instant/Thinking switch; K3 exposes effort tiers.
+    assert request("kimi", "kimi-k2.6", "minimal")["thinking"] == {"type": "disabled"}
+    assert request("kimi", "kimi-k3", "max")["reasoning_effort"] == "max"
+
+    # Gateways and local servers receive their native compatibility shape.
+    assert request("openrouter", "deepseek/deepseek-v4", "max")["reasoning"]["effort"] == "xhigh"
+    assert request("ollama", "deepseek-r1", "max")["reasoning_effort"] == "ultra"
+    assert request("groq", "openai/gpt-oss-20b", "high")["reasoning_effort"] == "high"
+
+    # Provider defaults remain untouched when no level was selected.
+    default = models.chat_request(
+        {"preset": "deepseek", "base": "https://provider.example/v1", "secret": "fixture",
+         "model": "deepseek-v4.1-flash"},
+        {"model": "deepseek-v4.1-flash", "messages": [], "stream": True},
+    )[2]
+    assert "reasoning_effort" not in default and "thinking" not in default
