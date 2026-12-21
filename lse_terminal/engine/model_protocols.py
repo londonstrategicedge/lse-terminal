@@ -20,7 +20,9 @@ def _provider_effort(payload, preset):
     model = str(body.get("model") or "").lower()
 
     if preset == "anthropic":
-        version = re.search(r"claude-[a-z0-9-]+?-(\d+)[.-](\d+)", model)
+        version = re.search(r"claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)[.-](\d+)", model)
+        if not version:
+            version = re.search(r"claude-(\d+)-(\d+)-", model)
         if version:
             major, minor = map(int, version.groups())
             if major >= 5 or (major == 4 and minor >= 6):
