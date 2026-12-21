@@ -50,17 +50,22 @@ def _provider_effort(payload, preset):
         return body
 
     if preset in {"openai", "azure"}:
-        # The API rejects reasoning_effort on ordinary non-reasoning models.
+        # Do not send effort to ordinary chat models. Older o-series models
+        # expose a narrower low/medium/high range than recent GPT reasoning models.
         if re.search(r"(?:^|[/_-])(?:gpt-[56]|o[134])(?:[-./]|$)", model):
-            body["reasoning_effort"] = "xhigh" if effort == "max" else effort
+            if re.search(r"(?:^|[/_-])o[134](?:[-./]|$)", model):
+                body["reasoning_effort"] = {
+                    "minimal": "low", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "high", "max": "high",
+                }[effort]
+            else:
+                body["reasoning_effort"] = "xhigh" if effort == "max" else effort
         return body
 
     if preset == "gemini":
         # Gemini OpenAI-compat uses "none" for the lowest, non-thinking setting.
         mapped = "none" if effort == "minimal" else effort
         if "gemini-4-" in model:
-            if effort == "minimal" and not any(x in model for x in ("helium",)):
-                mapped = "low"
             if effort in {"xhigh", "max"}:
                 mapped = "xhigh" if any(x in model for x in ("neon", "helium", "hydrogen")) else "high"
         elif "gemini-3-pro" in model or "gemini-3.1-pro" in model:
@@ -130,13 +135,9 @@ def _provider_effort(payload, preset):
         }
         return body
 
-    if preset == "ollama":
-        # Ollama's Chat API uses the think field; named levels are model-specific.
-        body["think"] = False if effort == "minimal" else {
-            "low": "low", "medium": "medium", "high": "high",
-            "xhigh": "high", "max": "high",
-        }[effort]
-        return body
+    # LM Studio's documented effort control is on /v1/responses, and
+    # Ollama's documented think control is on /api/chat. This adapter uses
+    # /v1/chat/completions for both, so leave them at their provider defaults.
 
     return body
 
