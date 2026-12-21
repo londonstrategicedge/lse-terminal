@@ -510,7 +510,8 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert claude["max_tokens"] >= 32768
     assert request("anthropic", "claude-opus-4-6", "xhigh")["output_config"]["effort"] == "max"
 
-    # Gemini maps Minimal to its documented non-thinking "none" value.
+    # Gemini 3.6 Flash maps Minimal to the OpenAI-compatibility "none" value,
+    # which is the model's minimum-thinking setting rather than a hard off switch.
     assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
     assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "low"
     assert request("gemini", "gemini-3-pro-preview", "medium")["reasoning_effort"] == "low"
@@ -520,7 +521,7 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("gemini", "gemini-3.1-pro-preview", "medium")["reasoning_effort"] == "medium"
     assert "reasoning_effort" not in request("gemini", "gemini-4-neon", "xhigh")
 
-    # DeepSeek supports thinking off, then low/high/max effort when enabled.
+    # DeepSeek's Minimal means its lowest enabled effort, not thinking off.
     minimal_deepseek = request("deepseek", "deepseek-v4.1-flash", "minimal")
     assert minimal_deepseek["thinking"] == {"type": "enabled"}
     assert minimal_deepseek["reasoning_effort"] == "low"
