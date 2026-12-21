@@ -504,11 +504,15 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert claude["output_config"]["effort"] == "max"
     assert claude["max_tokens"] >= 32768
 
-    # Gemini has a smaller model-dependent tier set.
+    # Gemini maps Minimal to its documented non-thinking "none" value.
+    assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
     assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
     assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "xhigh"
 
-    # DeepSeek and GLM use both the thinking switch and their own effort scale.
+    # DeepSeek supports thinking off, then low/high/max effort when enabled.
+    minimal_deepseek = request("deepseek", "deepseek-v4.1-flash", "minimal")
+    assert minimal_deepseek["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in minimal_deepseek
     deepseek = request("deepseek", "deepseek-v4.1-flash", "max")
     assert deepseek["thinking"] == {"type": "enabled"}
     assert deepseek["reasoning_effort"] == "max"
@@ -520,10 +524,14 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("kimi", "kimi-k2.6", "minimal")["thinking"] == {"type": "disabled"}
     assert request("kimi", "kimi-k3", "max")["reasoning_effort"] == "max"
 
-    # Gateways and local servers receive their native compatibility shape.
+    # Gateways and model-specific reasoning support.
     assert request("openrouter", "deepseek/deepseek-v4", "max")["reasoning"]["effort"] == "xhigh"
-    assert request("ollama", "deepseek-r1", "max")["reasoning_effort"] == "ultra"
+    assert request("groq", "qwen/qwen3.6-27b", "minimal")["reasoning_effort"] == "none"
+    assert request("groq", "qwen/qwen3.6-27b", "max")["reasoning_effort"] == "default"
     assert request("groq", "openai/gpt-oss-20b", "high")["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in request("ollama", "deepseek-r1", "max")
+    assert "think" not in request("ollama", "deepseek-r1", "max")
+    assert "reasoning_effort" not in request("lmstudio", "openai/gpt-oss-20b", "high")
 
     # Provider defaults remain untouched when no level was selected.
     default = models.chat_request(
