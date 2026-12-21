@@ -342,12 +342,15 @@ CAPABILITY_TOOLS = [
          "max_chars": {"type": "integer"}}}},
     # ── Running the user's own analysis ──
     {"name": "run_python",
-     "description": "Run Python in the user's strategy workspace and get its "
-                    "output back. For analysis the terminal does not do "
-                    "itself: correlations, distributions, joins, data-quality "
-                    "checks, quick numbers off their MY DATA CSVs. pandas and "
-                    "numpy are available. This is NOT how you backtest: use "
-                    "run_backtest, whose numbers match the terminal's own UI. "
+     "description": "Run Python with the strategy workspace as its working "
+                    "directory and get its output back. For analysis the "
+                    "terminal does not do itself: correlations, distributions, "
+                    "joins and data-quality checks. pandas and numpy are "
+                    "available. MY DATA CSVs are under the directory in "
+                    "LSE_TERMINAL_DATA_DIR; use list_datasets for their file "
+                    "names. The workspace path is also in "
+                    "LSE_TERMINAL_WORKSPACE_DIR. This is NOT how you backtest: "
+                    "use run_backtest, whose numbers match the Terminal UI. "
                     "Print what you want to see; only stdout comes back.",
      "inputSchema": {"type": "object", "properties": {
          "code": {"type": "string", "description": "Python source to run"},
