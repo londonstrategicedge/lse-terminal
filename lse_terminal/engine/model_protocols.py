@@ -1,5 +1,154 @@
 """Translate personal model requests and streams at the provider boundary."""
 import json
+import re
+
+
+_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
+
+
+def _provider_effort(payload, preset):
+    """Translate the UI's effort scale into the selected provider's native API fields.
+
+    Provider APIs do not share one scale. Where a model offers fewer tiers, map
+    adjacent UI levels to the nearest supported level rather than sending an
+    unsupported value. An empty/default selection leaves provider defaults intact.
+    """
+    body = dict(payload)
+    effort = body.pop("effort", None)
+    if effort not in _EFFORTS:
+        return body
+    model = str(body.get("model") or "").lower()
+
+    if preset == "anthropic":
+        version = re.search(r"claude-[a-z0-9-]+?-(\d+)[.-](\d+)", model)
+        if version:
+            major, minor = map(int, version.groups())
+            if major >= 5 or (major == 4 and minor >= 6):
+                # Adaptive thinking is the current Claude API control surface.
+                body["thinking"] = {"type": "adaptive"}
+                body["output_config"] = {
+                    **(body.get("output_config") or {}),
+                    "effort": {"minimal": "low", "low": "low", "medium": "medium",
+                               "high": "high", "xhigh": "xhigh", "max": "max"}[effort],
+                }
+                body["_terminal_max_tokens"] = {
+                    "minimal": 8192, "low": 8192, "medium": 16384,
+                    "high": 32768, "xhigh": 65536, "max": 65536,
+                }[effort]
+            elif major == 3 and minor >= 7 or major == 4:
+                # Older Claude reasoning models use a manually bounded budget.
+                if effort == "minimal":
+                    body["thinking"] = {"type": "disabled"}
+                    body["_terminal_max_tokens"] = 8192
+                else:
+                    budget = {"low": 1024, "medium": 2048, "high": 4096,
+                              "xhigh": 8192, "max": 12288}[effort]
+                    body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                    body["_terminal_max_tokens"] = budget + 4096
+        return body
+
+    if preset in {"openai", "azure"}:
+        # The API rejects reasoning_effort on ordinary non-reasoning models.
+        if re.search(r"(?:^|[/_-])(?:gpt-[56]|o[134])(?:[-./]|$)", model):
+            body["reasoning_effort"] = "xhigh" if effort == "max" else effort
+        return body
+
+    if preset == "gemini":
+        mapped = effort
+        if "gemini-4-" in model:
+            if effort == "minimal" and not any(x in model for x in ("helium",)):
+                mapped = "low"
+            if effort in {"xhigh", "max"}:
+                mapped = "xhigh" if any(x in model for x in ("neon", "helium", "hydrogen")) else "high"
+        elif "gemini-3-pro" in model or "gemini-3.1-pro" in model:
+            if effort == "minimal":
+                mapped = "low"
+            elif effort in {"xhigh", "max"}:
+                mapped = "high"
+        elif effort in {"xhigh", "max"}:
+            mapped = "high"
+        body["reasoning_effort"] = mapped
+        return body
+
+    if preset == "deepseek":
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = {
+            "minimal": "low", "low": "low", "medium": "high",
+            "high": "high", "xhigh": "high", "max": "max",
+        }[effort]
+        return body
+
+    if preset == "glm":
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = {
+            "minimal": "low", "low": "low", "medium": "high",
+            "high": "high", "xhigh": "max", "max": "max",
+        }[effort]
+        return body
+
+    if preset == "kimi":
+        if "k3" in model or "k2.8" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "max", "max": "max",
+            }[effort]
+        elif "k2.7" in model and "code" in model:
+            # K2.7 Code is a thinking-only model: it cannot turn thinking off.
+            body["thinking"] = {"type": "enabled", "keep": "all"}
+        else:
+            # K2.5/K2.6 expose Instant versus Thinking, not a continuous scale.
+            body["thinking"] = {"type": "disabled" if effort == "minimal" else "enabled"}
+            if effort != "minimal":
+                body["thinking"]["keep"] = "all"
+        return body
+
+    if preset == "groq":
+        if "qwen" in model:
+            body["reasoning_effort"] = {
+                "minimal": "none", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif "muse" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "xhigh", "max": "xhigh",
+            }[effort]
+        elif "gpt-oss" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif "deepseek" in model:
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "high", "max": "max",
+            }[effort]
+        return body
+
+    if preset == "openrouter":
+        body["reasoning"] = {
+            **(body.get("reasoning") or {}),
+            "effort": "xhigh" if effort == "max" else effort,
+        }
+        return body
+
+    if preset == "ollama":
+        # Ollama resolves named levels from model metadata and documents these aliases.
+        body["reasoning_effort"] = {
+            "minimal": "low", "low": "low", "medium": "medium",
+            "high": "high", "xhigh": "ultra", "max": "ultra",
+        }[effort]
+        return body
+
+    if preset == "lmstudio":
+        if any(x in model for x in ("gpt-oss", "qwen", "deepseek", "qwq")):
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        return body
+
+    return body
 
 
 def claude_headers(secret):
@@ -29,8 +178,11 @@ def claude_payload(payload):
             messages[-1]["content"].extend(blocks)
         else:
             messages.append({"role": role, "content": blocks})
-    body = {"model": payload["model"], "max_tokens": 4096,
+    body = {"model": payload["model"], "max_tokens": payload.get("_terminal_max_tokens", 4096),
             "messages": messages, "stream": True}
+    for key in ("thinking", "output_config"):
+        if key in payload:
+            body[key] = payload[key]
     if system:
         body["system"] = "\n\n".join(system)
     if payload.get("tools"):
@@ -41,6 +193,8 @@ def claude_payload(payload):
 
 def chat_request(profile, payload, *, probe=False):
     preset, base, secret = profile.get("preset"), profile["base"], profile["secret"]
+    if not probe:
+        payload = _provider_effort(payload, preset)
     if preset == "anthropic":
         body = claude_payload(payload)
         if probe:
