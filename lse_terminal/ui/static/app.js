@@ -6620,6 +6620,58 @@ function modelUpdateNote(agent, row) {
 }
 
 const AIR_EFFORTS = ["default", "low", "medium", "high", "xhigh", "max"];
+const PERSONAL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+function personalEffortChoices(profile) {
+  const provider = String(profile?.provider || "").toLowerCase();
+  const model = String(profile?.model || "").toLowerCase();
+  let levels = PERSONAL_EFFORTS.slice(), title = "Provider-native reasoning effort; unsupported tiers are mapped to the nearest available level.";
+  if (provider === "gemini") {
+    levels = ["minimal", "low", "medium", "high"];
+    if (/gemini-4-(?:neon|helium|hydrogen)/.test(model)) levels.push("xhigh", "max");
+    title = "Gemini thinking level. The highest choice maps to the maximum supported by this model.";
+  } else if (provider === "deepseek" || provider === "glm") {
+    levels = ["minimal", "low", "medium", "high", "max"];
+    title = provider === "deepseek"
+      ? "DeepSeek supports low, high and max; intermediate choices map to the nearest supported tier."
+      : "GLM supports low, high and max; intermediate choices map to the nearest supported tier.";
+  } else if (provider === "kimi") {
+    if (/k3|k2\.8/.test(model)) {
+      levels = ["minimal", "low", "medium", "high", "max"];
+      title = "Kimi effort. The model exposes low, high and max; intermediate choices are mapped.";
+    } else if (/k2\.7.*code/.test(model)) {
+      levels = ["low", "medium", "high", "max"];
+      title = "Kimi K2.7 Code requires thinking; the selector adjusts to its available thinking mode.";
+    } else {
+      levels = ["minimal", "max"];
+      title = "This Kimi model exposes Instant (minimal) and Thinking (max), not intermediate effort tiers.";
+    }
+  } else if (provider === "groq") {
+    levels = ["minimal", "low", "medium", "high", "max"];
+    if (/muse/.test(model)) levels.splice(5, 0, "xhigh");
+    title = "Groq reasoning levels depend on the selected model; unavailable tiers map to the nearest supported level.";
+  } else if (provider === "ollama") {
+    levels = ["minimal", "low", "medium", "high", "max"];
+    title = "Ollama resolves these choices against the selected model's thinking metadata.";
+  } else if (provider === "lmstudio") {
+    levels = /gpt-oss|qwen|deepseek|qwq/.test(model) ? ["minimal", "low", "medium", "high", "max"] : [];
+    title = levels.length
+      ? "Reasoning effort for this LM Studio model."
+      : "This LM Studio model has no known API reasoning-effort control; use the model's own default.";
+  } else if (provider === "openrouter") {
+    levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    title = "OpenRouter forwards reasoning effort to the selected model; available tiers depend on that model.";
+  } else if (provider === "anthropic") {
+    levels = PERSONAL_EFFORTS.slice();
+    title = "Claude adaptive thinking effort. Older Claude models use a bounded thinking-token budget.";
+  } else if (provider === "openai" || provider === "azure") {
+    levels = PERSONAL_EFFORTS.slice();
+    title = "OpenAI reasoning effort. Max maps to xhigh; availability depends on the selected reasoning model.";
+  } else {
+    levels = [];
+    title = "This custom endpoint has no provider-specific reasoning control.";
+  }
+  return { levels, title };
+}
 // How many of a strategy's trades the assistant's chart marks (the service sends a result's newest 3,000).
 const TOOL_CHART_TRADES = 3000;
 
@@ -7640,9 +7692,26 @@ function setupAiPanel(hosted) {
   function renderLevel() {
     const id = ai.agent, box = $("air-level");
     const managed = TerminalModels.managed(id);
+    const personal = !managed ? TerminalModels.profile(id) : null;
     const codex = id === "codex" ? codexLevels() : null;
-    box.hidden = !managed && id !== "claude" && !(codex && codex.length);
+    box.hidden = !managed && !personal && id !== "claude" && !(codex && codex.length);
     if (box.hidden) return;
+    if (personal) {
+      const s = session(id), choice = personalEffortChoices(personal);
+      if (s.effort && !choice.levels.includes(s.effort)) s.effort = "";
+      const rows = [["", "Provider default"], ...choice.levels.map(level =>
+        [level, level === "xhigh" ? "Extra high" : level[0].toUpperCase() + level.slice(1)])];
+      box.replaceChildren(...rows.map(([value, name]) => {
+        const option = document.createElement("option");
+        option.value = value; option.textContent = name;
+        return option;
+      }));
+      box.value = s.effort || "";
+      box.setAttribute("aria-label", "Thinking effort");
+      box.title = choice.title;
+      box.onchange = () => { s.effort = box.value; };
+      return;
+    }
     if (codex) {
       const s = session(id);
       if (s.effort && !codex.includes(s.effort)) s.effort = "";
@@ -9443,6 +9512,7 @@ function setupAiPanel(hosted) {
     }
     const response = await fetch("/api/models/chat", {method:"POST", headers, signal,
       body:JSON.stringify({provider:agent, task:"chart", mode:"instant", context:chartBrief(turn),
+        effort:!managed && TerminalModels.profile(agent) ? (session(agent).effort || undefined) : undefined,
         messages:[...chatFiles.messages(turn), {role:"assistant", content:draft}, {role:"user", content:instruction}]})});
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}));
@@ -11252,7 +11322,9 @@ function setupAiPanel(hosted) {
           // when the message is about the book (exchangeBooks.sessionBrief).
           context:toolRequest ? toolInstruction + context : (user.chartIntent ? "" : exchangeBooks.sessionBrief(text)) + (user.chartIntent ? chartBrief(user) : !s.ideTask || s.ideTask === "auto" ? studyBrief() + ChatCharts.offer + "\n" : "") + context + (stance && !stance.skill ? "\nRequested analysis style: " + stance.brief : ""),
           task:user.chartIntent ? "chart" : toolRequest ? "chat" : (stance?.skill && stance.task || s.ideTask || "auto"),
-          dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined, mode:managed ? managedLevel() : undefined})});
+          dial:managed && !user.chartIntent && stance?.skill && stance.dial || undefined, file:managed && user.attachment?.kind === "ide" ? user.attachment.name : undefined,
+          mode:managed ? managedLevel() : undefined,
+          effort:!managed && TerminalModels.profile(id) ? (session(id).effort || undefined) : undefined})});
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
         if (!active()) return;
