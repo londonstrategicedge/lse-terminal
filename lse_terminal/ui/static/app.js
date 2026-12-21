@@ -6639,33 +6639,47 @@ function personalEffortChoices(profile) {
       levels = ["minimal", "low", "medium", "high", "max"];
       title = "Kimi effort. The model exposes low, high and max; intermediate choices are mapped.";
     } else if (/k2\.7.*code/.test(model)) {
-      levels = ["low", "medium", "high", "max"];
-      title = "Kimi K2.7 Code requires thinking; the selector adjusts to its available thinking mode.";
+      levels = [];
+      title = "Kimi K2.7 Code requires thinking and exposes no effort control on this API route.";
     } else {
       levels = ["minimal", "max"];
       title = "This Kimi model exposes Instant (minimal) and Thinking (max), not intermediate effort tiers.";
     }
   } else if (provider === "groq") {
-    levels = ["minimal", "low", "medium", "high", "max"];
-    if (/muse/.test(model)) levels.splice(5, 0, "xhigh");
-    title = "Groq reasoning levels depend on the selected model; unavailable tiers map to the nearest supported level.";
+    if (/qwen/.test(model)) {
+      levels = ["minimal", "max"];
+      title = "Groq Qwen exposes reasoning off or its default reasoning mode; intermediate levels are not available.";
+    } else if (/gpt-oss/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Groq GPT-OSS supports low, medium and high; Minimal maps to low and Xhigh/Max map to high.";
+    } else if (/muse/.test(model)) {
+      levels = PERSONAL_EFFORTS.slice();
+      title = "Groq Muse supports low, medium, high and xhigh; Minimal maps to low and Max maps to xhigh.";
+    } else {
+      levels = [];
+      title = "This Groq model has no documented effort control on the Chat Completions API.";
+    }
   } else if (provider === "ollama") {
     levels = ["minimal", "low", "medium", "high", "max"];
-    title = "Ollama resolves these choices against the selected model's thinking metadata.";
+    title = "Ollama uses the think field. Named levels depend on the model; Max maps to high unless the model exposes another named level.";
   } else if (provider === "lmstudio") {
-    levels = /gpt-oss|qwen|deepseek|qwq/.test(model) ? ["minimal", "low", "medium", "high", "max"] : [];
-    title = levels.length
-      ? "Reasoning effort for this LM Studio model."
-      : "This LM Studio model has no known API reasoning-effort control; use the model's own default.";
+    levels = [];
+    title = "LM Studio's documented reasoning.effort control is on the Responses API; this Terminal connection uses Chat Completions, so it leaves the model at its default.";
   } else if (provider === "openrouter") {
     levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
     title = "OpenRouter forwards reasoning effort to the selected model; available tiers depend on that model.";
   } else if (provider === "anthropic") {
-    levels = PERSONAL_EFFORTS.slice();
-    title = "Claude adaptive thinking effort. Older Claude models use a bounded thinking-token budget.";
+    levels = /claude-(?:opus|sonnet|haiku|fable|mythos)-(?:3-[7-9]|4-[0-9]|5-[0-9]|6-[0-9])|claude-(?:3-7|3-8|3-9|4-[0-9]|5-[0-9]|6-[0-9])/.test(model)
+      ? PERSONAL_EFFORTS.slice() : [];
+    title = levels.length
+      ? "Claude effort; modern models use adaptive thinking, while older supported models use a bounded thinking budget."
+      : "This Claude model does not expose a supported effort control; provider default is used.";
   } else if (provider === "openai" || provider === "azure") {
-    levels = PERSONAL_EFFORTS.slice();
-    title = "OpenAI reasoning effort. Max maps to xhigh; availability depends on the selected reasoning model.";
+    levels = /(?:^|\/)(?:gpt-[56]|o[134])(?:[-./]|$)/.test(model)
+      ? PERSONAL_EFFORTS.slice() : [];
+    title = levels.length
+      ? "OpenAI reasoning effort. Max maps to xhigh; availability depends on the selected reasoning model."
+      : "This model or deployment does not expose a recognized reasoning-effort control; provider default is used.";
   } else {
     levels = [];
     title = "This custom endpoint has no provider-specific reasoning control.";
@@ -10711,8 +10725,13 @@ function setupAiPanel(hosted) {
       })));
     }
     if (ai.menu.view === "effort") {
-      return [{ header: "Effort" }].concat(AIR_EFFORTS.map((e) => ({
-        id: "effort:" + e, label: e[0].toUpperCase() + e.slice(1),
+      const personal = TerminalModels.profile(ai.agent);
+      const levels = personal ? personalEffortChoices(personal).levels : null;
+      const choices = personal ? ["default", ...levels] : AIR_EFFORTS;
+      return [{ header: personal ? "Thinking effort" : "Effort" }].concat(choices.map((e) => ({
+        id: "effort:" + e,
+        label: personal ? (e === "default" ? "Provider default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1))
+          : e[0].toUpperCase() + e.slice(1),
         check: (s.effort || "default") === e,
       })));
     }
