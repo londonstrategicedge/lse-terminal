@@ -160,12 +160,8 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "groq":
-        if "qwen3.8" in model:
-            body["reasoning_effort"] = {
-                "minimal": "none", "low": "low", "medium": "medium",
-                "high": "high", "xhigh": "high", "max": "high",
-            }[effort]
-        elif "qwen" in model:
+        if "qwen" in model:
+            # Groq Qwen 3.6 27B supports only none/default.
             body["reasoning_effort"] = "none" if effort == "minimal" else "default"
         elif "muse" in model:
             body["reasoning_effort"] = {
