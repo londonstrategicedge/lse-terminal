@@ -6660,8 +6660,8 @@ function personalEffortChoices(profile) {
       title = "This Groq model has no documented effort control on the Chat Completions API.";
     }
   } else if (provider === "ollama") {
-    levels = ["minimal", "low", "medium", "high", "max"];
-    title = "Ollama uses the think field. Named levels depend on the model; Max maps to high unless the model exposes another named level.";
+    levels = [];
+    title = "Ollama exposes think controls on /api/chat; this Terminal connection uses OpenAI-compatible Chat Completions.";
   } else if (provider === "lmstudio") {
     levels = [];
     title = "LM Studio's documented reasoning.effort control is on the Responses API; this Terminal connection uses Chat Completions, so it leaves the model at its default.";
