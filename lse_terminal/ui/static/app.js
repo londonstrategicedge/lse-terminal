@@ -10898,7 +10898,7 @@ function setupAiPanel(hosted) {
       s.effort = e === "default" ? "" : e;
       renderLevel();
       menuInsertText("");
-      s.msgs.push({ kind: "note", text: `Effort: ${e}` });
+      s.msgs.push({ kind: "note", text: `Thinking effort: ${e === "default" ? "Provider default" : e}` });
       chatRender();
     } else if (id === "mention:strategy") {
       menuInsertText(((ai.paths || {}).workspace || "") + "/strategy.py ");
