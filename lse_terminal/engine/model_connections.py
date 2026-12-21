@@ -882,8 +882,8 @@ def register(app, guard, json_object, run_tool, registry):
         # A custom endpoint receives messages and explicitly advertised financial tools only.
         messages = [{"role": m["role"], "content": m["content"]} for m in messages]
         def execute(name, args):
-            # BYOK inference is provider-billed, but all local operations use
-            # the same dispatcher and server-side permission policy as Codex.
+            # Provider-billed inference; engine-local operations still use the
+            # same dispatcher and personal permission door as Codex/Claude.
             def dispatch():
                 DOOR.set("personal")
                 try:
