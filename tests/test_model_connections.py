@@ -495,7 +495,9 @@ def test_byok_provider_specific_thinking_effort_payloads():
         return models.chat_request(profile, payload)[2]
 
     # OpenAI reasoning tiers have xhigh as the ceiling; the UI's Max is an alias.
+    assert request("openai", "gpt-5.6", "minimal")["reasoning_effort"] == "low"
     assert request("openai", "gpt-5.6", "max")["reasoning_effort"] == "xhigh"
+    assert request("openai", "gpt-6.3-astra", "max")["reasoning_effort"] == "xhigh"
     assert "reasoning_effort" not in request("openai", "gpt-4.1", "high")
 
     # Older reasoning models use a manually budgeted thinking block.
@@ -510,9 +512,10 @@ def test_byok_provider_specific_thinking_effort_payloads():
 
     # Gemini maps Minimal to its documented non-thinking "none" value.
     assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
-    assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "none"
+    assert request("gemini", "gemini-3-pro-preview", "minimal")["reasoning_effort"] == "low"
+    assert request("gemini", "gemini-3-pro-preview", "medium")["reasoning_effort"] == "low"
     assert request("gemini", "gemini-3.6-flash", "max")["reasoning_effort"] == "high"
-    assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "xhigh"
+    assert request("gemini", "gemini-4-neon", "xhigh")["reasoning_effort"] == "high"
 
     # DeepSeek supports thinking off, then low/high/max effort when enabled.
     minimal_deepseek = request("deepseek", "deepseek-v4.1-flash", "minimal")
@@ -524,6 +527,9 @@ def test_byok_provider_specific_thinking_effort_payloads():
     glm = request("glm", "glm-5.3-flash", "medium")
     assert glm["thinking"] == {"type": "enabled"}
     assert glm["reasoning_effort"] == "high"
+    assert request("glm", "glm-5.3-flash", "minimal")["reasoning_effort"] == "low"
+    assert request("glm", "glm-5.2", "minimal")["thinking"] == {"type": "disabled"}
+    assert request("glm", "glm-5.2", "medium")["reasoning_effort"] == "high"
 
     # Kimi K2.x is a binary Instant/Thinking switch; K3 exposes effort tiers.
     assert request("kimi", "kimi-k2.6", "minimal")["thinking"] == {"type": "disabled"}
@@ -533,6 +539,8 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert request("openrouter", "deepseek/deepseek-v4", "max")["reasoning"]["effort"] == "xhigh"
     assert request("groq", "qwen/qwen3.6-27b", "minimal")["reasoning_effort"] == "none"
     assert request("groq", "qwen/qwen3.6-27b", "max")["reasoning_effort"] == "default"
+    assert request("groq", "qwen/qwen3.8-27b", "medium")["reasoning_effort"] == "medium"
+    assert request("groq", "qwen/qwen3.8-27b", "max")["reasoning_effort"] == "high"
     assert request("groq", "openai/gpt-oss-20b", "high")["reasoning_effort"] == "high"
     assert "reasoning_effort" not in request("ollama", "deepseek-r1", "max")
     assert "think" not in request("ollama", "deepseek-r1", "max")
