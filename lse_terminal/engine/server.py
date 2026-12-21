@@ -4117,9 +4117,46 @@ def create_app() -> FastAPI:
     _CODE_TOOLS = ("run_python", "run_backtest", "run_montecarlo",
                    "run_walkforward", "run_ml_blueprint")
 
+    def _page_tool_permission(tool_name, detail, preview="", door="personal"):
+        """Ask the open Terminal window to approve a local-model action; fail closed without a listener."""
+        import threading as _th
+        import uuid as _uuid
+        from lse_terminal.engine import model_connections as _turns
+        pid = _uuid.uuid4().hex[:12]
+        entry = {"done": _th.Event(), "decision": "deny"}
+        page_asks[pid] = entry
+        event = {"type": "permission", "pid": pid, "tool": tool_name,
+                 "detail": detail, "door": door}
+        if preview:
+            event["preview"] = preview[:24000]
+        if _turns.CALL.get():
+            event["call"] = _turns.CALL.get()
+        try:
+            heard = ui_event_push(event)
+            if not heard:
+                raise HTTPException(403, "No LSE Terminal window is open to approve this action; nothing was done.")
+            if not entry["done"].wait(PAGE_ASK_SECONDS):
+                ui_event_push({"type": "permission_settled", "pid": pid, "decision": "late"})
+                raise HTTPException(403, "No approval arrived within two minutes; nothing was done.")
+        finally:
+            page_asks.pop(pid, None)
+        if entry["decision"] != "allow":
+            raise HTTPException(403, "The person declined this action in LSE Terminal.")
+
     def _code_tool_consent(name, args, engine_url, token):
+        if name not in _CODE_TOOLS:
+            return
         ch = approve_channels.get(token) or {}
-        if name not in _CODE_TOOLS or ch.get("agent") != "codex":
+        if token is None:
+            from lse_terminal.engine import model_connections as _turns
+            door = _turns.DOOR.get()
+            if door in ("personal", "hosted"):
+                what = str(args.get("file") or args.get("script") or args.get("code")
+                           or "").strip()
+                _page_tool_permission(name, f"Run local {name} code in the Terminal workspace?",
+                                      what, door=door)
+            return
+        if ch.get("agent") != "codex":
             return
         if (ch.get("state") or {}).get("autonomy", "ask") == "full":
             return
@@ -4327,30 +4364,39 @@ def create_app() -> FastAPI:
             # Direct /mcp callers (token None) have no panel to show a card
             # in and already passed their OWN CLI's permission prompt;
             # local = trusted by design, so they write.
+            from lse_terminal.engine import model_connections as _turns
+            door = _turns.DOOR.get()
+            page_door = token is None and door in ("personal", "hosted")
             ch = approve_channels.get(token) or {}
-            autonomy = ("full" if token is None else
+            autonomy = ("ask" if page_door else
+                        "full" if token is None else
                         (ch.get("state") or {}).get("autonomy", "ask"))
             recent = (ch.get("recent_allows") or {}).get(
                 "write_workspace_file:" + rel, 0)
             if time.time() - recent < 180:
                 autonomy = "edits"  # the user just allowed exactly this write
             if autonomy not in ("full", "edits"):
-                import urllib.request as _rq
-                port2 = ctx.get("engine_url", "http://127.0.0.1:7799")
                 preview = content[:400] + ("..." if len(content) > 400 else "")
-                req = _rq.Request(port2 + "/api/ai/approve-request",
-                                  _json.dumps({"token": token,
-                                               "tool_name": "write_workspace_file",
-                                               "input": {"path": rel,
-                                                         "preview": preview}}).encode(),
-                                  {"Content-Type": "application/json"})
-                try:
-                    decision = _json.loads(_rq.urlopen(req, timeout=300).read())
-                except Exception as e:
-                    raise HTTPException(502, f"approval unavailable: {e}")
-                if decision.get("behavior") != "allow":
-                    raise HTTPException(403, decision.get("message")
-                                        or "the user declined this write")
+                if page_door:
+                    _page_tool_permission("write_workspace_file",
+                                          f"Write {rel} in the strategy workspace?",
+                                          preview, door=door)
+                else:
+                    import urllib.request as _rq
+                    port2 = ctx.get("engine_url", "http://127.0.0.1:7799")
+                    req = _rq.Request(port2 + "/api/ai/approve-request",
+                                      _json.dumps({"token": token,
+                                                   "tool_name": "write_workspace_file",
+                                                   "input": {"path": rel,
+                                                             "preview": preview}}).encode(),
+                                      {"Content-Type": "application/json"})
+                    try:
+                        decision = _json.loads(_rq.urlopen(req, timeout=300).read())
+                    except Exception as e:
+                        raise HTTPException(502, f"approval unavailable: {e}")
+                    if decision.get("behavior") != "allow":
+                        raise HTTPException(403, decision.get("message")
+                                            or "the user declined this write")
             pth.parent.mkdir(parents=True, exist_ok=True)
             # Self-write note: this tool pushes its own event immediately;
             # without the note the watcher would push a duplicate ~2s later.
@@ -5023,8 +5069,12 @@ def create_app() -> FastAPI:
                 run_argv = [sys.executable, "-m", "lse_terminal.cli",
                             "--run-script", str(script)]
             try:
+                from lse_terminal.providers import userdata
+                run_env = os.environ.copy()
+                run_env["LSE_TERMINAL_DATA_DIR"] = str(userdata.data_dir())
+                run_env["LSE_TERMINAL_WORKSPACE_DIR"] = str(ws_dir())
                 proc = subprocess.run(
-                    run_argv, cwd=str(ai_dir),
+                    run_argv, cwd=str(ws_dir()), env=run_env,
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=secs)
             except subprocess.TimeoutExpired:
                 return _json.dumps({"error": f"timed out after {secs}s",
@@ -5098,7 +5148,7 @@ def create_app() -> FastAPI:
         # descriptions and parameter names only; nothing here is runnable,
         # which is why this one stays open where /mcp is deny_hosted.
         from lse_terminal.engine import terminal_actions
-        from lse_terminal.engine.model_connections import ACT_TOOLS, READ_TOOLS
+        from lse_terminal.engine.model_connections import PERSONAL_TOOLS
         tools = [
             {"name": t["name"], "description": t["description"],
              "params": list(((t.get("inputSchema") or {})
@@ -5107,7 +5157,7 @@ def create_app() -> FastAPI:
             # the Terminal's actions are offered only while there is one
             if t["name"] != "terminal" or terminal_actions.actions()]
         # The ones a personal model connection is given (model_connections.read_specs), so its strip shows them all
-        return {"tools": tools, "personal": [t["name"] for t in tools if t["name"] in READ_TOOLS | ACT_TOOLS]}
+        return {"tools": tools, "personal": [t["name"] for t in tools if t["name"] in PERSONAL_TOOLS]}
 
     @app.post("/api/ai/tool-menu")
     def ai_tool_menu(body: dict, request: Request):
@@ -7951,9 +8001,14 @@ def create_app() -> FastAPI:
     venue_feeds = exchange_depth.register(app, own_window_only, json_object)
     from . import personal_feeds
     personal_feeds.register(app, own_window_only, json_object, reg)
+    def _model_tool_run(req, name, args):
+        engine_url = _self_url(req)
+        # BYOK/hosted models do not inherit the trust of an outside local MCP client.
+        _code_tool_consent(name, args or {}, engine_url, None)
+        return _tool_dispatch(name, args or {}, engine_url, None)
+
     model_connections.register(
-        app, own_window_only, json_object,
-        lambda req, name, args: _tool_dispatch(name, args, _self_url(req), None), reg)
+        app, own_window_only, json_object, _model_tool_run, reg)
     # The Toolbox. Each module registers its provider (my_tools) or actions (terminal) at import, and
     # its routes here; what they are given is the contract in engine/terminal_actions.py. Nobody edits this to register.
     from . import terminal_actions, user_tools, pins, order_proposals, packs
