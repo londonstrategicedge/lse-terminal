@@ -53,8 +53,9 @@ def _provider_effort(payload, preset):
         return body
 
     if preset in {"openai", "azure"}:
-        # Do not send effort to ordinary chat models. Older o-series models
-        # expose a narrower low/medium/high range than recent GPT reasoning models.
+        # Chat Completions has a narrower range than Responses on some
+        # generations: recent GPT-5/6 use low..xhigh here; max is Responses-only.
+        # Minimal is not supported by most recent models, so low is the nearest tier.
         if re.search(r"(?:^|[/_-])(?:gpt-[56]|o[134])(?:[-./]|$)", model):
             if re.search(r"(?:^|[/_-])o[134](?:[-./]|$)", model):
                 body["reasoning_effort"] = {
@@ -62,20 +63,24 @@ def _provider_effort(payload, preset):
                     "high": "high", "xhigh": "high", "max": "high",
                 }[effort]
             else:
-                body["reasoning_effort"] = "xhigh" if effort == "max" else effort
+                body["reasoning_effort"] = {
+                    "minimal": "low", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "xhigh",
+                }[effort]
         return body
 
     if preset == "gemini":
-        # Gemini OpenAI-compat uses "none" for the lowest, non-thinking setting.
-        mapped = "none" if effort == "minimal" else effort
-        if "gemini-4-" in model:
-            if effort in {"xhigh", "max"}:
-                mapped = "xhigh" if any(x in model for x in ("neon", "helium", "hydrogen")) else "high"
-        elif "gemini-3-pro" in model or "gemini-3.1-pro" in model:
+        # Gemini 3 Pro exposes only low/high; Flash models also support none/medium.
+        if "gemini-3-pro" in model or "gemini-3.1-pro" in model:
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "low",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        else:
+            # OpenAI compatibility expresses minimal thinking as "none".
+            mapped = "none" if effort == "minimal" else effort
             if effort in {"xhigh", "max"}:
                 mapped = "high"
-        elif effort in {"xhigh", "max"}:
-            mapped = "high"
         body["reasoning_effort"] = mapped
         return body
 
@@ -91,11 +96,25 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "glm":
-        body["thinking"] = {"type": "enabled"}
-        body["reasoning_effort"] = {
-            "minimal": "low", "low": "low", "medium": "high",
-            "high": "high", "xhigh": "max", "max": "max",
-        }[effort]
+        if "glm-5.3" in model:
+            # GLM-5.3 and Flash always reason; only low/high/max are accepted.
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = {
+                "minimal": "low", "low": "low", "medium": "high",
+                "high": "high", "xhigh": "max", "max": "max",
+            }[effort]
+        elif "glm-5.2" in model:
+            if effort == "minimal":
+                body["thinking"] = {"type": "disabled"}
+            else:
+                body["thinking"] = {"type": "enabled"}
+                body["reasoning_effort"] = {
+                    "low": "high", "medium": "high", "high": "high",
+                    "xhigh": "max", "max": "max",
+                }[effort]
+        else:
+            # Earlier GLM families expose a thinking switch, not effort tiers.
+            body["thinking"] = {"type": "disabled" if effort == "minimal" else "enabled"}
         return body
 
     if preset == "kimi":
@@ -115,7 +134,12 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "groq":
-        if "qwen" in model:
+        if "qwen3.8" in model:
+            body["reasoning_effort"] = {
+                "minimal": "none", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif "qwen" in model:
             body["reasoning_effort"] = "none" if effort == "minimal" else "default"
         elif "muse" in model:
             body["reasoning_effort"] = {
