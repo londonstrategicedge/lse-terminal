@@ -56,7 +56,8 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "gemini":
-        mapped = effort
+        # Gemini OpenAI-compat uses "none" for the lowest, non-thinking setting.
+        mapped = "none" if effort == "minimal" else effort
         if "gemini-4-" in model:
             if effort == "minimal" and not any(x in model for x in ("helium",)):
                 mapped = "low"
@@ -73,11 +74,14 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "deepseek":
-        body["thinking"] = {"type": "enabled"}
-        body["reasoning_effort"] = {
-            "minimal": "low", "low": "low", "medium": "high",
-            "high": "high", "xhigh": "high", "max": "max",
-        }[effort]
+        if effort == "minimal":
+            body["thinking"] = {"type": "disabled"}
+        else:
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = {
+                "low": "low", "medium": "high", "high": "high",
+                "xhigh": "high", "max": "max",
+            }[effort]
         return body
 
     if preset == "glm":
@@ -106,10 +110,7 @@ def _provider_effort(payload, preset):
 
     if preset == "groq":
         if "qwen" in model:
-            body["reasoning_effort"] = {
-                "minimal": "none", "low": "low", "medium": "medium",
-                "high": "high", "xhigh": "high", "max": "high",
-            }[effort]
+            body["reasoning_effort"] = "none" if effort == "minimal" else "default"
         elif "muse" in model:
             body["reasoning_effort"] = {
                 "minimal": "low", "low": "low", "medium": "medium",
@@ -119,11 +120,6 @@ def _provider_effort(payload, preset):
             body["reasoning_effort"] = {
                 "minimal": "low", "low": "low", "medium": "medium",
                 "high": "high", "xhigh": "high", "max": "high",
-            }[effort]
-        elif "deepseek" in model:
-            body["reasoning_effort"] = {
-                "minimal": "low", "low": "low", "medium": "high",
-                "high": "high", "xhigh": "high", "max": "max",
             }[effort]
         return body
 
@@ -135,19 +131,11 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "ollama":
-        # Ollama resolves named levels from model metadata and documents these aliases.
-        body["reasoning_effort"] = {
-            "minimal": "low", "low": "low", "medium": "medium",
-            "high": "high", "xhigh": "ultra", "max": "ultra",
+        # Ollama's Chat API uses the think field; named levels are model-specific.
+        body["think"] = False if effort == "minimal" else {
+            "low": "low", "medium": "medium", "high": "high",
+            "xhigh": "high", "max": "high",
         }[effort]
-        return body
-
-    if preset == "lmstudio":
-        if any(x in model for x in ("gpt-oss", "qwen", "deepseek", "qwq")):
-            body["reasoning_effort"] = {
-                "minimal": "low", "low": "low", "medium": "medium",
-                "high": "high", "xhigh": "high", "max": "high",
-            }[effort]
         return body
 
     return body
