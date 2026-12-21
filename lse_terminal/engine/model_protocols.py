@@ -28,25 +28,28 @@ def _provider_effort(payload, preset):
             if major >= 5 or (major == 4 and minor >= 6):
                 # Adaptive thinking is the current Claude API control surface.
                 body["thinking"] = {"type": "adaptive"}
+                mapped_effort = {"minimal": "low", "low": "low", "medium": "medium",
+                                  "high": "high", "xhigh": "xhigh", "max": "max"}[effort]
+                # Claude 4.6 supports max but not xhigh; collapse xhigh to max.
+                if major == 4 and minor == 6 and mapped_effort == "xhigh":
+                    mapped_effort = "max"
                 body["output_config"] = {
                     **(body.get("output_config") or {}),
-                    "effort": {"minimal": "low", "low": "low", "medium": "medium",
-                               "high": "high", "xhigh": "xhigh", "max": "max"}[effort],
+                    "effort": mapped_effort,
                 }
-                body["_terminal_max_tokens"] = {
-                    "minimal": 8192, "low": 8192, "medium": 16384,
-                    "high": 32768, "xhigh": 65536, "max": 65536,
-                }[effort]
+                # Thinking effort controls reasoning depth, not the final answer's
+                # usable length. Leave room for complete strategy files and reports.
+                body["_terminal_max_tokens"] = 65536 if "haiku" in model or major < 5 else 131072
             elif (major == 3 and minor >= 7) or major == 4:
                 # Older Claude reasoning models use a manually bounded budget.
                 if effort == "minimal":
                     body["thinking"] = {"type": "disabled"}
-                    body["_terminal_max_tokens"] = 8192
+                    body["_terminal_max_tokens"] = 65536
                 else:
                     budget = {"low": 1024, "medium": 2048, "high": 4096,
                               "xhigh": 8192, "max": 12288}[effort]
                     body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                    body["_terminal_max_tokens"] = budget + 4096
+                    body["_terminal_max_tokens"] = 65536
         return body
 
     if preset in {"openai", "azure"}:
