@@ -34,11 +34,16 @@ STRATEGIES = dict(STARTERS)
 READ_TOOLS = {"list_datasets", "get_candles", "get_economics", "read_guide", "get_positions", "get_fills",
               # since 2026-12-08: London Strategic Edge's own data server (engine/lse_mcp.py) and the person's skills
               "lse_data", "list_skills", "read_skill"}
-# What a model may do on this computer besides reading: download history into the person's own library, and
-# keep a skill (a text file in their workspace, which the page says was saved). Since 2026-12-10 also what the
-# person added and the Terminal's own actions: they read freely, and an acting call of theirs waits for the person's
-# Allow on a card in the chat (engine/terminal_actions.py, the contract).
+# Personal inference is not restricted by the hosted relay's eight-tool limit. BYOK uses
+# the full native local capability menu; dispatch, consent and data restrictions remain engine-side.
 ACT_TOOLS = {"import_lse_data", "save_skill", "my_tools", "terminal"}
+PERSONAL_TOOLS = ("run_backtest", "get_fills", "get_positions", "get_candles", "list_datasets",
+                  "run_montecarlo", "run_walkforward", "get_economics", "import_lse_data",
+                  "list_ml_models", "generate_ml_blueprint", "build_ml_dataset", "run_ml_blueprint",
+                  "get_ml_job", "open_in_app", "list_research", "read_research_paper", "read_guide",
+                  "web_search", "fetch_url", "browse", "run_python", "remember", "recall",
+                  "list_workspace", "read_workspace_file", "write_workspace_file", "lse_data",
+                  "list_skills", "read_skill", "save_skill", "my_tools", "terminal")
 # The Terminal's own tools an LSE-credit model may call. The service's tools run on its box; these run here, and
 # the engine posts what they answered back into the turn that asked (stream_ide). The service takes eight: these
 # are all eight (terminal is declared only while it has an action), so a later tool lives inside my_tools or terminal.
@@ -669,9 +674,15 @@ async def personal_turn(profile, messages, context, specs, execute, *, chart=Fal
 
 
 def read_specs():
+    """Build the complete local tool menu for BYOK inference.
+
+    This is deliberately independent of CLIENT_TOOLS: that tuple is the
+    hosted service's eight-tool client contract. Schemas and dispatch are
+    shared with the native local agent bridge.
+    """
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
             "parameters": t["inputSchema"]}} for t in lse_mcp.menu(CAPABILITY_TOOLS)
-            if t["name"] in READ_TOOLS | ACT_TOOLS]
+            if t["name"] in PERSONAL_TOOLS]
 
 
 def stored_profile(profile_id):
