@@ -70,40 +70,66 @@ def _provider_effort(payload, preset):
         return body
 
     if preset == "gemini":
-        # Gemini 3 Pro exposes only low/high; Flash models also support none/medium.
-        if "gemini-3-pro" in model or "gemini-3.1-pro" in model:
+        # Gemini's OpenAI-compatible endpoint uses reasoning_effort, but
+        # supported levels vary by model generation.
+        if "gemini-3.1-pro" in model:
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-3(?:\.0)?-pro", model):
+            # Gemini 3 Pro supports low/high only.
             mapped = {
                 "minimal": "low", "low": "low", "medium": "low",
                 "high": "high", "xhigh": "high", "max": "high",
             }[effort]
+        elif re.search(r"gemini-3\.(?:8|7)-flash", model) or "gemini-flash-latest" in model:
+            # These Flash models expose low/medium/high; minimal maps to low.
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-3\.(?:6|5)-flash", model) or "gemini-3-flash-preview" in model:
+            # This generation exposes none/low/medium/high.
+            mapped = {
+                "minimal": "none", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
+        elif re.search(r"gemini-2\.5-(?:flash|pro)", model):
+            mapped = {
+                "minimal": "low", "low": "low", "medium": "medium",
+                "high": "high", "xhigh": "high", "max": "high",
+            }[effort]
         else:
-            # OpenAI compatibility expresses minimal thinking as "none".
-            mapped = "none" if effort == "minimal" else effort
-            if effort in {"xhigh", "max"}:
-                mapped = "high"
+            # Unknown models may have a different valid set. Leave their API
+            # default intact rather than risk a request rejected with HTTP 400.
+            return body
         body["reasoning_effort"] = mapped
         return body
 
     if preset == "deepseek":
-        if effort == "minimal":
-            body["thinking"] = {"type": "disabled"}
-        else:
-            body["thinking"] = {"type": "enabled"}
-            body["reasoning_effort"] = {
-                "low": "low", "medium": "high", "high": "high",
-                "xhigh": "high", "max": "max",
-            }[effort]
+        # DeepSeek's OpenAI-compatible endpoint accepts only low/high/max.
+        # "minimal" requests its lowest reasoning level; it does not disable
+        # thinking, which is a separate control.
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = {
+            "minimal": "low", "low": "low", "medium": "high",
+            "high": "high", "xhigh": "high", "max": "max",
+        }[effort]
         return body
 
     if preset == "glm":
-        if "glm-5.3" in model:
-            # GLM-5.3 and Flash always reason; only low/high/max are accepted.
+        if "glm-5.4" in model or "glm-5.3" in model:
+            # GLM-5.4, GLM-5.3 and their Flash variants always reason;
+            # their only effort values are low, high and max.
             body["thinking"] = {"type": "enabled"}
             body["reasoning_effort"] = {
                 "minimal": "low", "low": "low", "medium": "high",
                 "high": "high", "xhigh": "max", "max": "max",
             }[effort]
         elif "glm-5.2" in model:
+            # GLM-5.2 accepts minimal to skip thinking; low/medium map high,
+            # while xhigh maps to max.
             if effort == "minimal":
                 body["thinking"] = {"type": "disabled"}
             else:
@@ -113,7 +139,7 @@ def _provider_effort(payload, preset):
                     "xhigh": "max", "max": "max",
                 }[effort]
         else:
-            # Earlier GLM families expose a thinking switch, not effort tiers.
+            # GLM-5.1, GLM-5 and GLM-4.6/4.7 expose a thinking switch only.
             body["thinking"] = {"type": "disabled" if effort == "minimal" else "enabled"}
         return body
 
