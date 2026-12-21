@@ -506,6 +506,7 @@ def test_byok_provider_specific_thinking_effort_payloads():
     assert claude["thinking"] == {"type": "adaptive"}
     assert claude["output_config"]["effort"] == "max"
     assert claude["max_tokens"] >= 32768
+    assert request("anthropic", "claude-opus-4-6", "xhigh")["output_config"]["effort"] == "max"
 
     # Gemini maps Minimal to its documented non-thinking "none" value.
     assert request("gemini", "gemini-3.6-flash", "minimal")["reasoning_effort"] == "none"
